@@ -506,6 +506,26 @@ describe('業務フロー統合試験', () => {
       });
       assert.equal(newDecl.outcome, 'accepted');
 
+      // 新版のマージ可能宣言の後に旧版の取込み証拠を渡しても No.14 に進まない
+      git.mergeEvidenceValue = {
+        base_head: COMMIT_MERGE_1,
+        merged: true,
+        how: 'merge_commit',
+        merge_commit: COMMIT_MERGE_1,
+        work_side_head: COMMIT_BUILD_1_DELIV,
+        committer: { name: 'Supervisor', email: 'supervisor@example.invalid' },
+        by_supervisor: true,
+        commits_after_accept: [],
+      };
+      await hub.jobs.runMergeCheckOnce();
+      assert.deepEqual(getTransitionNos(hub, workNo), [1, 2, 4, 5, 29, 8, 29, 11, 8, 13]);
+      const tAfterOldMerge = hub.db.prepare('SELECT state, merge_check FROM tickets WHERE work_no = ?').get(workNo) as {
+        state: string;
+        merge_check: string | null;
+      };
+      assert.equal(tAfterOldMerge.state, 'awaiting_merge');
+      assert.equal(tAfterOldMerge.merge_check, 'unconfirmed');
+
       git.mergeEvidenceValue = {
         base_head: COMMIT_MERGE_1,
         merged: true,
@@ -1469,6 +1489,145 @@ describe('業務フロー統合試験', () => {
         .get(tRow.id) as { ended_at: string | null; all_required_ok: number | null };
       assert.ok(crRow.ended_at !== null);
       assert.equal(crRow.all_required_ok, null);
+    } finally {
+      await orchConn.close();
+      await hub.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('A-07: 作業側先頭は合格版のまま基底側に追加コミットがあるだけの場合に完了せず unconfirmed になる', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-a07-extra-'));
+    const clock = new FakeClock();
+    const git = new FakeHubGitPort();
+    const launcher = new FakeLauncherPort(git);
+    const orchToken = 'orch-a07-extra';
+    const hub = createHub({
+      dbPath: ':memory:',
+      config: makeTestConfig(),
+      orchestratorTokenHash: hashToken(orchToken),
+      hubHomeDir: tmpDir,
+      launcher,
+      git,
+      workerRuntime: createTestWorkerRuntime(tmpDir),
+      now: clock.now,
+    });
+    const orchConn = await connectInMemoryMcp(hub, orchToken, orchToken);
+    try {
+      const post = await callMcpTool<{ work_no: string }>(orchConn.client, 'post_contract', {
+        idempotency_key: 'a07_extra_post',
+        project: 'demo',
+        requirement: '追加コミット単独試験',
+        acceptance: ['条件'],
+      });
+      if (post.outcome !== 'accepted') throw new Error('unexpected');
+      const workNo = post.hub.work_no;
+
+      await callMcpTool(orchConn.client, 'propose_roster', {
+        idempotency_key: 'a07_extra_roster',
+        work_no: workNo,
+        slots: [
+          { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+          { phase: 'build', cli: 'codex', model: 'gpt-5' },
+          { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+        ],
+      });
+      await hub.jobs.drainJobs();
+
+      const d = getLaunchAt(launcher, 0);
+      const dConn = await connectInMemoryMcp(hub, d.token, orchToken);
+      await callMcpTool(dConn.client, 'claim_contract', { idempotency_key: 'a07_extra_dc' });
+      launcher.setCloneHead(d.clonePath, COMMIT_DESIGN_1);
+      launcher.nextDeliveryMap.set(COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV);
+      git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# Design');
+      await callMcpTool(dConn.client, 'submit_deliverable', {
+        idempotency_key: 'a07_extra_dd',
+        target_commit: COMMIT_DESIGN_1,
+        report: { summary: 'D', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        design: { doc_path: 'docs/design.md' },
+      });
+      await dConn.close();
+      await hub.jobs.drainJobs();
+
+      const ar = await callMcpTool<{ request_id: number }>(orchConn.client, 'submit_approval_request', {
+        idempotency_key: 'a07_extra_ar',
+        work_no: workNo,
+        design_commit: COMMIT_DESIGN_1_DELIV,
+        design_doc_path: 'docs/design.md',
+        key_points: 'K',
+        open_questions: [],
+        deferred_points: 'N',
+      });
+      if (ar.outcome !== 'accepted') throw new Error('unexpected');
+      await hub.stamps.submitDesignApproval(
+        {
+          decision: 'approve',
+          idempotency_key: 'a07_extra_st',
+          work_no: workNo,
+          shown_target: {
+            design_commit: COMMIT_DESIGN_1_DELIV,
+            roster_version: 1,
+            approval_request_id: ar.hub.request_id,
+          },
+          answers: [],
+          post_build_review: false,
+          approval_scope: 'until_merge_declaration',
+        },
+        { session_ref: 's-a07-extra' },
+      );
+      await hub.jobs.drainJobs();
+
+      const b = getLaunchAt(launcher, 1);
+      const bConn = await connectInMemoryMcp(hub, b.token, orchToken);
+      await callMcpTool(bConn.client, 'claim_contract', { idempotency_key: 'a07_extra_bc' });
+      launcher.setCloneHead(b.clonePath, COMMIT_BUILD_1);
+      launcher.nextDeliveryMap.set(COMMIT_BUILD_1, COMMIT_BUILD_1_DELIV);
+      await callMcpTool(bConn.client, 'submit_deliverable', {
+        idempotency_key: 'a07_extra_bd',
+        target_commit: COMMIT_BUILD_1,
+        report: { summary: 'B', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+      });
+      await bConn.close();
+      await hub.jobs.drainJobs();
+
+      const a = getLaunchAt(launcher, 2);
+      const aConn = await connectInMemoryMcp(hub, a.token, orchToken);
+      await callMcpTool(aConn.client, 'claim_contract', { idempotency_key: 'a07_extra_ac' });
+      await callMcpTool(aConn.client, 'submit_verdict', {
+        idempotency_key: 'a07_extra_av',
+        verdict: 'pass',
+        target_commit: COMMIT_BUILD_1_DELIV,
+        summary: 'OK',
+      });
+      await aConn.close();
+      await hub.jobs.drainJobs();
+
+      await callMcpTool(orchConn.client, 'declare_mergeable', {
+        idempotency_key: 'a07_extra_decl',
+        work_no: workNo,
+        target_commit: COMMIT_BUILD_1_DELIV,
+      });
+
+      // 作業側先頭は合格版のまま、基底側に追加コミットがあるだけの場合
+      git.mergeEvidenceValue = {
+        base_head: COMMIT_MERGE_1,
+        merged: true,
+        how: 'merge_commit',
+        merge_commit: COMMIT_MERGE_1,
+        work_side_head: COMMIT_BUILD_1_DELIV,
+        committer: { name: 'Supervisor', email: 'supervisor@example.invalid' },
+        by_supervisor: true,
+        commits_after_accept: [COMMIT_BUILD_2_DELIV],
+      };
+      await hub.jobs.runMergeCheckOnce();
+
+      const row = hub.db.prepare('SELECT state, merge_check FROM tickets WHERE work_no = ?').get(workNo) as {
+        state: string;
+        merge_check: string | null;
+      };
+      assert.equal(row.state, 'awaiting_merge');
+      assert.equal(row.merge_check, 'unconfirmed');
+      assert.deepEqual(getTransitionNos(hub, workNo), [1, 2, 4, 5, 29, 8, 29, 13]);
     } finally {
       await orchConn.close();
       await hub.close();

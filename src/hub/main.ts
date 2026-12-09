@@ -36,6 +36,7 @@ export interface StartMainOptions {
   env?: NodeJS.ProcessEnv;
   rng?: RandomBytesFn;
   startPeriodicMergeCheck?: boolean;
+  createHub?: typeof createHub;
 }
 
 export interface MainHandle {
@@ -232,7 +233,7 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
       chmodSync(dbPath, 0o600);
     }
 
-    const hub = createHub({
+    const hub = (options.createHub ?? createHub)({
       dbPath,
       config: resolvedConfig,
       orchestratorTokenHash,
@@ -243,14 +244,6 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
       rng,
       startPeriodicMergeCheck: false,
     });
-
-    // 付随ファイルの権限も 0600 に保つ
-    for (const target of dbFiles) {
-      const st = lstatIfExists(target);
-      if (st !== null) {
-        assertOwnedAndMode(st, target, 0o600, 'file');
-      }
-    }
 
     let stopUi: (() => Promise<void>) | null = null;
     let closed = false;
@@ -282,6 +275,14 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
     };
 
     try {
+      // 付随ファイルの権限も 0600 に保つ
+      for (const target of dbFiles) {
+        const st = lstatIfExists(target);
+        if (st !== null) {
+          assertOwnedAndMode(st, target, 0o600, 'file');
+        }
+      }
+
       const httpServer = await hub.startHttp(resolvedConfig.mcp_port);
 
       if (options.startUi !== undefined) {

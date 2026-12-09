@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { ListToolsResultSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
-import type { WorkNo } from '../../src/contracts/common.ts';
+import type { CheckRunView, WorkNo } from '../../src/contracts/common.ts';
 import { createHub, hashToken } from '../../src/hub/index.ts';
 import {
   COMMIT_BUILD_1_DELIV,
@@ -174,6 +174,16 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
       assert.ok(buildLaunch !== undefined);
       const buildConn = await connectInMemoryMcp(hub, buildLaunch.token, orchToken);
       try {
+        // 製造担当の tools/list
+        const buildTools = await buildConn.client.request({ method: 'tools/list', params: {} }, ListToolsResultSchema);
+        assert.deepEqual(buildTools.tools.map((t) => t.name).sort(), [
+          'claim_contract',
+          'get_board',
+          'post_message',
+          'register',
+          'submit_deliverable',
+        ]);
+
         // 製造担当の識別子が引数不足で submit_verdict を呼んでも forbidden であり、DT-20 に行が増えない
         const dt20Before = (hub.db.prepare('SELECT COUNT(*) AS cnt FROM idempotency').get() as { cnt: number }).cnt;
         const badVerdict = await callMcpTool(buildConn.client, 'submit_verdict', {});
@@ -183,8 +193,41 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
         }
         const dt20After = (hub.db.prepare('SELECT COUNT(*) AS cnt FROM idempotency').get() as { cnt: number }).cnt;
         assert.equal(dt20After, dt20Before);
+
+        // 製造を納品して検収担当を起動し、検収担当の tools/list を検証する
+        await callMcpTool(buildConn.client, 'claim_contract', { idempotency_key: 'mcp_b_claim_1' });
+        const commitBuild1 = '4444444444444444444444444444444444444441';
+        launcher.setCloneHead(buildLaunch.clonePath, commitBuild1);
+        launcher.nextDeliveryMap.set(commitBuild1, COMMIT_BUILD_1_DELIV);
+        const bDeliv = await callMcpTool(buildConn.client, 'submit_deliverable', {
+          idempotency_key: 'mcp_b_deliv_1',
+          target_commit: commitBuild1,
+          report: { summary: 'B', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        });
+        assert.equal(bDeliv.outcome, 'accepted');
       } finally {
         await buildConn.close();
+      }
+      await hub.jobs.drainJobs();
+
+      const acceptLaunch = launcher.launched[2];
+      assert.ok(acceptLaunch !== undefined);
+      const acceptConn = await connectInMemoryMcp(hub, acceptLaunch.token, orchToken);
+      try {
+        // 検収担当の tools/list
+        const acceptTools = await acceptConn.client.request(
+          { method: 'tools/list', params: {} },
+          ListToolsResultSchema,
+        );
+        assert.deepEqual(acceptTools.tools.map((t) => t.name).sort(), [
+          'claim_contract',
+          'get_board',
+          'post_message',
+          'register',
+          'submit_verdict',
+        ]);
+      } finally {
+        await acceptConn.close();
       }
     } finally {
       await orchConn.close();
@@ -1085,6 +1128,53 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
       assert.ok(a2 !== undefined);
       const a2Conn = await connectInMemoryMcp(hub, a2.token, orchToken);
       await callMcpTool(a2Conn.client, 'claim_contract', { idempotency_key: 'all11_ac2' });
+
+      // 検査行が2件ある状態で get_board (thread / my_queue) の checks 投影（§5.1）と ID 昇順を検証
+      const assertChecksProjection = (checks: CheckRunView[] | undefined) => {
+        assert.ok(checks !== undefined && checks.length === 2);
+        const [firstCheck, secondCheck] = checks;
+        assert.ok(firstCheck !== undefined && secondCheck !== undefined && firstCheck.id < secondCheck.id);
+        assert.deepEqual(
+          checks.map((c) => c.target_commit),
+          [COMMIT_BUILD_1_DELIV, b2DelivCommit],
+        );
+        for (const c of checks) {
+          assert.equal(typeof c.id, 'number');
+          assert.equal(c.all_required_ok, true);
+          assert.equal(typeof c.started_at, 'string');
+          assert.equal(typeof c.ended_at, 'string');
+          assert.ok(c.items.length >= 1);
+          for (const item of c.items) {
+            assert.deepEqual(Object.keys(item).sort(), [
+              'duration_ms',
+              'exit_code',
+              'idx',
+              'name',
+              'ok',
+              'output_truncated',
+              'required',
+            ]);
+          }
+        }
+      };
+
+      const threadWithChecks = await callMcpTool<{ checks?: CheckRunView[] }>(orchConn.client, 'get_board', {
+        scope: 'thread',
+        work_no: workNo,
+      });
+      assert.equal(threadWithChecks.outcome, 'unchanged');
+      if (threadWithChecks.outcome === 'unchanged') {
+        assertChecksProjection(threadWithChecks.hub.checks);
+      }
+
+      const myQueueWithChecks = await callMcpTool<{ checks?: CheckRunView[] }>(a2Conn.client, 'get_board', {
+        scope: 'my_queue',
+      });
+      assert.equal(myQueueWithChecks.outcome, 'unchanged');
+      if (myQueueWithChecks.outcome === 'unchanged') {
+        assertChecksProjection(myQueueWithChecks.hub.checks);
+      }
+
       // 10. submit_verdict (pass)
       const passVerdict = await callMcpTool<{
         delivery_id: number;

@@ -8,7 +8,14 @@ import { describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { CallToolResultSchema, ListToolsResultSchema } from '@modelcontextprotocol/sdk/types.js';
-import { computeIdempotencyDigest, hashToken, loadOrCreateSecretLine, startMain } from '../../src/hub/index.ts';
+import {
+  computeIdempotencyDigest,
+  createHub,
+  type HubInstance,
+  hashToken,
+  loadOrCreateSecretLine,
+  startMain,
+} from '../../src/hub/index.ts';
 import {
   callMcpTool,
   connectInMemoryMcp,
@@ -400,6 +407,40 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
           }),
         /連鎖検証に失敗/,
       );
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('A-08: createHub 後の台帳付随ファイル再検査で例外が出た場合もハブと台帳を閉じて再送出する', async () => {
+    const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'noraneko-recheck-a08-'));
+    try {
+      chmodSync(tmpHome, 0o700);
+      const configPath = path.join(tmpHome, 'hub-config.json');
+      writeFileSync(configPath, JSON.stringify(makeTestConfig()), { mode: 0o600 });
+      chmodSync(configPath, 0o600);
+
+      let createdHub: HubInstance | null = null;
+      await assert.rejects(
+        () =>
+          startMain({
+            env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
+            startPeriodicMergeCheck: false,
+            createHub: (opts) => {
+              const hub = createHub(opts);
+              createdHub = hub;
+              // createHub の後に ledger.db-wal が 0644 になった状態を再現する
+              chmodSync(`${opts.dbPath}-wal`, 0o644);
+              return hub;
+            },
+          }),
+        /権限が不正です/,
+      );
+
+      assert.ok(createdHub !== null);
+      const hubInstance = createdHub as HubInstance;
+      assert.equal(hubInstance.isAccepting(), false);
+      assert.throws(() => hubInstance.db.prepare('SELECT 1').get());
     } finally {
       rmSync(tmpHome, { recursive: true, force: true });
     }
