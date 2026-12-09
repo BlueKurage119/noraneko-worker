@@ -55,8 +55,16 @@ export interface FetchDeliveryRequest {
   delivery_id: number;
 }
 
+// 同一の専用参照に同じコミットが既にある場合も ok: true を返す（D-3）
 export type FetchDeliveryResult =
-  | { ok: true; ref: string; fetched_commit: Commit }
+  | {
+      ok: true;
+      ref: string;
+      fetched_commit: Commit;
+      parents: Commit[];
+      // Noraneko-Ticket: <作業番号> の末尾行（欠落や複数時は null）
+      ticket_trailer: string | null;
+    }
   | { ok: false; reason: 'fetch_failed' | 'commit_mismatch' | 'ref_exists'; message: string };
 
 export interface AdvanceWorkBranchRequest {

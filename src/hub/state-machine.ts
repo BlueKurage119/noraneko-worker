@@ -1,0 +1,225 @@
+import type { DatabaseSync } from 'node:sqlite';
+import type { DeliveryRef, IsoTime } from '../contracts/common.ts';
+import {
+  type Actor,
+  type ApprovalScope,
+  type AuthorKind,
+  type PostKind,
+  type Route,
+  stateLabel,
+  type TicketState,
+} from '../contracts/domain.ts';
+import { LedgerTransitionRow, TicketRow } from '../contracts/ledger-schema.ts';
+import type { TriggerOp } from '../contracts/transitions.ts';
+import { getTransitionRow } from './transition-table.ts';
+
+export type EvidenceKind =
+  | 'approval_record'
+  | 'delivery'
+  | 'verdict'
+  | 'approval_request'
+  | 'check_run'
+  | 'merge_evidence';
+
+export interface InsertPostParams {
+  ticketId: number;
+  kind: PostKind;
+  authorKind: AuthorKind;
+  authorRef: string;
+  to: readonly ('orchestrator' | 'design' | 'build' | 'accept' | 'supervisor')[];
+  summary: string;
+  refs: readonly DeliveryRef[];
+  at: IsoTime;
+}
+
+// DT-09 へ投稿を1件追記し、採番された post_id と thread_seq を返す
+export function insertPost(db: DatabaseSync, params: InsertPostParams): { postId: number; threadSeq: number } {
+  const row = db
+    .prepare('SELECT COALESCE(MAX(thread_seq), 0) AS max_seq FROM posts WHERE ticket_id = ?')
+    .get(params.ticketId) as { max_seq: number };
+  const nextThreadSeq = row.max_seq + 1;
+
+  const res = db
+    .prepare(
+      `INSERT INTO posts (
+        ticket_id, thread_seq, kind, author_kind, author_ref, to_json, summary, refs_json, at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      params.ticketId,
+      nextThreadSeq,
+      params.kind,
+      params.authorKind,
+      params.authorRef,
+      JSON.stringify(params.to),
+      params.summary,
+      JSON.stringify(params.refs),
+      params.at,
+    );
+
+  return {
+    postId: Number(res.lastInsertRowid),
+    threadSeq: nextThreadSeq,
+  };
+}
+
+export interface ApplyTransitionParams {
+  ticketId: number;
+  transitionNo: number;
+  operation: TriggerOp;
+  actor: Actor;
+  toState: TicketState;
+  toScope?: ApprovalScope | null;
+  fromReturnCountOverride?: number;
+  toReturnCount?: number;
+  actorKind: AuthorKind;
+  actorRef: string;
+  evidenceKind: EvidenceKind | null;
+  evidenceRef: string | null;
+  at: IsoTime;
+  noticeSummary?: string;
+}
+
+// 遷移表の照合を行い、tickets 更新・DT-04 追記・ハブ通知投稿を同一トランザクション内で実行する
+export function applyTransition(db: DatabaseSync, params: ApplyTransitionParams): { seq: number; ticketSeq: number } {
+  const def = getTransitionRow(params.transitionNo);
+  if (!def.inFirstScope) {
+    throw new Error(`遷移 No.${params.transitionNo} は最初の範囲の対象外です`);
+  }
+
+  // 操作と実行者の組が遷移表の commit 段に存在するか検証する
+  const commitStep = def.steps[def.steps.length - 1];
+  if (commitStep === undefined || commitStep.op !== params.operation || commitStep.actor !== params.actor) {
+    throw new Error(
+      `遷移 No.${params.transitionNo} の操作・実行者が一致しません（期待=${commitStep?.op}@${commitStep?.actor}, 実際=${params.operation}@${params.actor}）`,
+    );
+  }
+
+  const rawTicket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(params.ticketId);
+  if (rawTicket === undefined) {
+    throw new Error(`チケット id=${params.ticketId} が見つかりません`);
+  }
+  const ticket = TicketRow.parse(rawTicket);
+
+  // 遷移元の状態検証（No.1 は起票直後のため from === 'none'、テーブル上は 'opened' で挿入済み）
+  const isCreation = params.transitionNo === 1;
+  if (def.from === 'none') {
+    if (ticket.last_transition_seq !== 0) {
+      throw new Error(`遷移 No.1 は新規起票時にのみ実行できます（last_transition_seq=${ticket.last_transition_seq}）`);
+    }
+  } else {
+    if (!def.from.includes(ticket.state)) {
+      throw new Error(`遷移 No.${params.transitionNo} の遷移元状態が不正です（現在=${ticket.state}）`);
+    }
+  }
+
+  // ルート検証
+  if (!def.routes.includes(ticket.route)) {
+    throw new Error(`遷移 No.${params.transitionNo} はルート ${ticket.route} では許可されていません`);
+  }
+
+  // 遷移先の検証
+  if (def.to.kind === 'states') {
+    if (!def.to.states.includes(params.toState)) {
+      throw new Error(`遷移 No.${params.transitionNo} の遷移先 ${params.toState} が表と一致しません`);
+    }
+  }
+  if (params.transitionNo === 29 && params.toState !== ticket.state) {
+    throw new Error('遷移 No.29 は遷移元と同じ状態へのみ遷移できます');
+  }
+
+  const fromState: TicketState | null = isCreation ? null : ticket.state;
+  const fromRoute: Route | null = isCreation ? null : ticket.route;
+  const fromScope: ApprovalScope | null = isCreation ? null : ticket.approval_scope;
+  const toScope: ApprovalScope | null = params.toScope !== undefined ? params.toScope : ticket.approval_scope;
+  const fromReturnCount: number | null = isCreation ? null : (params.fromReturnCountOverride ?? ticket.return_count);
+  const toReturnCount: number = params.toReturnCount ?? ticket.return_count;
+
+  const seqRow = db
+    .prepare(
+      `SELECT
+        (SELECT COALESCE(MAX(seq), 0) FROM transitions) AS max_seq,
+        (SELECT COALESCE(MAX(ticket_seq), 0) FROM transitions WHERE ticket_id = ?) AS max_ticket_seq`,
+    )
+    .get(params.ticketId) as { max_seq: number; max_ticket_seq: number };
+
+  const nextSeq = seqRow.max_seq + 1;
+  const nextTicketSeq = seqRow.max_ticket_seq + 1;
+
+  const validatedRow = LedgerTransitionRow.parse({
+    seq: nextSeq,
+    ticket_id: params.ticketId,
+    ticket_seq: nextTicketSeq,
+    transition_no: params.transitionNo,
+    operation: params.operation,
+    from_state: fromState,
+    to_state: params.toState,
+    from_route: fromRoute,
+    to_route: ticket.route,
+    from_scope: fromScope,
+    to_scope: toScope,
+    from_return_count: fromReturnCount,
+    to_return_count: toReturnCount,
+    from_paused_json: null,
+    to_paused_json: null,
+    actor_kind: params.actorKind,
+    actor_ref: params.actorRef,
+    evidence_kind: params.evidenceKind,
+    evidence_ref: params.evidenceRef,
+    at: params.at,
+  });
+
+  db.prepare(
+    `INSERT INTO transitions (
+      seq, ticket_id, ticket_seq, transition_no, operation,
+      from_state, to_state, from_route, to_route, from_scope, to_scope,
+      from_return_count, to_return_count, from_paused_json, to_paused_json,
+      actor_kind, actor_ref, evidence_kind, evidence_ref, at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    validatedRow.seq,
+    validatedRow.ticket_id,
+    validatedRow.ticket_seq,
+    validatedRow.transition_no,
+    validatedRow.operation,
+    validatedRow.from_state,
+    validatedRow.to_state,
+    validatedRow.from_route,
+    validatedRow.to_route,
+    validatedRow.from_scope,
+    validatedRow.to_scope,
+    validatedRow.from_return_count,
+    validatedRow.to_return_count,
+    validatedRow.from_paused_json,
+    validatedRow.to_paused_json,
+    validatedRow.actor_kind,
+    validatedRow.actor_ref,
+    validatedRow.evidence_kind,
+    validatedRow.evidence_ref,
+    validatedRow.at,
+  );
+
+  db.prepare(
+    `UPDATE tickets
+     SET state = ?, approval_scope = ?, return_count = ?, last_transition_seq = ?, updated_at = ?
+     WHERE id = ?`,
+  ).run(params.toState, toScope, toReturnCount, nextSeq, params.at, params.ticketId);
+
+  // 遷移ごとにハブ名義の通知を投稿する
+  const defaultSummary = isCreation
+    ? `状態を「${stateLabel[params.toState]}」で起票しました（遷移 No.1）`
+    : `状態が「${stateLabel[ticket.state]}」から「${stateLabel[params.toState]}」へ遷移しました（遷移 No.${params.transitionNo}）`;
+
+  insertPost(db, {
+    ticketId: params.ticketId,
+    kind: 'notice',
+    authorKind: 'hub',
+    authorRef: 'hub',
+    to: ['orchestrator'],
+    summary: params.noticeSummary ?? defaultSummary,
+    refs: [],
+    at: params.at,
+  });
+
+  return { seq: nextSeq, ticketSeq: nextTicketSeq };
+}

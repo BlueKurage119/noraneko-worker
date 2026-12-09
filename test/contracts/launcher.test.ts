@@ -11,7 +11,7 @@ import {
   StartedFrame,
   type WriteFileRequestInput,
 } from '../../src/contracts/launcher.ts';
-import type { LauncherPort } from '../../src/contracts/ports.ts';
+import type { FetchDeliveryResult, LauncherPort } from '../../src/contracts/ports.ts';
 
 const VALID_COMMIT = '0123456789abcdef0123456789abcdef01234567';
 const VALID_HASH = 'a'.repeat(64);
@@ -181,5 +181,28 @@ describe('起動係 8操作の入出力（A-18）', () => {
     CheckCommandInput.parse({ name: 'cmd', argv: ['node', '-e', ''], required: true, timeout_ms: 1000 });
     assert.throws(() => CheckCommandInput.parse({ name: 'cmd', argv: [], required: true, timeout_ms: 1000 }));
     assert.throws(() => CheckCommandInput.parse({ name: 'cmd', argv: ['', '-v'], required: true, timeout_ms: 1000 }));
+  });
+
+  it('A-18: FetchDeliveryResult が親の配列と末尾行を持つ（D-3）', () => {
+    const okResult: FetchDeliveryResult = {
+      ok: true,
+      ref: 'refs/noraneko/deliveries/NRK-0000014/1',
+      fetched_commit: VALID_COMMIT,
+      parents: ['0123456789abcdef0123456789abcdef01234567'],
+      ticket_trailer: 'Noraneko-Ticket: NRK-0000014',
+    };
+    assert.equal(okResult.ok, true);
+    assert.equal(okResult.parents.length, 1);
+    assert.equal(okResult.ticket_trailer, 'Noraneko-Ticket: NRK-0000014');
+
+    const missingTrailer: FetchDeliveryResult = {
+      ok: true,
+      ref: 'refs/noraneko/deliveries/NRK-0000014/2',
+      fetched_commit: VALID_COMMIT,
+      parents: [],
+      ticket_trailer: null,
+    };
+    assert.equal(missingTrailer.ok, true);
+    assert.equal(missingTrailer.ticket_trailer, null);
   });
 });
