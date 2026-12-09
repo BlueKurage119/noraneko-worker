@@ -192,13 +192,14 @@ export async function runChecksAndSaveLogs(options: {
     if (item === undefined || buf === undefined) {
       throw new Error('検査結果の整合確認に失敗しました');
     }
-    const logPath = path.join(targetDir, `${req.run_id}-${idx}.log`);
-    writePrivateLogFile(logPath, buf);
+    const relLogPath = path.posix.join('logs', 'checks', options.work_no, `${req.run_id}-${idx}.log`);
+    const absLogPath = path.join(targetDir, `${req.run_id}-${idx}.log`);
+    writePrivateLogFile(absLogPath, buf);
     const { output_b64: _ignored, ...rest } = item;
     savedItems.push({
       ...rest,
       idx,
-      log_path: logPath,
+      log_path: relLogPath,
     });
   }
 

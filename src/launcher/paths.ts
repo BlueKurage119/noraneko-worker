@@ -1,5 +1,7 @@
 import {
+  chmodSync,
   closeSync,
+  fchmodSync,
   constants as fsConstants,
   fstatSync,
   lstatSync,
@@ -103,12 +105,18 @@ export function ensureDirUnderBase(baseReal: string, targetDir: string, mode: nu
       }
     }
     if (st === null) {
+      let created = false;
       try {
         mkdirSync(cur, { mode });
+        created = true;
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
           throw new LauncherOpError('internal', 'ディレクトリの作成に失敗しました');
         }
+      }
+      if (created) {
+        // umask の影響を受けないよう指定モードを明示する
+        chmodSync(cur, mode);
       }
       st = lstatSync(cur);
     }
@@ -170,6 +178,31 @@ export function verifyCloneGitStructure(cloneReal: string): string {
   }
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new LauncherOpError('path_not_allowed', 'クローンの .git は実ディレクトリである必要があります');
+  }
+  const objectsDir = path.join(gitDir, 'objects');
+  let objectsSt: ReturnType<typeof lstatSync>;
+  try {
+    objectsSt = lstatSync(objectsDir);
+  } catch {
+    throw new LauncherOpError('path_not_allowed', 'クローンの .git/objects が存在しません');
+  }
+  if (objectsSt.isSymbolicLink() || !objectsSt.isDirectory()) {
+    throw new LauncherOpError('path_not_allowed', 'クローンの .git/objects は実ディレクトリである必要があります');
+  }
+  for (const subDir of [path.join(objectsDir, 'info'), path.join(objectsDir, 'pack')]) {
+    try {
+      const subSt = lstatSync(subDir);
+      if (subSt.isSymbolicLink() || !subSt.isDirectory()) {
+        throw new LauncherOpError('path_not_allowed', '.git/objects 配下の要素は実ディレクトリである必要があります');
+      }
+    } catch (err) {
+      if (err instanceof LauncherOpError) {
+        throw err;
+      }
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new LauncherOpError('path_not_allowed', '.git/objects 構造の確認に失敗しました');
+      }
+    }
   }
   const forbiddenPaths = [
     path.join(gitDir, 'commondir'),
@@ -284,6 +317,8 @@ export function writeFileExclusiveNoFollow(filePath: string, data: Buffer, mode:
     throw new LauncherOpError('internal', 'ファイルの排他作成に失敗しました');
   }
   try {
+    // umask の影響を受けないよう指定モードを明示する
+    fchmodSync(fd, mode);
     let offset = 0;
     while (offset < data.length) {
       offset += writeSync(fd, data, offset, data.length - offset);

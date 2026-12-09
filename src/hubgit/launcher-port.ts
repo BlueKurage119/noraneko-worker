@@ -99,11 +99,14 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
         totalBytes += chunk.length;
         if (totalBytes > maxResponseBytes) {
           overflow = true;
+          child.stdout?.destroy();
+          child.stdin?.destroy();
           try {
             child.kill('SIGKILL');
           } catch {
             // 無視
           }
+          finish(internalError('起動係の応答サイズが上限を超えました'));
           return;
         }
         stdoutChunks.push(chunk);
@@ -205,10 +208,16 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
           if (protocolError === null) {
             protocolError = message;
           }
+          child.stdout?.destroy();
+          child.stdin?.destroy();
           try {
             child.kill('SIGKILL');
           } catch {
             // 無視
+          }
+          if (!settled) {
+            settled = true;
+            resolve(internalError(protocolError));
           }
         };
 
@@ -303,6 +312,9 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
             const line = lineBuffer.subarray(0, nlIdx);
             lineBuffer = lineBuffer.subarray(nlIdx + 1);
             processLine(line);
+            if (protocolError !== null) {
+              break;
+            }
           }
         });
 

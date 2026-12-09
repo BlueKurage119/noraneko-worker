@@ -47,6 +47,7 @@ import type { GroupChildEvent, GroupChildLaunchMessage } from './group-child.ts'
 import {
   atomicReplaceFileNoFollow,
   ensureDirUnderBase,
+  isStrictlyInside,
   readFileNoFollow,
   resolveExistingClonePath,
   resolveNewClonePath,
@@ -542,10 +543,36 @@ function inspectMcpFileBeforeLaunch(
     baseDir = cloneReal;
     relPath = config.raw.clis.agy.mcp_file.rel_path;
   } else {
+    let launchesRootSt: ReturnType<typeof lstatSync>;
+    try {
+      launchesRootSt = lstatSync(config.launchesRoot);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new LauncherOpError('not_found', '起動設定領域が存在しません');
+      }
+      throw new LauncherOpError('path_not_allowed', '起動設定領域の確認に失敗しました');
+    }
+    if (launchesRootSt.isSymbolicLink() || !launchesRootSt.isDirectory()) {
+      throw new LauncherOpError('path_not_allowed', '起動設定領域が不正です');
+    }
     const launchesRootReal = realpathSync(config.launchesRoot);
     const launchDir = path.join(launchesRootReal, String(launchId));
-    verifyNoSymlinkFromBase(launchesRootReal, launchDir);
+    let launchDirSt: ReturnType<typeof lstatSync>;
+    try {
+      launchDirSt = lstatSync(launchDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new LauncherOpError('not_found', '指定された起動 ID の領域が存在しません');
+      }
+      throw new LauncherOpError('path_not_allowed', '起動 ID 領域の確認に失敗しました');
+    }
+    if (launchDirSt.isSymbolicLink() || !launchDirSt.isDirectory()) {
+      throw new LauncherOpError('path_not_allowed', '起動 ID 領域が不正です');
+    }
     baseDir = realpathSync(launchDir);
+    if (!isStrictlyInside(launchesRootReal, baseDir)) {
+      throw new LauncherOpError('path_not_allowed', '起動 ID 領域の実パスが領域外です');
+    }
     relPath = cli === 'claude' ? config.raw.clis.claude.mcp_file.rel_path : config.raw.clis.copilot.mcp_file.rel_path;
     launchDirToRemove = baseDir;
   }
@@ -996,6 +1023,9 @@ export async function opMakeDeliveryCommit(
 
   // 先頭が申告と違う場合（比較更新後の競合を含む）
   const latestHead = await revParseCommit(deps.gitRunner, deps.config, deps.userInfo, cloneReal, 'HEAD');
+  if (currentHead === req.declared_commit && latestHead === req.declared_commit) {
+    throw new LauncherOpError('git_failed', '納品参照の更新に失敗しました');
+  }
   const same = await matchesExistingDeliveryCommit(
     deps,
     cloneReal,
@@ -1188,6 +1218,15 @@ export async function opRunChecks(deps: LauncherDeps, req: RunChecksRequest): Pr
         windowsHide: true,
       });
 
+      // spawn 直後、最初の await より前に close を登録して即終了コマンドを取り逃さない
+      let exitCode: number | null = null;
+      const exitPromise = new Promise<void>((resolve) => {
+        child.once('close', (code) => {
+          exitCode = code;
+          resolve();
+        });
+      });
+
       const chunks: Buffer[] = [];
       let keptBytes = 0;
       let totalRawBytes = 0;
@@ -1223,15 +1262,7 @@ export async function opRunChecks(deps: LauncherDeps, req: RunChecksRequest): Pr
       }
 
       let timedOut = false;
-      let exitCode: number | null = null;
       let timer: ReturnType<typeof setTimeout> | undefined;
-
-      const exitPromise = new Promise<void>((resolve) => {
-        child.once('close', (code) => {
-          exitCode = code;
-          resolve();
-        });
-      });
 
       const timeoutPromise = new Promise<void>((resolve) => {
         timer = setTimeout(() => {
@@ -1250,21 +1281,25 @@ export async function opRunChecks(deps: LauncherDeps, req: RunChecksRequest): Pr
         if (startedAt !== null) {
           const termRes = await terminateDirectProcessGroup(deps.processControl, pgid, startedAt);
           groupVerifiedGone = termRes.verifiedGone;
+          await Promise.race([exitPromise, deps.processControl.sleep(500)]);
         } else {
-          try {
-            deps.processControl.killProcess(-pgid, 'SIGKILL');
-          } catch {
-            // 無視
-          }
-          groupVerifiedGone = false;
+          // 開始時刻を照合できないときは SIGKILL を送らず、残存確認のみで判定する
+          const procs = await deps.processControl.listProcesses();
+          groupVerifiedGone = procs.every((p) => p.pgid !== pgid);
         }
-        await Promise.race([exitPromise, deps.processControl.sleep(500)]);
       } else if (startedAt !== null) {
         const termRes = await terminateDirectProcessGroup(deps.processControl, pgid, startedAt);
         groupVerifiedGone = termRes.verifiedGone;
       } else {
         const procs = await deps.processControl.listProcesses();
         groupVerifiedGone = procs.every((p) => p.pgid !== pgid);
+      }
+
+      if (groupVerifiedGone && startedAt !== null) {
+        const idx = activeGroups.findIndex((g) => g.pgid === pgid && g.startedAt === startedAt);
+        if (idx !== -1) {
+          activeGroups.splice(idx, 1);
+        }
       }
 
       if (!groupVerifiedGone) {

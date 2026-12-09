@@ -27,7 +27,9 @@ export NRK_BRANCH_CHECKOUT="$(pwd)"
 `NRK_NODE` と `NRK_GIT` は、監督の通常の権限で書き換えられない場所（例：`/usr/local/bin`、`/opt/homebrew/bin` のうち管理者所有のもの）を指すこと。ホームディレクトリの下（バージョン管理ツールの入れ先など）を指す場合は、管理者所有の場所に入れた Node を指定し直す。次のコマンドで所有者が `root` 又は管理者であることを確かめる。
 
 ```bash
-ls -lL "$NRK_NODE" "$NRK_GIT"
+ls -lde "$NRK_NODE" "$NRK_GIT"
+ls -ldeL "$NRK_NODE" "$NRK_GIT"
+ls -lde "$(dirname "$NRK_NODE")" "$(dirname "$NRK_GIT")"
 ```
 
 ---
@@ -85,7 +87,9 @@ npm ci
 sudo mkdir -p "$NRK_INSTALL_DIR"
 sudo chown root:wheel "$NRK_INSTALL_DIR"
 sudo chmod 0755 "$NRK_INSTALL_DIR"
-ls -ld "$NRK_INSTALL_DIR"
+ls -lde "$NRK_INSTALL_DIR" "$(dirname "$NRK_INSTALL_DIR")"
+ls -lde "$NRK_NODE" "$(dirname "$NRK_NODE")"
+ls -ldeL "$NRK_NODE"
 ```
 
 ### 2.2 コードと依存の配置
@@ -230,8 +234,10 @@ chmod -R u+rwX,go+rX,go-w "$NRK_TEST_REPO"
 ```bash
 sudo mkdir -p "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
 sudo chown "${NRK_WORKER}:staff" "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
-sudo chmod 0755 "$NRK_WORK_ROOT" "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
+sudo chmod 0755 "$NRK_WORK_ROOT" "$NRK_WORK_ROOT/clones"
+sudo chmod 0700 "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
 sudo chmod +a "$NRK_SUPERVISOR allow list,search,read,readattr,readextattr,readsecurity,file_inherit,directory_inherit" "$NRK_WORK_ROOT/clones"
+ls -lde "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
 ```
 
 ---
@@ -320,7 +326,7 @@ printf '{}' | sudo -n -u "$NRK_WORKER" "$NRK_LAUNCHER" unknown-op; printf 'exit=
 試験完了後、試験用のクローンと試験用本線の使い捨て参照だけを消す。自分が起動していないプロセスを一括終了するコマンド（`pkill node` 等）は実行しない。
 
 ```bash
-sudo rm -rf "$NRK_WORK_ROOT"/clones/verify-*
+find "$NRK_WORK_ROOT/clones" -maxdepth 1 -name 'verify-*' -exec sudo rm -rf {} +
 
 for ref in $("$NRK_GIT" -C "$NRK_TEST_REPO" for-each-ref --format='%(refname)' 'refs/heads/verify-*' refs/noraneko/); do
   "$NRK_GIT" -C "$NRK_TEST_REPO" update-ref -d "$ref"

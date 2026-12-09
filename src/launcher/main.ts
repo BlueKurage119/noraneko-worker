@@ -15,15 +15,41 @@ import {
 
 function writeStdoutLine(line: string): Promise<void> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const onError = (err: Error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      process.stdout.off('drain', onDrain);
+      reject(err);
+    };
+    const onDrain = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      process.stdout.off('error', onError);
+      resolve();
+    };
+    process.stdout.once('error', onError);
     const ok = process.stdout.write(`${line}\n`, 'utf8', (err) => {
+      if (settled) {
+        return;
+      }
       if (err) {
+        settled = true;
+        process.stdout.off('drain', onDrain);
+        process.stdout.off('error', onError);
         reject(err);
       } else if (ok) {
+        settled = true;
+        process.stdout.off('error', onError);
         resolve();
       }
     });
-    if (!ok) {
-      process.stdout.once('drain', resolve);
+    if (!ok && !settled) {
+      process.stdout.once('drain', onDrain);
     }
   });
 }
@@ -104,8 +130,30 @@ async function main(): Promise<number> {
       let writeQueue = Promise.resolve();
       let writeFailed = false;
       let sentErrorCode: LauncherOpError['code'] | null = null;
+      let activeGroup: { readonly pgid: number; readonly pg_started_at: string } | null = null;
+      let killAttemptPromise: Promise<void> | null = null;
+
+      const tryKillActiveGroup = () => {
+        if (activeGroup !== null && killAttemptPromise === null) {
+          const target = activeGroup;
+          killAttemptPromise = dispatchStandardOperation(deps, 'kill-process-group', target)
+            .then(() => undefined)
+            .catch(() => undefined);
+        }
+      };
+
+      const onStdoutError = () => {
+        writeFailed = true;
+        tryKillActiveGroup();
+      };
+      process.stdout.on('error', onStdoutError);
 
       const enqueueFrame = (frame: LaunchFrame) => {
+        if (frame.type === 'started') {
+          activeGroup = { pgid: frame.pgid, pg_started_at: frame.pg_started_at };
+        } else if (frame.type === 'exit' || frame.type === 'error') {
+          activeGroup = null;
+        }
         if (frame.type === 'error') {
           sentErrorCode = frame.error.code;
         }
@@ -117,20 +165,29 @@ async function main(): Promise<number> {
             await writeStdoutLine(JSON.stringify(frame));
           } catch {
             writeFailed = true;
+            tryKillActiveGroup();
           }
         });
       };
 
-      const completed = await dispatchLaunchCliOperation(deps, req as LaunchCliRequest, enqueueFrame);
-      await writeQueue;
-      if (writeFailed) {
-        process.stderr.write('標準出力への書込みに失敗しました\n');
-        return 3;
+      try {
+        const completed = await dispatchLaunchCliOperation(deps, req as LaunchCliRequest, enqueueFrame);
+        await writeQueue;
+        if (writeFailed) {
+          tryKillActiveGroup();
+          if (killAttemptPromise !== null) {
+            await killAttemptPromise;
+          }
+          process.stderr.write('標準出力への書込みに失敗しました\n');
+          return 3;
+        }
+        if (!completed) {
+          return sentErrorCode !== null ? exitCodeForError(sentErrorCode) : 3;
+        }
+        return 0;
+      } finally {
+        process.stdout.off('error', onStdoutError);
       }
-      if (!completed) {
-        return sentErrorCode !== null ? exitCodeForError(sentErrorCode) : 3;
-      }
-      return 0;
     }
 
     const result = await dispatchStandardOperation(deps, op, req);

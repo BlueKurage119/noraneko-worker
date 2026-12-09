@@ -468,13 +468,21 @@ process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at:
     });
     assert.equal(adv2.ok, true);
 
-    // 基底ブランチ名（main や noraneko/ 外）は reject
+    // 基底ブランチ名（main や noraneko/ 外、WorkNo 形式外）は reject
     await assert.rejects(() =>
       gitPort.advanceWorkBranch({
         repo_path: repoPath,
         work_branch: 'main',
         new_commit: c2,
         expected_old: baseCommit,
+      }),
+    );
+    await assert.rejects(() =>
+      gitPort.advanceWorkBranch({
+        repo_path: repoPath,
+        work_branch: 'noraneko/invalid-work-no',
+        new_commit: c2,
+        expected_old: null,
       }),
     );
   });
@@ -503,9 +511,10 @@ process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at:
     assert.equal(okRun.all_required_ok, true);
     assert.equal(okRun.items.length, 2);
     const log0 = okRun.items[0]?.log_path ?? '';
-    assert.ok(log0.endsWith(path.join('logs', 'checks', 'NRK-0000045', '1-0.log')));
-    assert.equal(statSync(log0).mode & 0o777, 0o600);
-    assert.equal(readFileSync(log0, 'utf8'), 'check ok\n');
+    assert.equal(log0, path.posix.join('logs', 'checks', 'NRK-0000045', '1-0.log'));
+    const absLog0 = path.join(logRoot, log0);
+    assert.equal(statSync(absLog0).mode & 0o777, 0o600);
+    assert.equal(readFileSync(absLog0, 'utf8'), 'check ok\n');
 
     // 必須項目失敗時は all_required_ok=false
     const reqFailRun = await runChecksAndSaveLogs({
@@ -695,5 +704,107 @@ process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at:
     });
     assert.equal(evSquash.merged, false);
     assert.equal(evSquash.how, 'squash_or_other');
+  });
+
+  it('指摘対応: 本線ローカル設定に user.* がなくても fetchDelivery と advanceWorkBranch が成功し、onFrame 例外で速やかに internal が返る', async () => {
+    const noUserRepo = path.join(tmpRoot, 'no-user-repo');
+    mkdirSync(noUserRepo, { mode: 0o755 });
+    execFileSync(GIT_PATH, ['init', '-b', 'main'], { cwd: noUserRepo });
+    writeFileSync(path.join(noUserRepo, 'AGENTS.md'), 'rules\n', 'utf8');
+    execFileSync(GIT_PATH, ['add', 'AGENTS.md'], { cwd: noUserRepo });
+    execFileSync(GIT_PATH, ['-c', 'user.name=Init', '-c', 'user.email=init@example.com', 'commit', '-m', 'init'], {
+      cwd: noUserRepo,
+    });
+    const initHead = execFileSync(GIT_PATH, ['rev-parse', 'HEAD'], { cwd: noUserRepo, encoding: 'utf8' }).trim();
+
+    const launcherCfgNoUser = path.join(tmpRoot, 'launcher-config-nouser.json');
+    const baseCfg = JSON.parse(readFileSync(configPath, 'utf8')) as { repositories: string[] };
+    baseCfg.repositories.push(noUserRepo);
+    writeFileSync(launcherCfgNoUser, JSON.stringify(baseCfg, null, 2), 'utf8');
+
+    const port = createLauncherPort({
+      executable: process.execPath,
+      fixedArgs: [MAIN_TS, '--config', launcherCfgNoUser],
+    });
+    const cloneNoUser = path.join(workRoot, 'clones', 'no-user-clone');
+    const cRes = await port.createClone({
+      repo_path: noUserRepo,
+      base_commit: initHead,
+      work_branch: 'noraneko/NRK-0000069/build',
+      clone_path: cloneNoUser,
+      author: { name: 'Worker', email: 'worker@example.com' },
+    });
+    assert.equal(cRes.ok, true);
+
+    const dRes = await port.makeDeliveryCommit({
+      clone_path: cloneNoUser,
+      work_branch: 'noraneko/NRK-0000069/build',
+      declared_commit: initHead,
+      message: 'user未設定確認\n\nNoraneko-Ticket: NRK-0000069',
+      author: { name: 'Worker', email: 'worker@example.com' },
+      base_delivery_commit: initHead,
+    });
+    assert.equal(dRes.ok, true);
+    if (!dRes.ok) {
+      throw new Error('makeDeliveryCommit failed');
+    }
+
+    const gitPortNoUser = createHubGitPort({
+      gitPath: GIT_PATH,
+      workRoot,
+      repositories: [{ repo_path: noUserRepo, default_base_branch: 'main' }],
+      author: { name: 'Supervisor', email: 'supervisor@example.com' },
+    });
+    const fRes = await gitPortNoUser.fetchDelivery({
+      repo_path: noUserRepo,
+      clone_path: cloneNoUser,
+      commit: dRes.result.delivery_commit,
+      work_no: 'NRK-0000069',
+      delivery_id: 1,
+    });
+    assert.equal(fRes.ok, true);
+
+    const advRes = await gitPortNoUser.advanceWorkBranch({
+      repo_path: noUserRepo,
+      work_branch: 'noraneko/NRK-0000069',
+      new_commit: dRes.result.delivery_commit,
+      expected_old: null,
+    });
+    assert.equal(advRes.ok, true);
+
+    // 5. onFrame で例外を投げたとき internal で速やかに返る
+    const errLaunch = await port.launchCli(
+      {
+        launch_id: 7777,
+        cli: 'codex',
+        clone_path: cloneNoUser,
+        args: [
+          'exec',
+          '--sandbox',
+          'danger-full-access',
+          '--json',
+          '-c',
+          'mcp_servers.hub.url="http://127.0.0.1:43210/mcp"',
+          '-c',
+          'mcp_servers.hub.bearer_token_env_var="NORANEKO_MCP_TOKEN"',
+          '-c',
+          'mcp_servers.hub.default_tools_approval_mode="approve"',
+          '--',
+          'テスト',
+        ],
+        env: {
+          NORANEKO_MCP_URL: 'http://127.0.0.1:43210/mcp',
+          NORANEKO_MCP_TOKEN: 'secret-token-value',
+        },
+        author: { name: 'Worker', email: 'worker@example.com' },
+      },
+      () => {
+        throw new Error('boom in onFrame');
+      },
+    );
+    assert.equal(errLaunch.ok, false);
+    if (!errLaunch.ok) {
+      assert.equal(errLaunch.error.code, 'internal');
+    }
   });
 });

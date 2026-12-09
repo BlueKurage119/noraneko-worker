@@ -141,7 +141,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
         clone: ['.agents/mcp_config.json', 'allowed-note.txt'],
         launch_dir: ['claude-mcp.json', 'copilot-mcp.json'],
       },
-      check_executables: [FAKE_CHECK],
+      check_executables: [FAKE_CHECK, process.execPath],
     };
     writeFileSync(configPath, JSON.stringify(cfg, null, 2), 'utf8');
   });
@@ -923,5 +923,140 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
         .includes('未実行'),
     );
     assert.equal(existsSync(path.dirname(run2.checkout_path)), false);
+  });
+
+  it('指摘対応: 即終了run-checks、未write-fileのlaunch-cli、.git/objectsリンク、startedAt欠落時、update-ref失敗を検証する', async () => {
+    const config = loadLauncherConfig(configPath);
+    const deps = createLauncherDeps({ config });
+
+    // 1. 即終了するコマンド（node -e ""）が timed_out にならず ok になる
+    const fastRun = (await dispatchStandardOperation(deps, 'run-checks', {
+      repo_path: repoPath,
+      target_commit: baseCommit,
+      run_id: 101,
+      commands: [{ name: 'fast-node', argv: [process.execPath, '-e', ''], required: true, timeout_ms: 3000 }],
+    })) as {
+      items: { name: string; ok: boolean; timed_out: boolean; exit_code: number | null }[];
+    };
+    assert.equal(fastRun.items[0]?.ok, true);
+    assert.equal(fastRun.items[0]?.timed_out, false);
+    assert.equal(fastRun.items[0]?.exit_code, 0);
+
+    // 10. write-file をせずに claude の launch-cli を呼ぶと not_found（終了コード1）
+    const cloneNoMcp = path.join(workRoot, 'clones', 'review-no-mcp');
+    await dispatchStandardOperation(deps, 'create-clone', {
+      repo_path: repoPath,
+      base_commit: baseCommit,
+      work_branch: 'noraneko/NRK-0000014/no-mcp',
+      clone_path: cloneNoMcp,
+      author: { name: 'Worker', email: 'worker@example.com' },
+    });
+    const noMcpCli = await runMainCli(
+      ['--config', configPath, 'launch-cli'],
+      JSON.stringify({
+        launch_id: 9999,
+        cli: 'claude',
+        clone_path: cloneNoMcp,
+        args: [
+          '-p',
+          'テスト',
+          '--mcp-config',
+          path.join(workRoot, 'launches', '9999', 'claude-mcp.json'),
+          '--strict-mcp-config',
+          '--setting-sources',
+          'project',
+          '--output-format',
+          'stream-json',
+          '--verbose',
+          '--allowedTools',
+          'Read',
+        ],
+        env: {
+          NORANEKO_MCP_URL: 'http://127.0.0.1:43210/mcp',
+          NORANEKO_MCP_TOKEN: 'secret-token-value',
+        },
+        author: { name: 'Worker', email: 'worker@example.com' },
+      }),
+    );
+    assert.equal(noMcpCli.code, 1);
+    const noMcpFrame = JSON.parse(noMcpCli.stdout.trim()) as { type: string; error?: { code?: string } };
+    assert.equal(noMcpFrame.type, 'error');
+    assert.equal(noMcpFrame.error?.code, 'not_found');
+
+    // 4. .git/objects をリンクに差し替えたクローンで操作が path_not_allowed
+    const cloneLinkObj = path.join(workRoot, 'clones', 'review-link-objects');
+    await dispatchStandardOperation(deps, 'create-clone', {
+      repo_path: repoPath,
+      base_commit: baseCommit,
+      work_branch: 'noraneko/NRK-0000014/link-obj',
+      clone_path: cloneLinkObj,
+      author: { name: 'Worker', email: 'worker@example.com' },
+    });
+    const objDir = path.join(cloneLinkObj, '.git', 'objects');
+    const objMoved = path.join(tmpRoot, 'moved-objects');
+    rmSync(objMoved, { recursive: true, force: true });
+    rmSync(objDir, { recursive: true, force: true });
+    mkdirSync(objMoved, { mode: 0o755 });
+    symlinkSync(objMoved, objDir);
+    await assert.rejects(
+      () => dispatchStandardOperation(deps, 'clone-status', { clone_path: cloneLinkObj }),
+      (err: unknown) => (err as { code?: string }).code === 'path_not_allowed',
+    );
+
+    // 2 & 9. startedAt === null でタイムアウトしても SIGKILL を送らず listProcesses で確認する
+    let killCalled = 0;
+    const mockCtrl: ProcessControl = {
+      listProcesses: async () => [],
+      killProcess: () => {
+        killCalled += 1;
+      },
+      selfUid: () => (typeof process.geteuid === 'function' ? process.geteuid() : 0),
+      selfPid: () => process.pid,
+      sleep: () => Promise.resolve(),
+      nowMs: () => performance.now(),
+    };
+    const depsNoLeader = createLauncherDeps({ config, processControl: mockCtrl });
+    const noLeaderRun = (await dispatchStandardOperation(depsNoLeader, 'run-checks', {
+      repo_path: repoPath,
+      target_commit: baseCommit,
+      run_id: 102,
+      commands: [{ name: 'slow-cmd', argv: [FAKE_CHECK, 'sleep', '300'], required: true, timeout_ms: 20 }],
+    })) as {
+      items: { timed_out: boolean; ok: boolean }[];
+    };
+    assert.equal(noLeaderRun.items[0]?.timed_out, true);
+    assert.equal(noLeaderRun.items[0]?.ok, false);
+    assert.equal(killCalled, 0);
+
+    // 13. make-delivery-commit で update-ref 失敗後に先頭が declared_commit のままなら git_failed
+    const cloneDelivFail = path.join(workRoot, 'clones', 'review-deliv-fail');
+    const cRes = (await dispatchStandardOperation(deps, 'create-clone', {
+      repo_path: repoPath,
+      base_commit: baseCommit,
+      work_branch: 'noraneko/NRK-0000014/deliv-fail',
+      clone_path: cloneDelivFail,
+      author: { name: 'Worker', email: 'worker@example.com' },
+    })) as { head: string };
+    const failingGitDeps = createLauncherDeps({
+      config,
+      gitRunner: async (args, opts) => {
+        if (args.includes('update-ref')) {
+          return { code: 1, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.from('lock failed') };
+        }
+        return deps.gitRunner(args, opts);
+      },
+    });
+    await assert.rejects(
+      () =>
+        dispatchStandardOperation(failingGitDeps, 'make-delivery-commit', {
+          clone_path: cloneDelivFail,
+          work_branch: 'noraneko/NRK-0000014/deliv-fail',
+          declared_commit: cRes.head,
+          message: '失敗確認\n\nNoraneko-Ticket: NRK-0000014',
+          author: { name: 'Worker', email: 'worker@example.com' },
+          base_delivery_commit: baseCommit,
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'git_failed',
+    );
   });
 });

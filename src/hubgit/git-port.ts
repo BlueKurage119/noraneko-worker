@@ -23,7 +23,7 @@ interface GitExecResult {
   readonly stderr: Buffer;
 }
 
-function buildHubGitEnv(gitPath: string): Record<string, string> {
+function buildHubGitEnv(gitPath: string, extraEnv?: Readonly<Record<string, string>>): Record<string, string> {
   return {
     PATH: `${path.dirname(gitPath)}${path.delimiter}/usr/bin${path.delimiter}/bin`,
     LC_ALL: 'C',
@@ -37,6 +37,7 @@ function buildHubGitEnv(gitPath: string): Record<string, string> {
     GIT_NO_REPLACE_OBJECTS: '1',
     GIT_NO_LAZY_FETCH: '1',
     GIT_OPTIONAL_LOCKS: '0',
+    ...(extraEnv ?? {}),
   };
 }
 
@@ -64,10 +65,35 @@ function runHubGit(
   repoDir: string,
   args: readonly string[],
   extraConfigArgs?: readonly string[],
+  extraEnv?: Readonly<Record<string, string>>,
 ): Promise<GitExecResult> {
   const fullArgs = [...commonGitArgs(), ...(extraConfigArgs ?? []), '-C', repoDir, ...args];
   return new Promise((resolve, reject) => {
     const child = spawn(gitPath, fullArgs, {
+      env: buildHubGitEnv(gitPath, extraEnv),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    child.stdout?.on('data', (c: Buffer) => stdoutChunks.push(c));
+    child.stderr?.on('data', (c: Buffer) => stderrChunks.push(c));
+    child.on('error', (err) => reject(err));
+    child.on('close', (code) => {
+      resolve({
+        code,
+        stdout: Buffer.concat(stdoutChunks),
+        stderr: Buffer.concat(stderrChunks),
+      });
+    });
+  });
+}
+
+function runHubGitWithCwd(gitPath: string, cwd: string, args: readonly string[]): Promise<GitExecResult> {
+  const fullArgs = [...commonGitArgs(), ...args];
+  return new Promise((resolve, reject) => {
+    const child = spawn(gitPath, fullArgs, {
+      cwd,
       env: buildHubGitEnv(gitPath),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
@@ -112,7 +138,12 @@ function isStrictlyInside(parentReal: string, candidatePath: string): boolean {
 }
 
 // 送信元クローンの境界と構成を検証する（設計書 4.2）
-async function validateSourceClone(gitPath: string, workRootReal: string, clonePath: string): Promise<string | null> {
+async function validateSourceClone(
+  gitPath: string,
+  workRootReal: string,
+  repoReal: string,
+  clonePath: string,
+): Promise<string | null> {
   if (!path.isAbsolute(clonePath) || clonePath.includes('\0')) {
     return null;
   }
@@ -213,7 +244,8 @@ async function validateSourceClone(gitPath: string, workRootReal: string, cloneP
     return null;
   }
 
-  const cfgRes = await runHubGit(gitPath, cloneReal, [
+  // -C を付けず監督側の安全な場所を cwd にして config ファイル単体を読み取る
+  const cfgRes = await runHubGitWithCwd(gitPath, repoReal, [
     'config',
     '--file',
     gitConfigPath,
@@ -442,6 +474,12 @@ export function createHubGitPort(options: {
   }
 
   const gitPath = options.gitPath;
+  const authorEnv: Readonly<Record<string, string>> = {
+    GIT_AUTHOR_NAME: authorParsed.data.name,
+    GIT_AUTHOR_EMAIL: authorParsed.data.email,
+    GIT_COMMITTER_NAME: authorParsed.data.name,
+    GIT_COMMITTER_EMAIL: authorParsed.data.email,
+  };
 
   function resolveRepo(repoPath: string): { readonly repoReal: string; readonly defaultBaseBranch: string } {
     if (!path.isAbsolute(repoPath) || repoPath.includes('\0')) {
@@ -489,7 +527,7 @@ export function createHubGitPort(options: {
         throw new Error('delivery_id が不正です');
       }
 
-      const cloneReal = await validateSourceClone(gitPath, workRootReal, req.clone_path);
+      const cloneReal = await validateSourceClone(gitPath, workRootReal, repoReal, req.clone_path);
       if (cloneReal === null) {
         return {
           ok: false,
@@ -544,10 +582,10 @@ export function createHubGitPort(options: {
           cloneReal,
           `${req.commit}:${tmpRef}`,
         ],
-        ['-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always'],
+        ['-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always', '-c', 'safe.directory='],
       );
       if (fetchRes.code !== 0) {
-        await runHubGit(gitPath, repoReal, ['update-ref', '-d', tmpRef]).catch(() => undefined);
+        await runHubGit(gitPath, repoReal, ['update-ref', '-d', tmpRef], undefined, authorEnv).catch(() => undefined);
         return {
           ok: false,
           reason: 'fetch_failed',
@@ -579,13 +617,13 @@ export function createHubGitPort(options: {
           };
         }
 
-        const updateRes = await runHubGit(gitPath, repoReal, [
-          'update-ref',
-          '--no-deref',
-          finalRef,
-          req.commit,
-          ZERO_OID,
-        ]);
+        const updateRes = await runHubGit(
+          gitPath,
+          repoReal,
+          ['update-ref', '--no-deref', finalRef, req.commit, ZERO_OID],
+          undefined,
+          authorEnv,
+        );
         if (updateRes.code !== 0) {
           const reread = await readExactDirectRefCommit(gitPath, repoReal, finalRef);
           if (reread === req.commit) {
@@ -600,7 +638,7 @@ export function createHubGitPort(options: {
 
         return toSuccessResult(shape);
       } finally {
-        await runHubGit(gitPath, repoReal, ['update-ref', '-d', tmpRef]).catch(() => undefined);
+        await runHubGit(gitPath, repoReal, ['update-ref', '-d', tmpRef], undefined, authorEnv).catch(() => undefined);
       }
     },
 
@@ -608,6 +646,10 @@ export function createHubGitPort(options: {
       const { repoReal, defaultBaseBranch } = resolveRepo(req.repo_path);
       if (!req.work_branch.startsWith('noraneko/') || req.work_branch.includes('\0')) {
         throw new Error('work_branch は noraneko/ 配下である必要があります');
+      }
+      const workNoPart = req.work_branch.slice('noraneko/'.length);
+      if (!WorkNo.safeParse(workNoPart).success) {
+        throw new Error('work_branch は noraneko/<作業番号> 形式である必要があります');
       }
       if (req.work_branch === defaultBaseBranch) {
         throw new Error('登録された基底ブランチは更新対象にできません');
@@ -655,13 +697,13 @@ export function createHubGitPort(options: {
         }
       }
 
-      const updateRes = await runHubGit(gitPath, repoReal, [
-        'update-ref',
-        '--no-deref',
-        fullRef,
-        req.new_commit,
-        actualOld ?? ZERO_OID,
-      ]);
+      const updateRes = await runHubGit(
+        gitPath,
+        repoReal,
+        ['update-ref', '--no-deref', fullRef, req.new_commit, actualOld ?? ZERO_OID],
+        undefined,
+        authorEnv,
+      );
       if (updateRes.code !== 0) {
         const rereadOld = await readExactDirectRefCommit(gitPath, repoReal, fullRef);
         return {

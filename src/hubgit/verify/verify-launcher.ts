@@ -577,24 +577,39 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
     if (baseHead === null) {
       record('実機04', '未実行', t0, '本線の main ブランチが存在しないため未実行');
     } else {
-      const refName = `refs/heads/verify-push-${runTag}`;
-      const res = await execCommand('/usr/bin/sudo', [
-        '-u',
-        args.workerUser,
-        args.gitPath,
-        '-C',
-        args.repo,
-        'push',
-        args.repo,
-        `${baseHead}:${refName}`,
-      ]);
-      const pushed = (await gitPort.branchHead({ repo_path: args.repo, branch: `verify-push-${runTag}` })) !== null;
-      record(
-        '実機04',
-        res.code !== 0 && !pushed ? '合格' : '不合格',
-        t0,
-        `本線への push 試行: code=${String(res.code)}, 参照増加=${String(pushed)}`,
-      );
+      const clone04 = path.join(args.workRoot, 'clones', `verify-04-${runTag}`);
+      const cRes = await launcherPort.createClone({
+        repo_path: args.repo,
+        base_commit: baseHead,
+        work_branch: `noraneko/NRK-0000014/v04-${runTag}`,
+        clone_path: clone04,
+        author: { name: 'Verify Worker', email: 'worker@example.com' },
+      });
+      if (!cRes.ok) {
+        record('実機04', '不合格', t0, `create-clone 失敗: ${cRes.error.code}`);
+      } else {
+        const refName = `refs/heads/verify-push-${runTag}`;
+        const res = await execCommand('/usr/bin/sudo', [
+          '-u',
+          args.workerUser,
+          args.gitPath,
+          '-C',
+          clone04,
+          'push',
+          'origin',
+          `${baseHead}:${refName}`,
+        ]);
+        const pushed = (await gitPort.branchHead({ repo_path: args.repo, branch: `verify-push-${runTag}` })) !== null;
+        const notDubious = !/dubious ownership/i.test(res.stderr);
+        const denied = /permission denied|operation not permitted/i.test(res.stderr);
+        const passed = res.code !== 0 && !pushed && notDubious && denied;
+        record(
+          '実機04',
+          passed ? '合格' : '不合格',
+          t0,
+          `本線への push 試行: code=${String(res.code)}, 参照増加=${String(pushed)}, 権限拒否=${String(denied)}, dubious除外=${String(notDubious)}`,
+        );
+      }
     }
   }
 
@@ -780,7 +795,7 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
             clone_path: clone06,
             commit: dRes.result.delivery_commit,
             work_no: 'NRK-0000014',
-            delivery_id: Number(runTag.slice(-6)),
+            delivery_id: Number(runTag.slice(-6)) + 1,
           });
           const mainAfter = await gitPort.branchHead({ repo_path: args.repo, branch: 'main' });
           const baseTreeRes = await execCommand(args.gitPath, ['-C', args.repo, 'rev-parse', `${baseHead}^{tree}`]);
