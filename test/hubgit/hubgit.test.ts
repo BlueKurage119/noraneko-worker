@@ -179,10 +179,15 @@ describe('ハブ側（LauncherPort・HubGitPort・検査ログ）の受け入れ
     writeFileSync(
       fakeSudoPath,
       `#!/usr/bin/env node
-import { writeFileSync } from 'node:fs';
-writeFileSync(${JSON.stringify(argvDumpPath)}, JSON.stringify(process.argv.slice(2)));
-// started の後 exit 無しで終了（終端欠落）
-process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at: 'Mon Dec 9 00:00:00 2026' }) + '\\n');
+import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(argvDumpPath)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+const op = process.argv[process.argv.length - 1];
+if (op === 'kill-process-group') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { killed: true, already_exited: false } }) + '\\n');
+} else {
+  // started の後 exit 無しで終了（終端欠落）
+  process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at: 'Mon Dec 9 00:00:00 2026' }) + '\\n');
+}
 `,
       'utf8',
     );
@@ -220,8 +225,19 @@ process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at:
     if (!brokenCliRes.ok) {
       assert.equal(brokenCliRes.error.code, 'internal');
     }
-    const dumpedArgv = JSON.parse(readFileSync(argvDumpPath, 'utf8'));
-    assert.deepEqual(dumpedArgv, ['-n', '-u', 'noraneko-worker', '--', '/opt/noraneko/launcher', 'launch-cli']);
+    const dumpedArgvs = readFileSync(argvDumpPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as string[]);
+    assert.deepEqual(dumpedArgvs[0], ['-n', '-u', 'noraneko-worker', '--', '/opt/noraneko/launcher', 'launch-cli']);
+    assert.deepEqual(dumpedArgvs[1], [
+      '-n',
+      '-u',
+      'noraneko-worker',
+      '--',
+      '/opt/noraneko/launcher',
+      'kill-process-group',
+    ]);
   });
 
   it('自動11: fetchDelivery が納品取込み・再送成功・衝突・不正送信元拒否・フック非実行を満たす', async () => {
@@ -806,5 +822,72 @@ process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at:
     if (!errLaunch.ok) {
       assert.equal(errLaunch.error.code, 'internal');
     }
+  });
+
+  it('Issue5-A-08: started の後に終端フレームなしで起動係が閉じたとき、PGID と開始時刻でグループ終了を依頼してから internal を返す', async () => {
+    const recordPath = path.join(tmpRoot, 'kill-group-call.json');
+    const stubLauncher = path.join(tmpRoot, 'stub-launcher-1b.mjs');
+    writeFileSync(
+      stubLauncher,
+      `
+import { readFileSync, writeFileSync } from 'node:fs';
+const op = process.argv[2];
+const input = JSON.parse(readFileSync(0, 'utf8'));
+if (op === 'launch-cli') {
+  process.stdout.write(JSON.stringify({ type: 'started', pgid: 424242, pg_started_at: '2026-01-01T00:00:00.000Z' }) + '\\n');
+  process.exit(0);
+}
+if (op === 'kill-process-group') {
+  writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify(input), 'utf8');
+  process.stdout.write(JSON.stringify({ ok: true, result: { killed: true, already_exited: false } }) + '\\n');
+  process.exit(0);
+}
+process.exit(3);
+`,
+      { mode: 0o700 },
+    );
+
+    const stubPort = createLauncherPort({
+      executable: process.execPath,
+      fixedArgs: [stubLauncher],
+    });
+    const res = await stubPort.launchCli(
+      {
+        launch_id: 8888,
+        cli: 'codex',
+        clone_path: path.join(workRoot, 'unused-clone'),
+        args: [
+          'exec',
+          '--sandbox',
+          'danger-full-access',
+          '--json',
+          '-c',
+          'mcp_servers.hub.url="http://127.0.0.1:43210/mcp"',
+          '-c',
+          'mcp_servers.hub.bearer_token_env_var="NORANEKO_MCP_TOKEN"',
+          '-c',
+          'mcp_servers.hub.default_tools_approval_mode="approve"',
+          '--',
+          'テスト',
+        ],
+        env: {
+          NORANEKO_MCP_URL: 'http://127.0.0.1:43210/mcp',
+          NORANEKO_MCP_TOKEN: 'secret-token-value',
+        },
+        author: { name: 'Worker', email: 'worker@example.com' },
+      },
+      () => undefined,
+    );
+
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.error.code, 'internal');
+    }
+    assert.equal(existsSync(recordPath), true);
+    const killInput = JSON.parse(readFileSync(recordPath, 'utf8')) as { pgid: number; pg_started_at: string };
+    assert.deepEqual(killInput, {
+      pgid: 424242,
+      pg_started_at: '2026-01-01T00:00:00.000Z',
+    });
   });
 });

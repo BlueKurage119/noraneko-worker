@@ -305,7 +305,7 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
         };
 
         child.on('error', () => {
-          if (!settled) {
+          if (!settled && !aborting) {
             settled = true;
             resolve(internalError('起動係の実行に失敗しました'));
           }
@@ -338,27 +338,33 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
         });
 
         child.on('close', (code) => {
-          if (settled) {
+          if (settled || aborting) {
             return;
           }
-          settled = true;
 
           if (protocolError === null && lineBuffer.length > 0) {
             processLine(lineBuffer);
           }
+          if (aborting) {
+            return;
+          }
           if (protocolError !== null) {
+            settled = true;
             resolve(internalError(protocolError));
             return;
           }
           if (state === 'ended' && exitFrame !== null && code === 0) {
+            settled = true;
             resolve({ ok: true, result: { exit: exitFrame } });
             return;
           }
           if (state === 'errored' && errorFrame !== null && isExpectedExitCode(errorFrame.error.code, code)) {
+            settled = true;
             resolve({ ok: false, error: errorFrame.error });
             return;
           }
-          resolve(internalError('起動係が正しい終端フレームを返さずに終了しました'));
+          // started 後に終端フレームなしで閉じた場合など、受信済みの PGID・開始時刻があればグループ終了を依頼してから internal を返す
+          abortWithInternal('起動係が正しい終端フレームを返さずに終了しました');
         });
 
         if (child.stdin) {
