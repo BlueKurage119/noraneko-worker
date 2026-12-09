@@ -51,3 +51,23 @@ edce852 と 45da562 で直したのは確認スクリプトの実機06と08〜11
 1回目（7054e03）は、Codex がファイルを作ったがコミットしなかった（未追跡の `verify-note.txt` が残り、HEAD は開始のまま）。Codex の公式文書（https://learn.chatgpt.com/docs/agent-approvals-security の「Protected paths in writable roots」）によると、`workspace-write` では `.git` が再帰的に読み取り専用で守られ、`writable_roots` を足しても外れない。
 
 監督の判断（「(a) にする」）で、Codex の固定引数を `--sandbox danger-full-access` に替えた（87127d4）。Codex 自身の sandbox とネットワーク遮断を失い、守りは OS ユーザーの分離と作業の根の権限に頼る。
+
+## 独立レビュー後のやり直し（826c6c3 の起動係）
+
+独立レビューの指摘で起動係を直した（826c6c3）ため、監督が6節で置き直し、4.2節の `launches/`・`checks/` を 0700 にして、実機01〜11をやり直した。
+
+| 項目 | 結果 | 所要 | 確認スクリプトの版 | 要点 |
+|---|---|---|---|---|
+| 実機01 | 合格 | 597ms | 826c6c3 | sudo -n 経由で起動係が応答し、未知操作を終了コード2で拒否 |
+| 実機02 | 合格 | 43ms | 826c6c3 | code=1, 権限拒否=true, 作成有無=false |
+| 実機03 | 合格 | 168ms | 826c6c3 | code=1, 権限拒否=true |
+| 実機04 | 合格（監督の申告。ログの行は未受領） | — | aa6cec5 | 826c6c3 の版では不合格（code=128, 権限拒否=false, dubious除外=false）。下記 |
+| 実機05 | 合格 | 1729ms | 826c6c3 | fetch_code=0, cat-file=commit |
+| 実機06 | 合格 | 3805ms | 826c6c3 | 親数=1, ツリー一致=true, main不変=true, 所有者一致=true, inode非共有=true, フック仕込み成功=true, フック発火なし=true, global設定不変=true |
+| 実機07 | 合格 | 4297ms | 826c6c3 | CLI=claude, 起動時PG数=2, kill=killed, 残数=0, exit受信=true |
+| 実機08（claude） | 合格 | 12759ms | 826c6c3 | 終了コード=0, コミット変化=true, 追跡差分=false |
+| 実機09（codex） | 合格 | 18891ms | 826c6c3 | 同上 |
+| 実機10（copilot） | 合格 | 26976ms | 826c6c3 | 同上 |
+| 実機11（agy） | 合格 | 46743ms | 826c6c3 | 同上（`--agy-skip-permissions`） |
+
+実機04：受注者が監督所有の本線へ push すると、receive-pack の所有者の検査（dubious ownership）で止まり、権限の拒否まで届いていなかった。ローカル転送では push の `-c` が receive-pack に引き継がれないため、`--receive-pack` に `safe.directory`（本線と `.git`）を渡す形に直した（aa6cec5、起動係は変えていない）。監督は取込みだけで04をやり直し、「合格です。」と申告した。ログの行は受け取っていない。
