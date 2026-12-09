@@ -26,15 +26,43 @@ import {
   type PortCallRecord,
 } from './fakes.ts';
 
-function getTransitionNos(hub: ReturnType<typeof createHub>, workNo: WorkNo): number[] {
-  const rows = hub.db
+interface TransitionSummaryRow {
+  transition_no: number;
+  from_scope: string | null;
+  to_scope: string | null;
+  from_return_count: number | null;
+  to_return_count: number;
+  evidence_kind: string | null;
+  evidence_ref: string | null;
+}
+
+function getTransitions(hub: ReturnType<typeof createHub>, workNo: WorkNo): TransitionSummaryRow[] {
+  return hub.db
     .prepare(
-      `SELECT tr.transition_no FROM transitions tr
+      `SELECT tr.transition_no, tr.from_scope, tr.to_scope, tr.from_return_count, tr.to_return_count, tr.evidence_kind, tr.evidence_ref
+       FROM transitions tr
        JOIN tickets t ON tr.ticket_id = t.id
        WHERE t.work_no = ? ORDER BY tr.ticket_seq ASC`,
     )
-    .all(workNo) as Array<{ transition_no: number }>;
-  return rows.map((r) => r.transition_no);
+    .all(workNo) as unknown as TransitionSummaryRow[];
+}
+
+function getTransitionNos(hub: ReturnType<typeof createHub>, workNo: WorkNo): number[] {
+  return getTransitions(hub, workNo).map((r) => r.transition_no);
+}
+
+function findCallIndexAfter(
+  calls: PortCallRecord[],
+  predicate: (c: PortCallRecord) => boolean,
+  afterIndex = -1,
+): number {
+  for (let i = afterIndex + 1; i < calls.length; i++) {
+    const c = calls[i];
+    if (c !== undefined && predicate(c)) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 function getLaunchAt(launcher: FakeLauncherPort, index: number): LaunchedWorkerRecord {
@@ -230,6 +258,49 @@ describe('業務フロー統合試験', () => {
       await hub.jobs.runMergeCheckOnce();
 
       assert.deepEqual(getTransitionNos(hub, workNo), [1, 2, 4, 5, 29, 8, 29, 13, 14]);
+      const trs = getTransitions(hub, workNo);
+      const tr5 = trs.find((t) => t.transition_no === 5);
+      assert.ok(tr5 !== undefined);
+      assert.equal(tr5.from_scope, null);
+      assert.equal(tr5.to_scope, 'until_merge_declaration');
+      assert.equal(tr5.evidence_kind, 'approval_record');
+      assert.ok(tr5.evidence_ref !== null);
+      const tr14 = trs.find((t) => t.transition_no === 14);
+      assert.ok(tr14 !== undefined);
+      assert.equal(tr14.from_scope, 'until_merge_declaration');
+      assert.equal(tr14.to_scope, 'until_merge_declaration');
+      assert.equal(tr14.from_return_count, 0);
+      assert.equal(tr14.to_return_count, 0);
+      assert.equal(tr14.evidence_kind, 'merge_evidence');
+
+      // 指摘9: assignees.vendor が model_vendor であり、createClone の author が assignee と一致すること
+      const assigneeRows = hub.db
+        .prepare(
+          `SELECT a.vendor, a.git_author_name, a.git_author_email, rs.model_vendor
+           FROM assignees a
+           JOIN roster_slots rs ON a.slot_id = rs.id
+           JOIN rosters r ON rs.roster_id = r.id
+           JOIN tickets t ON r.ticket_id = t.id
+           WHERE t.work_no = ?`,
+        )
+        .all(workNo) as Array<{
+        vendor: string;
+        git_author_name: string;
+        git_author_email: string;
+        model_vendor: string;
+      }>;
+      assert.ok(assigneeRows.length >= 3);
+      for (const ar of assigneeRows) {
+        assert.equal(ar.vendor, ar.model_vendor);
+      }
+      const firstCloneCall = portCalls.find((c) => c.port === 'launcher' && c.op === 'createClone');
+      assert.ok(firstCloneCall !== undefined);
+      const firstAuthor = firstCloneCall.detail?.author as { name: string; email: string } | undefined;
+      assert.deepEqual(firstAuthor, {
+        name: assigneeRows[0]?.git_author_name,
+        email: assigneeRows[0]?.git_author_email,
+      });
+
       assert.deepEqual(verifyApprovalChain(hub.db), { ok: true, count: 2 });
 
       // ポート呼出し順を1本の共有履歴で検証
@@ -447,23 +518,88 @@ describe('業務フロー統合試験', () => {
       };
       await hub.jobs.runMergeCheckOnce();
       assert.deepEqual(getTransitionNos(hub, workNo), [1, 2, 4, 5, 29, 8, 29, 11, 8, 13, 14]);
+      const trs2 = getTransitions(hub, workNo);
+      const tr5_2 = trs2.find((t) => t.transition_no === 5);
+      assert.equal(tr5_2?.from_scope, null);
+      assert.equal(tr5_2?.to_scope, 'until_merge_declaration');
+      const tr11 = trs2.find((t) => t.transition_no === 11);
+      assert.equal(tr11?.from_return_count, 1);
+      assert.equal(tr11?.to_return_count, 1);
+      assert.equal(tr11?.evidence_kind, 'verdict');
       assert.deepEqual(verifyApprovalChain(hub.db), { ok: true, count: 2 });
 
-      // 差し戻し試験でも1本の共有履歴でポート呼出し順を検証
-      const ops = portCalls.map((c) => `${c.port}:${c.op}`);
-      const idxCreate = ops.indexOf('launcher:createClone');
-      const idxLaunch = ops.indexOf('launcher:launchCli');
-      const idxDeliv = ops.indexOf('launcher:makeDeliveryCommit');
-      const idxFetch = ops.indexOf('git:fetchDelivery');
-      const idxAdv = ops.indexOf('git:advanceWorkBranch');
-      const idxChecks = ops.indexOf('launcher:runChecks');
-      const idxMerge = ops.indexOf('git:mergeEvidence');
-      assert.ok(idxCreate >= 0 && idxCreate < idxLaunch);
-      assert.ok(idxLaunch < idxDeliv);
-      assert.ok(idxDeliv < idxFetch);
-      assert.ok(idxFetch < idxAdv);
-      assert.ok(idxAdv < idxChecks);
-      assert.ok(idxChecks < idxMerge);
+      // 差し戻し試験でも1本の共有履歴で初回と No.11 後の再製造・再検収のポート呼出し順と対象版対応を検証
+      let cur = findCallIndexAfter(portCalls, (c) => c.port === 'launcher' && c.op === 'createClone');
+      assert.ok(cur >= 0);
+      cur = findCallIndexAfter(portCalls, (c) => c.port === 'launcher' && c.op === 'launchCli', cur);
+      assert.ok(cur >= 0);
+      // 1回目製造納品 (COMMIT_BUILD_1_DELIV)
+      cur = findCallIndexAfter(
+        portCalls,
+        (c) => c.port === 'launcher' && c.op === 'makeDeliveryCommit' && c.commit === COMMIT_BUILD_1,
+        cur,
+      );
+      assert.ok(cur >= 0);
+      cur = findCallIndexAfter(
+        portCalls,
+        (c) => c.port === 'git' && c.op === 'fetchDelivery' && c.commit === COMMIT_BUILD_1_DELIV,
+        cur,
+      );
+      assert.ok(cur >= 0);
+      cur = findCallIndexAfter(
+        portCalls,
+        (c) => c.port === 'git' && c.op === 'advanceWorkBranch' && c.commit === COMMIT_BUILD_1_DELIV,
+        cur,
+      );
+      assert.ok(cur >= 0);
+      cur = findCallIndexAfter(
+        portCalls,
+        (c) => c.port === 'launcher' && c.op === 'runChecks' && c.commit === COMMIT_BUILD_1_DELIV,
+        cur,
+      );
+      assert.ok(cur >= 0);
+      // No.11 後の再製造 (createClone -> launchCli -> makeDeliveryCommit -> fetchDelivery -> advanceWorkBranch -> runChecks -> mergeEvidence)
+      cur = findCallIndexAfter(
+        portCalls,
+        (c) => c.port === 'launcher' && c.op === 'createClone' && c.commit === COMMIT_BUILD_1_DELIV,
+        cur,
+      );
+      assert.ok(cur >= 0);
+      cur = findCallIndexAfter(portCalls, (c) => c.port === 'launcher' && c.op === 'launchCli', cur);
+      assert.ok(cur >= 0);
+      cur = findCallIndexAfter(
+        portCalls,
+        (c) => c.port === 'launcher' && c.op === 'makeDeliveryCommit' && c.commit === COMMIT_BUILD_2,
+        cur,
+      );
+      assert.ok(cur >= 0);
+      cur = findCallIndexAfter(
+        portCalls,
+        (c) => c.port === 'git' && c.op === 'fetchDelivery' && c.commit === COMMIT_BUILD_2_DELIV,
+        cur,
+      );
+      assert.ok(cur >= 0);
+      cur = findCallIndexAfter(
+        portCalls,
+        (c) => c.port === 'git' && c.op === 'advanceWorkBranch' && c.commit === COMMIT_BUILD_2_DELIV,
+        cur,
+      );
+      assert.ok(cur >= 0);
+      cur = findCallIndexAfter(
+        portCalls,
+        (c) => c.port === 'launcher' && c.op === 'runChecks' && c.commit === COMMIT_BUILD_2_DELIV,
+        cur,
+      );
+      assert.ok(cur >= 0);
+      // 再検収起動 -> 完了判定
+      cur = findCallIndexAfter(portCalls, (c) => c.port === 'launcher' && c.op === 'launchCli', cur);
+      assert.ok(cur >= 0);
+      cur = findCallIndexAfter(
+        portCalls,
+        (c) => c.port === 'git' && c.op === 'mergeEvidence' && c.commit === COMMIT_BUILD_2_DELIV,
+        cur,
+      );
+      assert.ok(cur >= 0);
     } finally {
       await orchConn.close();
       await hub.close();
@@ -474,8 +610,9 @@ describe('業務フロー統合試験', () => {
   it('A-03: 設計差し戻し No.6 と 検収から設計へ No.12、上限到達 No.17 の分岐を検証する', async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-flow-a03-'));
     const clock = new FakeClock();
-    const git = new FakeHubGitPort();
-    const launcher = new FakeLauncherPort(git);
+    const portCalls: PortCallRecord[] = [];
+    const git = new FakeHubGitPort(portCalls);
+    const launcher = new FakeLauncherPort(git, portCalls);
     const orchToken = 'orch-token-a03';
     const hub = createHub({
       dbPath: ':memory:',
@@ -572,6 +709,9 @@ describe('業務フロー統合試験', () => {
         deferred_points: 'N1',
       });
       assert.equal(staleReqAfter6.outcome, 'rejected');
+      if (staleReqAfter6.outcome === 'rejected') {
+        assert.equal(staleReqAfter6.rejection.category, 'precondition');
+      }
 
       // 設計2回目 (D-2: 新しいクローン) -> 再承認 (No.5)
       const d2 = getLaunchAt(launcher, 1);
@@ -685,6 +825,23 @@ describe('業務フロー統合試験', () => {
         deferred_points: 'N2',
       });
       assert.equal(staleReqAfter12.outcome, 'rejected');
+      if (staleReqAfter12.outcome === 'rejected') {
+        assert.equal(staleReqAfter12.rejection.category, 'precondition');
+      }
+
+      // 旧編成承認が使えないこと（旧製造識別子での操作が revoked で拒否される）
+      const b1StaleConn = await connectInMemoryMcp(hub, b1.token, orchToken);
+      try {
+        const b1StaleClaim = await callMcpTool(b1StaleConn.client, 'claim_contract', {
+          idempotency_key: 'a03_stale_b1_claim',
+        });
+        assert.equal(b1StaleClaim.outcome, 'rejected');
+        if (b1StaleClaim.outcome === 'rejected') {
+          assert.equal(b1StaleClaim.rejection.category, 'revoked');
+        }
+      } finally {
+        await b1StaleConn.close();
+      }
 
       // 設計3回目 -> 再承認 -> 製造2 (D-2 新クローン) -> 検収2 -> 完了
       const d3 = getLaunchAt(launcher, 4);
@@ -730,6 +887,27 @@ describe('業務フロー統合試験', () => {
 
       const b2 = getLaunchAt(launcher, 5);
       assert.notEqual(b2.clonePath, b1.clonePath);
+      // D-2 の新クローンで、旧起動(b1)の終了確認がクローン作成に先行すること、取り込み済み最新版(d3DelivCommit)を起点にしたこと
+      const idxB1Kill = findCallIndexAfter(
+        portCalls,
+        (c) => c.port === 'launcher' && c.op === 'killProcessGroup' && c.detail?.pgid === b1.pgid,
+      );
+      const idxB2Clone = findCallIndexAfter(
+        portCalls,
+        (c) => c.port === 'launcher' && c.op === 'createClone' && c.detail?.clone_path === b2.clonePath,
+      );
+      assert.ok(idxB1Kill >= 0);
+      assert.ok(idxB2Clone > idxB1Kill);
+      assert.equal(portCalls[idxB2Clone]?.commit, d3DelivCommit);
+
+      // DT-04 の No.5 と No.12 の from_scope / to_scope が破損していないこと
+      const a03Trs = getTransitions(hub, w1);
+      const a03Tr5First = a03Trs.find((t) => t.transition_no === 5);
+      const a03Tr12 = a03Trs.find((t) => t.transition_no === 12);
+      assert.equal(a03Tr5First?.from_scope, null);
+      assert.equal(a03Tr5First?.to_scope, 'until_merge_declaration');
+      assert.equal(a03Tr12?.from_scope, 'until_merge_declaration');
+      assert.equal(a03Tr12?.to_scope, null);
       const b2Conn = await connectInMemoryMcp(hub, b2.token, orchToken);
       await callMcpTool(b2Conn.client, 'claim_contract', { idempotency_key: 'a03_bc2_001' });
       launcher.setCloneHead(b2.clonePath, COMMIT_BUILD_2);
@@ -1151,6 +1329,146 @@ describe('業務フロー統合試験', () => {
       };
       assert.equal(afterExtra.state, 'awaiting_merge');
       assert.equal(afterExtra.merge_check, 'unconfirmed');
+    } finally {
+      await orchConn.close();
+      await hub.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('A-07: 外部ポート例外・branch不一致・確定時失効でDT-20がin_progress残留せず安全に停止する', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-flow-reg-'));
+    const clock = new FakeClock();
+    const git = new FakeHubGitPort();
+    const launcher = new FakeLauncherPort(git);
+    const orchToken = 'orch-token-reg';
+    const hub = createHub({
+      dbPath: ':memory:',
+      config: makeTestConfig(),
+      orchestratorTokenHash: hashToken(orchToken),
+      hubHomeDir: tmpDir,
+      launcher,
+      git,
+      workerRuntime: createTestWorkerRuntime(tmpDir),
+      now: clock.now,
+    });
+
+    const orchConn = await connectInMemoryMcp(hub, orchToken, orchToken);
+    try {
+      const p1 = await callMcpTool<{ work_no: WorkNo }>(orchConn.client, 'post_contract', {
+        idempotency_key: 'reg_post_001',
+        project: 'demo',
+        requirement: '回帰試験',
+        acceptance: ['条件'],
+      });
+      if (p1.outcome !== 'accepted') throw new Error(JSON.stringify(p1));
+      const w1 = p1.hub.work_no;
+
+      await callMcpTool(orchConn.client, 'propose_roster', {
+        idempotency_key: 'reg_roster_001',
+        work_no: w1,
+        slots: [
+          { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+          { phase: 'build', cli: 'codex', model: 'gpt-5' },
+          { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+        ],
+      });
+      await hub.jobs.drainJobs();
+
+      const d1 = getLaunchAt(launcher, 0);
+      const d1Conn = await connectInMemoryMcp(hub, d1.token, orchToken);
+      await callMcpTool(d1Conn.client, 'claim_contract', { idempotency_key: 'reg_claim_001' });
+
+      // 1. cloneStatus.branch 不一致で target_mismatch になること
+      const cloneSt = launcher.clones.get(d1.clonePath);
+      assert.ok(cloneSt !== undefined);
+      cloneSt.branch = 'wrong-branch';
+      launcher.setCloneHead(d1.clonePath, COMMIT_DESIGN_1);
+      const wrongBranchRes = await callMcpTool(d1Conn.client, 'submit_deliverable', {
+        idempotency_key: 'reg_wrong_branch',
+        target_commit: COMMIT_DESIGN_1,
+        report: { summary: 'D', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        design: { doc_path: 'docs/design.md' },
+      });
+      assert.equal(wrongBranchRes.outcome, 'rejected');
+      if (wrongBranchRes.outcome === 'rejected') {
+        assert.equal(wrongBranchRes.rejection.category, 'target_mismatch');
+        assert.equal(wrongBranchRes.rejection.condition, 'work_branch_mismatch');
+      }
+      cloneSt.branch = `noraneko/${w1}`;
+
+      // 2. 外部処理(cloneStatus)中に launch が失効した場合、確定時に revoked となり DT-20 が in_progress に残らないこと
+      const origCloneStatus = launcher.cloneStatus.bind(launcher);
+      launcher.cloneStatus = async (req) => {
+        hub.db
+          .prepare("UPDATE launches SET revoked_at = ?, revoke_reason = 'killed' WHERE id = ?")
+          .run(clock.now(), d1.launchId);
+        return origCloneStatus(req);
+      };
+      launcher.nextDeliveryMap.set(COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV);
+      git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# D1');
+      const revokedDuringExt = await callMcpTool(d1Conn.client, 'submit_deliverable', {
+        idempotency_key: 'reg_revoked_ext',
+        target_commit: COMMIT_DESIGN_1,
+        report: { summary: 'D', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        design: { doc_path: 'docs/design.md' },
+      });
+      assert.equal(revokedDuringExt.outcome, 'rejected');
+      if (revokedDuringExt.outcome === 'rejected') {
+        assert.equal(revokedDuringExt.rejection.category, 'revoked');
+      }
+      const inProgCount = (
+        hub.db.prepare("SELECT COUNT(*) AS cnt FROM idempotency WHERE status = 'in_progress'").get() as { cnt: number }
+      ).cnt;
+      assert.equal(inProgCount, 0);
+      launcher.cloneStatus = origCloneStatus;
+
+      // 3. advanceWorkBranch が例外を投げた場合も branchHead 照合・通知・DT-22・submit_approval_request transient 拒否が行われること
+      git.advanceWorkBranch = async () => {
+        throw new Error('git failure');
+      };
+      // 失効を戻して納品を通す
+      hub.db.prepare('UPDATE launches SET revoked_at = NULL, revoke_reason = NULL WHERE id = ?').run(d1.launchId);
+      const okDeliv = await callMcpTool(d1Conn.client, 'submit_deliverable', {
+        idempotency_key: 'reg_ok_deliv',
+        target_commit: COMMIT_DESIGN_1,
+        report: { summary: 'D1', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        design: { doc_path: 'docs/design.md' },
+      });
+      assert.equal(okDeliv.outcome, 'accepted');
+      await d1Conn.close();
+      await hub.jobs.drainJobs();
+
+      const appAfterAdvErr = await callMcpTool(orchConn.client, 'submit_approval_request', {
+        idempotency_key: 'reg_ar_after_adv_err',
+        work_no: w1,
+        design_commit: COMMIT_DESIGN_1_DELIV,
+        design_doc_path: 'docs/design.md',
+        key_points: 'K',
+        open_questions: [],
+        deferred_points: 'N',
+      });
+      assert.equal(appAfterAdvErr.outcome, 'rejected');
+      if (appAfterAdvErr.outcome === 'rejected') {
+        assert.equal(appAfterAdvErr.rejection.category, 'transient');
+      }
+
+      // 4. runChecks が例外を投げた場合に check_runs.ended_at が NULL で残らないこと
+      launcher.runChecks = async () => {
+        throw new Error('runner crashed');
+      };
+      const tRow = hub.db.prepare('SELECT id FROM tickets WHERE work_no = ?').get(w1) as { id: number };
+      await hub.jobs.runChecksForDelivery({
+        ticketId: tRow.id,
+        workNo: w1,
+        project: makeTestConfig().projects[0] as NonNullable<ReturnType<typeof makeTestConfig>['projects'][number]>,
+        targetCommit: COMMIT_DESIGN_1_DELIV,
+      });
+      const crRow = hub.db
+        .prepare('SELECT ended_at, all_required_ok FROM check_runs WHERE ticket_id = ? ORDER BY id DESC LIMIT 1')
+        .get(tRow.id) as { ended_at: string | null; all_required_ok: number | null };
+      assert.ok(crRow.ended_at !== null);
+      assert.equal(crRow.all_required_ok, null);
     } finally {
       await orchConn.close();
       await hub.close();

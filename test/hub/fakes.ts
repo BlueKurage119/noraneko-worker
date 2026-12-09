@@ -277,7 +277,7 @@ export class FakeLauncherPort implements LauncherPort {
       port: 'launcher',
       op: 'createClone',
       commit: req.base_commit,
-      detail: { clone_path: req.clone_path },
+      detail: { clone_path: req.clone_path, author: req.author },
     });
     this.clones.set(req.clone_path, { head: req.base_commit, branch: req.work_branch, dirty: false });
     return { ok: true, result: { head: req.base_commit } };
@@ -352,6 +352,14 @@ export class FakeLauncherPort implements LauncherPort {
       return { ok: true, result: { delivery_commit: existing.deliveryCommit, already_existed: true } };
     }
 
+    const cloneState = this.clones.get(req.clone_path);
+    if (cloneState !== undefined && cloneState.head !== req.declared_commit) {
+      return {
+        ok: false,
+        error: { code: 'precondition', message: 'クローンの先頭が申告コミットと一致しません' },
+      };
+    }
+
     const mapped = this.nextDeliveryMap.get(req.declared_commit);
     const deliveryCommit = mapped ?? (`${req.declared_commit.slice(0, 39)}a` as Commit);
     const ticketMatch = /Noraneko-Ticket:\s*(NRK-\d+)/.exec(req.message);
@@ -368,9 +376,9 @@ export class FakeLauncherPort implements LauncherPort {
       trailer,
     });
 
-    const cloneState = this.clones.get(req.clone_path);
-    if (cloneState !== undefined) {
-      cloneState.head = deliveryCommit;
+    const cloneStateAfter = this.clones.get(req.clone_path);
+    if (cloneStateAfter !== undefined) {
+      cloneStateAfter.head = deliveryCommit;
     }
 
     return { ok: true, result: { delivery_commit: deliveryCommit, already_existed: false } };

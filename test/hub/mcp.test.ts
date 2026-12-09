@@ -374,13 +374,53 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
           idempotency_key: 'old_gen_claim_2',
         });
         assert.equal(oldClaim.outcome, 'unchanged');
+        const lookupLogs = hub.db
+          .prepare("SELECT detail FROM operation_log WHERE operation = 'claim_contract' ORDER BY id DESC LIMIT 1")
+          .get() as { detail: string | null } | undefined;
+        assert.ok(lookupLogs?.detail?.includes('"cached":true'));
         const oldNewOp = await callMcpTool(oldGenConn.client, 'get_board', { scope: 'my_queue' });
         assert.equal(oldNewOp.outcome, 'rejected');
         if (oldNewOp.outcome === 'rejected') assert.equal(oldNewOp.rejection.category, 'revoked');
         await assert.rejects(
           () => oldGenConn.client.request({ method: 'tools/list', params: {} }, ListToolsResultSchema),
-          (err: unknown) => err instanceof McpError && err.code === -32001,
+          (err: unknown) =>
+            err instanceof McpError &&
+            err.code === -32001 &&
+            JSON.stringify(err.data) === JSON.stringify({ category: 'revoked' }),
         );
+
+        // 受付停止中の register は not_accepting で拒否される（指摘14-1）
+        const activeL3Token = 'active-launch-for-register-check';
+        hub.db
+          .prepare(
+            `INSERT INTO launches (
+              assignee_id, ticket_id, slot_id, generation, token_hash, os_user, cli, args_json, home, path_env,
+              clone_id, start_commit, deadline_at, started_at
+            ) VALUES (?, ?, ?, 4, ?, 'noraneko-worker', 'claude', '[]', '/tmp', '/usr/bin', ?, ?, '2099-01-01T00:00:00.000Z', ?)`,
+          )
+          .run(
+            l2Row.assignee_id,
+            l2Row.ticket_id,
+            l2Row.slot_id,
+            hashToken(activeL3Token),
+            l2Row.clone_id,
+            COMMIT_DESIGN_1,
+            genAt,
+          );
+        const activeConn = await connectInMemoryMcp(hub, activeL3Token, orchToken);
+        try {
+          hub.stopAccepting();
+          const regStopRes = await callMcpTool(activeConn.client, 'register', {
+            display_name: '設計担当',
+            available: true,
+          });
+          assert.equal(regStopRes.outcome, 'rejected');
+          if (regStopRes.outcome === 'rejected') {
+            assert.equal(regStopRes.rejection.category, 'not_accepting');
+          }
+        } finally {
+          await activeConn.close();
+        }
       } finally {
         await oldGenConn.close();
       }
@@ -537,20 +577,49 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
         for (const p of threadPage1.hub.posts) {
           assert.equal(threadPage1.external[p.external_index]?.source, `post:${p.post_id}`);
         }
+
+        // ページ継続（after_post_id 指定）後の内容照合
+        const threadPage2 = await callMcpTool<{
+          tickets: Array<{ work_no: string }>;
+          posts: Array<{ post_id: number; external_index: number }>;
+          next_after_post_id: number | null;
+        }>(orchConn.client, 'get_board', {
+          scope: 'thread',
+          work_no: workNo,
+          after_post_id: threadPage1.hub.next_after_post_id ?? 0,
+          limit: 10,
+        });
+        assert.equal(threadPage2.outcome, 'unchanged');
+        if (threadPage2.outcome === 'unchanged') {
+          assert.ok(threadPage2.hub.posts.length >= 1);
+          assert.equal(threadPage2.hub.next_after_post_id, null);
+          const page1Ids = new Set(threadPage1.hub.posts.map((p) => p.post_id));
+          for (const p of threadPage2.hub.posts) {
+            assert.equal(page1Ids.has(p.post_id), false);
+            assert.ok(p.post_id > (threadPage1.hub.next_after_post_id ?? 0));
+            assert.equal(threadPage2.external[p.external_index]?.source, `post:${p.post_id}`);
+          }
+        }
       }
 
-      // 担当の my_queue スコープ（設計担当宛ての投稿のみが返る）と StampService.getBoard / getTicket
+      // 担当の my_queue スコープ（編成・検査・設計担当宛ての投稿）と StampService.getBoard / getTicket
       const d1Launch = launcher.launched[0];
       assert.ok(d1Launch !== undefined);
       const d1Conn = await connectInMemoryMcp(hub, d1Launch.token, orchToken);
       try {
         const myQ = await callMcpTool<{
           tickets: Array<{ work_no: string }>;
+          roster?: { version: number; independence_ok: boolean; slots: Array<{ phase: string }> };
+          checks?: unknown[];
           posts: Array<{ post_id: number; to: string[]; external_index: number }>;
         }>(d1Conn.client, 'get_board', { scope: 'my_queue' });
         assert.equal(myQ.outcome, 'unchanged');
         if (myQ.outcome === 'unchanged') {
           assert.equal(myQ.hub.tickets[0]?.work_no, workNo);
+          assert.equal(myQ.hub.roster?.version, 3);
+          assert.equal(myQ.hub.roster?.independence_ok, true);
+          assert.equal(myQ.hub.roster?.slots.length, 3);
+          assert.deepEqual(myQ.hub.checks, []);
           assert.ok(myQ.hub.posts.length >= 1);
           assert.ok(myQ.hub.posts.every((p) => p.to.includes('design')));
           for (const p of myQ.hub.posts) {
@@ -603,6 +672,8 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
           { phase: 'accept', cli: 'claude', model: 'claude-sonnet' },
         ],
       });
+      const launchesBeforePast = (hub.db.prepare('SELECT COUNT(*) AS cnt FROM launches').get() as { cnt: number }).cnt;
+      const scheduleCountBeforePast = scheduleLaunchCount;
       const pastV2 = await callMcpTool<{ independence: { ok: boolean; violations: Array<{ rule: string }> } }>(
         orchConn.client,
         'propose_roster',
@@ -621,6 +692,13 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
         assert.equal(pastV2.hub.independence.ok, false);
         assert.ok(pastV2.hub.independence.violations.some((v) => v.rule === 'BR-058'));
       }
+      // 過去版衝突(BR-058)でも起動予約なし
+      assert.equal(scheduleLaunchCount, scheduleCountBeforePast);
+      await hub.jobs.drainJobs();
+      assert.equal(
+        (hub.db.prepare('SELECT COUNT(*) AS cnt FROM launches').get() as { cnt: number }).cnt,
+        launchesBeforePast,
+      );
 
       // 5. 防御的に判定まで用意した場合にも submit_verdict で independence で拒否される
       const t1 = hub.db.prepare('SELECT id FROM tickets WHERE work_no = ?').get(workNo) as { id: number };
@@ -852,6 +930,27 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
       if (pending.outcome === 'unchanged') {
         const reqId = appReq.hub.request_id;
         assert.equal(pending.hub.pending.length, 1);
+        const item = pending.hub.pending[0];
+        assert.ok(item !== undefined);
+        assert.deepEqual(item.shown_target, {
+          design_commit: '222222222222222222222222222222222222222a',
+          roster_version: 1,
+          approval_request_id: reqId,
+        });
+        assert.equal(item.roster.version, 1);
+        assert.equal(item.roster.independence_ok, true);
+        assert.equal(item.questions.length, 2);
+        assert.deepEqual(
+          item.questions.map((q) => q.question_no),
+          ['Q-10', 'Q-2'],
+        );
+        const q10 = item.questions[0];
+        const q2 = item.questions[1];
+        assert.ok(q10 !== undefined && q2 !== undefined);
+        assert.equal(pending.external[q10.external_index]?.source, `approval_request:${reqId}:question:Q-10`);
+        assert.equal(q10.recommended_option, null);
+        assert.equal(pending.external[q2.external_index]?.source, `approval_request:${reqId}:question:Q-2`);
+        assert.equal(q2.recommended_option, 'a');
         assert.deepEqual(pending.external, [
           {
             source: `approval_request:${reqId}:design_doc_path`,

@@ -271,6 +271,51 @@ describe('承認記録の連鎖と StampService（A-06）', () => {
       assert.equal(indRetry.outcome, 'rejected');
       const recCount = (hub.db.prepare('SELECT COUNT(*) AS cnt FROM approval_records').get() as { cnt: number }).cnt;
       assert.equal(recCount, 0);
+
+      // 4. 追記時（appendApprovalRecord）の連鎖不整合検知 -> ロールバック -> 受付停止(not_accepting) -> DT-20 retryable確定
+      // まず検収枠の独立性を元に戻す
+      hub.db
+        .prepare(
+          "UPDATE roster_slots SET cli = 'agy', model = 'gemini-pro', model_vendor = 'google', vendor = 'google' WHERE roster_id = 1 AND phase = 'accept'",
+        )
+        .run();
+      // 既に壊れた直前行（prev_hash 不一致かつ ChainHashInput 違反になり得る不正値）を直接挿入して追記時検知を発火させる
+      hub.db
+        .prepare(
+          `INSERT INTO approval_records (seq, ticket_id, project_id, kind, input_json, shown_target_json, device, at, prev_hash, hash)
+           VALUES (1, 1, 1, 'design_approval', '{}', '{}', '', ?, '${'0'.repeat(64)}', '${'c'.repeat(64)}')`,
+        )
+        .run(at);
+
+      const corruptedRes = await hub.stamps.submitDesignApproval(
+        {
+          decision: 'approve',
+          idempotency_key: 'stamp_chain_corrupt_1',
+          work_no: workNo,
+          shown_target: { design_commit: COMMIT_DESIGN_1, roster_version: 1, approval_request_id: 1 },
+          answers: [{ question_no: 'Q-1', option: 'a' }],
+          post_build_review: false,
+          approval_scope: 'until_merge_declaration',
+        },
+        { session_ref: 'sess-1' },
+      );
+      assert.equal(corruptedRes.outcome, 'rejected');
+      if (corruptedRes.outcome === 'rejected') {
+        assert.equal(corruptedRes.rejection.category, 'not_accepting');
+        assert.equal(corruptedRes.rejection.condition, 'chain_hash_mismatch');
+      }
+      assert.equal(hub.isAccepting(), false);
+      // ロールバック確認（チケット状態は awaiting_design_approval のまま、承認記録は増えていない）
+      const ticketRow = hub.db.prepare('SELECT state FROM tickets WHERE work_no = ?').get(workNo) as { state: string };
+      assert.equal(ticketRow.state, 'awaiting_design_approval');
+      const recCountAfter = (hub.db.prepare('SELECT COUNT(*) AS cnt FROM approval_records').get() as { cnt: number })
+        .cnt;
+      assert.equal(recCountAfter, 1);
+      // DT-20 が in_progress に残らず retryable で確定していること
+      const idemAfter = hub.db
+        .prepare("SELECT status FROM idempotency WHERE idem_key = 'stamp_chain_corrupt_1'")
+        .get() as { status: string };
+      assert.equal(idemAfter.status, 'retryable');
     } finally {
       await hub.close();
       rmSync(tmpDir, { recursive: true, force: true });

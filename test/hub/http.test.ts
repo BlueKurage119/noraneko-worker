@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,18 +8,11 @@ import { describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { CallToolResultSchema, ListToolsResultSchema } from '@modelcontextprotocol/sdk/types.js';
-import {
-  computeIdempotencyDigest,
-  createHub,
-  hashToken,
-  loadOrCreateSecretLine,
-  startMain,
-} from '../../src/hub/index.ts';
+import { computeIdempotencyDigest, hashToken, loadOrCreateSecretLine, startMain } from '../../src/hub/index.ts';
 import {
   callMcpTool,
   connectInMemoryMcp,
   createTestWorkerRuntime,
-  FakeClock,
   FakeHubGitPort,
   FakeLauncherPort,
   makeTestConfig,
@@ -60,17 +54,30 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
     chmodSync(configPath, 0o600);
 
     let uiStopCalled = false;
+    let acceptingWhenUiStopped: boolean | null = null;
+    let mcpStartedBeforeUi = false;
     const handle = await startMain({
       env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
       launcher,
       git,
       workerRuntime: createTestWorkerRuntime(tmpHome),
       startPeriodicMergeCheck: false,
-      startUi: async () => async () => {
-        uiStopCalled = true;
-        throw new Error('UI停止失敗');
+      startUi: async () => {
+        // 起動順：MCP待受け開始後に画面が起動すること
+        const probe = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        });
+        mcpStartedBeforeUi = probe.status === 401;
+        return async () => {
+          uiStopCalled = true;
+          acceptingWhenUiStopped = handle.hub.isAccepting();
+          throw new Error('UI停止失敗');
+        };
       },
     });
+    assert.equal(mcpStartedBeforeUi, true);
 
     try {
       const tokenPath = path.join(tmpHome, 'orchestrator-token');
@@ -97,6 +104,30 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
         body: '{}',
       });
       assert.equal(originRes.status, 403);
+
+      // 2b. 許可外 Host 単独（認証なしと同時でも） -> 403
+      const badHostStatus = await new Promise<number>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            hostname: '127.0.0.1',
+            port: handle.mcpPort,
+            path: '/mcp',
+            method: 'POST',
+            headers: {
+              Host: 'evil.example:9999',
+              'Content-Type': 'application/json',
+              'Content-Length': 2,
+            },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        );
+        req.on('error', reject);
+        req.end('{}');
+      });
+      assert.equal(badHostStatus, 403);
 
       // 3. SDK StreamableHTTPClientTransport で初期化・tools/list・get_board が成功
       const transport = new StreamableHTTPClientTransport(new URL(handle.mcpUrl), {
@@ -180,6 +211,10 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
     } finally {
       await assert.rejects(() => handle.close(), /UI停止失敗/);
       assert.equal(uiStopCalled, true);
+      assert.equal(acceptingWhenUiStopped, false);
+      // 終了後に待受けと台帳が閉じていることを直接確認する
+      await assert.rejects(() => fetch(handle.mcpUrl, { method: 'POST', body: '{}' }));
+      assert.throws(() => handle.hub.db.prepare('SELECT 1').get());
       rmSync(tmpHome, { recursive: true, force: true });
     }
   });
@@ -218,25 +253,34 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       rmSync(dbPath, { force: true });
       rmSync(walPath, { force: true });
 
-      // 3. 再起動時の既存非終端チケット凍結(not_accepting)と旧in_progress確定、連鎖不整合での起動停止
-      const clock = new FakeClock();
+      // 壊れたシンボリックリンクの ledger.db も起動停止する
+      symlinkSync('/nonexistent/noraneko-target', dbPath);
+      await assert.rejects(
+        () => startMain({ env: { ...process.env, NORANEKO_HOME_DIR: tmpHome }, startPeriodicMergeCheck: false }),
+        /シンボリックリンクは許可されていません/,
+      );
+      rmSync(dbPath, { force: true });
+
+      // 3. startMain 経由の再起動時の既存非終端チケット凍結(not_accepting)と旧in_progress確定、連鎖不整合での起動停止
       const git = new FakeHubGitPort();
       const launcher = new FakeLauncherPort(git);
-      const orchToken = 'restart-orch-token';
+      const port1 = await allocateFreePort();
+      const uiPort1 = await allocateFreePort();
+      writeFileSync(configPath, JSON.stringify(makeTestConfig({ mcp_port: port1, ui_port: uiPort1 })), { mode: 0o600 });
+      chmodSync(configPath, 0o600);
 
-      const hub1 = createHub({
-        dbPath,
-        config: makeTestConfig(),
-        orchestratorTokenHash: hashToken(orchToken),
-        hubHomeDir: tmpHome,
+      const handle1 = await startMain({
+        env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
         launcher,
         git,
         workerRuntime: createTestWorkerRuntime(tmpHome),
-        now: clock.now,
+        startPeriodicMergeCheck: false,
       });
+      const orchToken = readFileSync(secretFile, 'utf8').trim();
+      assert.equal(statSync(dbPath).mode & 0o777, 0o600);
 
       let workNo: string;
-      const c1 = await connectInMemoryMcp(hub1, orchToken, orchToken);
+      const c1 = await connectInMemoryMcp(handle1.hub, orchToken, orchToken);
       try {
         const post = await callMcpTool<{ work_no: string }>(c1.client, 'post_contract', {
           idempotency_key: 'rs_post_1',
@@ -256,31 +300,33 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
             { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
           ],
         });
-        hub1.db
+        handle1.hub.db
           .prepare(
             `INSERT INTO idempotency (
               caller_kind, caller_ref, idem_key, operation, content_digest, status, response_json, created_at, finished_at
             ) VALUES ('orchestrator', 'orchestrator', 'rs_in_prog_1', 'propose_roster', ?, 'in_progress', NULL, ?, NULL)`,
           )
-          .run(inProgDigest, clock.now());
+          .run(inProgDigest, handle1.hub.ctx.now());
       } finally {
         await c1.close();
-        await hub1.close();
+        await handle1.close();
       }
 
-      // 再起動
-      const hub2 = createHub({
-        dbPath,
-        config: makeTestConfig(),
-        orchestratorTokenHash: hashToken(orchToken),
-        hubHomeDir: tmpHome,
+      // 再起動（startMain 経由）
+      const port2 = await allocateFreePort();
+      const uiPort2 = await allocateFreePort();
+      writeFileSync(configPath, JSON.stringify(makeTestConfig({ mcp_port: port2, ui_port: uiPort2 })), { mode: 0o600 });
+      chmodSync(configPath, 0o600);
+
+      const handle2 = await startMain({
+        env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
         launcher: new FakeLauncherPort(git),
         git,
         workerRuntime: createTestWorkerRuntime(tmpHome),
-        now: clock.now,
+        startPeriodicMergeCheck: false,
       });
 
-      const c2 = await connectInMemoryMcp(hub2, orchToken, orchToken);
+      const c2 = await connectInMemoryMcp(handle2.hub, orchToken, orchToken);
       try {
         // 既存非終端チケットへの新規変更は not_accepting
         const frozenRes = await callMcpTool(c2.client, 'propose_roster', {
@@ -298,7 +344,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
         }
 
         // 旧 in_progress が status='rejected' (not_accepting) で確定していること
-        const idemRow = hub2.db
+        const idemRow = handle2.hub.db
           .prepare("SELECT status, response_json FROM idempotency WHERE idem_key = 'rs_in_prog_1'")
           .get() as { status: string; response_json: string };
         assert.equal(idemRow.status, 'rejected');
@@ -307,7 +353,8 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
         assert.equal(parsedEnv.rejection.category, 'not_accepting');
 
         // 旧キーをサービス入口から再照会しても、not_accepting が返り、再実行されないこと
-        const rostersBefore = (hub2.db.prepare('SELECT COUNT(*) AS cnt FROM rosters').get() as { cnt: number }).cnt;
+        const rostersBefore = (handle2.hub.db.prepare('SELECT COUNT(*) AS cnt FROM rosters').get() as { cnt: number })
+          .cnt;
         const replayOld = await callMcpTool(c2.client, 'propose_roster', {
           idempotency_key: 'rs_in_prog_1',
           work_no: workNo,
@@ -321,32 +368,35 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
         if (replayOld.outcome === 'rejected') {
           assert.equal(replayOld.rejection.category, 'not_accepting');
         }
-        const rostersAfter = (hub2.db.prepare('SELECT COUNT(*) AS cnt FROM rosters').get() as { cnt: number }).cnt;
+        const rostersAfter = (handle2.hub.db.prepare('SELECT COUNT(*) AS cnt FROM rosters').get() as { cnt: number })
+          .cnt;
         assert.equal(rostersAfter, rostersBefore);
 
-        // 連鎖を意図的に破壊して閉じ、再起動時に停止することを確認
-        hub2.db
+        // 連鎖を意図的に破壊して閉じ、startMain 再起動時に停止することを確認
+        handle2.hub.db
           .prepare(
             `INSERT INTO approval_records (seq, ticket_id, project_id, kind, input_json, shown_target_json, device, at, prev_hash, hash)
              VALUES (1, NULL, 1, 'design_approval', '{}', '{}', 'ui-session:x', ?, '${'0'.repeat(64)}', '${'b'.repeat(64)}')`,
           )
-          .run(clock.now());
+          .run(handle2.hub.ctx.now());
       } finally {
         await c2.close();
-        await hub2.close();
+        await handle2.close();
       }
 
-      assert.throws(
+      const port3 = await allocateFreePort();
+      const uiPort3 = await allocateFreePort();
+      writeFileSync(configPath, JSON.stringify(makeTestConfig({ mcp_port: port3, ui_port: uiPort3 })), { mode: 0o600 });
+      chmodSync(configPath, 0o600);
+
+      await assert.rejects(
         () =>
-          createHub({
-            dbPath,
-            config: makeTestConfig(),
-            orchestratorTokenHash: hashToken(orchToken),
-            hubHomeDir: tmpHome,
+          startMain({
+            env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
             launcher: new FakeLauncherPort(git),
             git,
             workerRuntime: createTestWorkerRuntime(tmpHome),
-            now: clock.now,
+            startPeriodicMergeCheck: false,
           }),
         /連鎖検証に失敗/,
       );
