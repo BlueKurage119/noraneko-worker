@@ -1,0 +1,457 @@
+import { createHash } from 'node:crypto';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
+import type { Commit, HubConfig, IsoTime } from '../../src/contracts/common.ts';
+import type { Envelope } from '../../src/contracts/envelope.ts';
+import type {
+  CloneStatusRequest,
+  CloneStatusResult,
+  CreateCloneRequest,
+  CreateCloneResult,
+  ExitFrame,
+  KillProcessGroupRequest,
+  KillProcessGroupResult,
+  LaunchCliRequest,
+  LaunchFrame,
+  MakeDeliveryCommitRequest,
+  MakeDeliveryCommitResult,
+  RunChecksRequest,
+  RunChecksResult,
+  VerifyInstructionsRequest,
+  VerifyInstructionsResult,
+  WriteFileRequestInput,
+  WriteFileResult,
+} from '../../src/contracts/launcher.ts';
+import type {
+  AdvanceWorkBranchRequest,
+  AdvanceWorkBranchResult,
+  FetchDeliveryRequest,
+  FetchDeliveryResult,
+  HubGitPort,
+  LauncherPort,
+  LauncherResult,
+  MergeEvidence,
+  MergeEvidenceRequest,
+} from '../../src/contracts/ports.ts';
+import type { HubInstance } from '../../src/hub/hub.ts';
+import { authenticateBearerToken, hashToken, type WorkerRuntime } from '../../src/hub/index.ts';
+
+export const COMMIT_BASE: Commit = '1111111111111111111111111111111111111111';
+export const COMMIT_DESIGN_1: Commit = '2222222222222222222222222222222222222222';
+export const COMMIT_DESIGN_1_DELIV: Commit = '222222222222222222222222222222222222222a';
+export const COMMIT_DESIGN_2: Commit = '3333333333333333333333333333333333333333';
+export const COMMIT_DESIGN_2_DELIV: Commit = '333333333333333333333333333333333333333a';
+export const COMMIT_BUILD_1: Commit = '4444444444444444444444444444444444444444';
+export const COMMIT_BUILD_1_DELIV: Commit = '444444444444444444444444444444444444444a';
+export const COMMIT_BUILD_2: Commit = '5555555555555555555555555555555555555555';
+export const COMMIT_BUILD_2_DELIV: Commit = '555555555555555555555555555555555555555a';
+export const COMMIT_MERGE_1: Commit = '6666666666666666666666666666666666666666';
+
+export function makeTestConfig(overrides: Partial<HubConfig> = {}): HubConfig {
+  return {
+    mcp_port: 47100,
+    ui_port: 47101,
+    launcher_command: '/usr/local/bin/noraneko-launcher',
+    worker_user: 'noraneko-worker',
+    launch_timeout_ms: 60000,
+    return_limit: 3,
+    model_table: [
+      { cli: 'claude', model: 'claude-sonnet', model_vendor: 'anthropic' },
+      { cli: 'codex', model: 'gpt-5', model_vendor: 'openai' },
+      { cli: 'agy', model: 'gemini-pro', model_vendor: 'google' },
+      { cli: 'copilot', model: 'claude-opus', model_vendor: 'anthropic' },
+      { cli: 'copilot', model: 'gpt-5-mini', model_vendor: 'openai' },
+    ],
+    projects: [
+      {
+        name: 'demo',
+        repo_path: '/tmp/noraneko-demo-repo',
+        default_base_branch: 'main',
+        supervisor_git: { name: 'Supervisor', email: 'supervisor@example.invalid' },
+        checks: [
+          { name: 'lint', argv: ['npm', 'run', 'lint'], required: true, timeout_ms: 10000 },
+          { name: 'test', argv: ['npm', 'test'], required: true, timeout_ms: 10000 },
+        ],
+      },
+    ],
+    ...overrides,
+  };
+}
+
+export function createTestWorkerRuntime(baseDir: string): WorkerRuntime {
+  return {
+    home: `${baseDir}/worker-home`,
+    pathEnv: '/usr/bin:/bin',
+    clonesDir: `${baseDir}/clones`,
+    buildArgs({ cli, model, briefPath }) {
+      return ['--cli', cli, '--model', model, '--brief', briefPath];
+    },
+  };
+}
+
+export interface PortCallRecord {
+  port: 'launcher' | 'git';
+  op: string;
+  commit?: string;
+  detail?: Record<string, unknown>;
+}
+
+export class FakeClock {
+  private currentMs: number;
+  constructor(initialIso = '2026-12-09T00:00:00.000Z') {
+    this.currentMs = Date.parse(initialIso);
+  }
+  now = (): IsoTime => {
+    const iso = new Date(this.currentMs).toISOString() as IsoTime;
+    this.currentMs += 10;
+    return iso;
+  };
+  advanceMs(ms: number): void {
+    this.currentMs += ms;
+  }
+}
+
+export class FakeHubGitPort implements HubGitPort {
+  readonly calls: PortCallRecord[] = [];
+  readonly branches = new Map<string, Commit>();
+  readonly files = new Map<string, string>();
+  readonly fetchedRefs = new Map<string, { commit: Commit; parents: Commit[]; trailer: string | null }>();
+  failNextFetchCount = 0;
+  failAdvanceBranch = false;
+  overrideFetchResult: ((req: FetchDeliveryRequest) => FetchDeliveryResult | null) | null = null;
+  mergeEvidenceValue: MergeEvidence = {
+    base_head: COMMIT_BASE,
+    merged: false,
+    how: 'not_merged',
+    merge_commit: null,
+    work_side_head: null,
+    committer: null,
+    by_supervisor: null,
+    commits_after_accept: [],
+  };
+
+  constructor() {
+    this.branches.set('main', COMMIT_BASE);
+    this.files.set(`${COMMIT_BASE}:AGENTS.md`, '# AGENTS\n');
+  }
+
+  async fetchDelivery(req: FetchDeliveryRequest): Promise<FetchDeliveryResult> {
+    this.calls.push({ port: 'git', op: 'fetchDelivery', commit: req.commit, detail: { delivery_id: req.delivery_id } });
+    if (this.failNextFetchCount > 0) {
+      this.failNextFetchCount -= 1;
+      return { ok: false, reason: 'fetch_failed', message: '一時的な取得失敗' };
+    }
+    if (this.overrideFetchResult !== null) {
+      const custom = this.overrideFetchResult(req);
+      if (custom !== null) return custom;
+    }
+    const ref = `refs/noraneko/deliveries/${req.work_no}/${req.delivery_id}`;
+    const existing = this.fetchedRefs.get(ref);
+    if (existing !== undefined) {
+      if (existing.commit !== req.commit) {
+        return { ok: false, reason: 'ref_exists', message: '別コミットで参照が存在します' };
+      }
+      return {
+        ok: true,
+        ref,
+        fetched_commit: existing.commit,
+        parents: existing.parents,
+        ticket_trailer: existing.trailer,
+      };
+    }
+    // デフォルトでは makeDeliveryCommit が設定した情報または仮情報を使う
+    const saved = this.fetchedRefs.get(`commit:${req.commit}`);
+    const parents = saved?.parents ?? [COMMIT_BASE];
+    const trailer = saved?.trailer ?? `Noraneko-Ticket: ${req.work_no}`;
+    this.fetchedRefs.set(ref, { commit: req.commit, parents, trailer });
+    return {
+      ok: true,
+      ref,
+      fetched_commit: req.commit,
+      parents,
+      ticket_trailer: trailer,
+    };
+  }
+
+  async advanceWorkBranch(req: AdvanceWorkBranchRequest): Promise<AdvanceWorkBranchResult> {
+    this.calls.push({
+      port: 'git',
+      op: 'advanceWorkBranch',
+      commit: req.new_commit,
+      detail: { branch: req.work_branch, expected_old: req.expected_old },
+    });
+    if (this.failAdvanceBranch) {
+      return {
+        ok: false,
+        reason: 'old_mismatch',
+        actual_old: this.branches.get(req.work_branch) ?? null,
+        message: '強制失敗',
+      };
+    }
+    const old = this.branches.get(req.work_branch) ?? null;
+    this.branches.set(req.work_branch, req.new_commit);
+    return {
+      ok: true,
+      ref: `refs/heads/${req.work_branch}`,
+      old,
+      new: req.new_commit,
+    };
+  }
+
+  async isAncestor(): Promise<boolean> {
+    return true;
+  }
+
+  async branchHead(req: { repo_path: string; branch: string }): Promise<Commit | null> {
+    const head = this.branches.get(req.branch) ?? null;
+    this.calls.push({
+      port: 'git',
+      op: 'branchHead',
+      ...(head !== null ? { commit: head } : {}),
+      detail: { branch: req.branch },
+    });
+    return head;
+  }
+
+  async mergeEvidence(req: MergeEvidenceRequest): Promise<MergeEvidence> {
+    this.calls.push({ port: 'git', op: 'mergeEvidence', commit: req.accepted_commit });
+    return this.mergeEvidenceValue;
+  }
+
+  async readFileAt(req: { repo_path: string; commit: Commit; path: string }): Promise<string | null> {
+    this.calls.push({ port: 'git', op: 'readFileAt', commit: req.commit, detail: { path: req.path } });
+    return this.files.get(`${req.commit}:${req.path}`) ?? null;
+  }
+}
+
+export interface LaunchedWorkerRecord {
+  launchId: number;
+  cli: LaunchCliRequest['cli'];
+  token: string;
+  clonePath: string;
+  args: string[];
+  pgid: number;
+  pgStartedAt: string;
+  killed: boolean;
+  resolveExit?: (exit: ExitFrame) => void;
+}
+
+export class FakeLauncherPort implements LauncherPort {
+  readonly calls: PortCallRecord[] = [];
+  readonly launched: LaunchedWorkerRecord[] = [];
+  readonly clones = new Map<string, { head: Commit; branch: string; dirty: boolean }>();
+  readonly deliveryCommits = new Map<string, { deliveryCommit: Commit; parents: Commit[]; trailer: string }>();
+  readonly git: FakeHubGitPort;
+  nextDeliveryMap = new Map<string, Commit>();
+  checkItemsFailMode = false;
+  checkOutputB64 = Buffer.from('ok\n', 'utf8').toString('base64');
+  verifyInstructionsMismatch = false;
+  private pgidSeq = 1000;
+  private autoExit = false;
+
+  constructor(git: FakeHubGitPort) {
+    this.git = git;
+  }
+
+  setAutoExit(value: boolean): void {
+    this.autoExit = value;
+  }
+
+  setCloneHead(clonePath: string, head: Commit): void {
+    const st = this.clones.get(clonePath);
+    if (st === undefined) {
+      throw new Error(`クローンが見つかりません: ${clonePath}`);
+    }
+    st.head = head;
+  }
+
+  async createClone(req: CreateCloneRequest): Promise<LauncherResult<CreateCloneResult>> {
+    this.calls.push({
+      port: 'launcher',
+      op: 'createClone',
+      commit: req.base_commit,
+      detail: { clone_path: req.clone_path },
+    });
+    this.clones.set(req.clone_path, { head: req.base_commit, branch: req.work_branch, dirty: false });
+    return { ok: true, result: { head: req.base_commit } };
+  }
+
+  async writeFile(req: WriteFileRequestInput): Promise<LauncherResult<WriteFileResult>> {
+    this.calls.push({ port: 'launcher', op: 'writeFile', detail: { target: req.target } });
+    const filePath =
+      req.target.kind === 'launch_dir'
+        ? `/tmp/launch/${req.target.launch_id}/${req.target.rel_path}`
+        : `${req.target.clone_path}/${req.target.rel_path}`;
+    return {
+      ok: true,
+      result: {
+        path: filePath,
+        sha256: createHash('sha256').update(req.content, 'utf8').digest('hex'),
+      },
+    };
+  }
+
+  async launchCli(
+    req: LaunchCliRequest,
+    onFrame: (f: LaunchFrame) => void,
+  ): Promise<LauncherResult<{ exit: ExitFrame }>> {
+    this.calls.push({ port: 'launcher', op: 'launchCli', detail: { launch_id: req.launch_id, cli: req.cli } });
+    const pgid = this.pgidSeq++;
+    const pgStartedAt = 'Wed Dec 09 00:00:00 2026';
+    const rec: LaunchedWorkerRecord = {
+      launchId: req.launch_id,
+      cli: req.cli,
+      token: req.env.NORANEKO_MCP_TOKEN,
+      clonePath: req.clone_path,
+      args: req.args,
+      pgid,
+      pgStartedAt,
+      killed: false,
+    };
+    this.launched.push(rec);
+
+    onFrame({ type: 'started', pgid, pg_started_at: pgStartedAt });
+    if (this.autoExit) {
+      const exitFrame: ExitFrame = { type: 'exit', code: 0, signal: null };
+      onFrame(exitFrame);
+      return { ok: true, result: { exit: exitFrame } };
+    }
+    const exitFrame = await new Promise<ExitFrame>((resolve) => {
+      rec.resolveExit = resolve;
+    });
+    onFrame(exitFrame);
+    return { ok: true, result: { exit: exitFrame } };
+  }
+
+  async cloneStatus(req: CloneStatusRequest): Promise<LauncherResult<CloneStatusResult>> {
+    const st = this.clones.get(req.clone_path);
+    if (st === undefined) {
+      return { ok: false, error: { code: 'not_found', message: 'クローンがありません' } };
+    }
+    this.calls.push({ port: 'launcher', op: 'cloneStatus', commit: st.head, detail: { clone_path: req.clone_path } });
+    return { ok: true, result: { head: st.head, branch: st.branch, dirty_tracked: st.dirty } };
+  }
+
+  async makeDeliveryCommit(req: MakeDeliveryCommitRequest): Promise<LauncherResult<MakeDeliveryCommitResult>> {
+    this.calls.push({
+      port: 'launcher',
+      op: 'makeDeliveryCommit',
+      commit: req.declared_commit,
+      detail: { clone_path: req.clone_path },
+    });
+    const key = `${req.clone_path}:${req.declared_commit}`;
+    const existing = this.deliveryCommits.get(key);
+    if (existing !== undefined) {
+      return { ok: true, result: { delivery_commit: existing.deliveryCommit, already_existed: true } };
+    }
+
+    const mapped = this.nextDeliveryMap.get(req.declared_commit);
+    const deliveryCommit = mapped ?? (`${req.declared_commit.slice(0, 39)}a` as Commit);
+    const ticketMatch = /Noraneko-Ticket:\s*(NRK-\d+)/.exec(req.message);
+    const trailer = ticketMatch !== null ? `Noraneko-Ticket: ${ticketMatch[1]}` : '';
+
+    this.deliveryCommits.set(key, {
+      deliveryCommit,
+      parents: [req.declared_commit],
+      trailer,
+    });
+    this.git.fetchedRefs.set(`commit:${deliveryCommit}`, {
+      commit: deliveryCommit,
+      parents: [req.declared_commit],
+      trailer,
+    });
+
+    const cloneState = this.clones.get(req.clone_path);
+    if (cloneState !== undefined) {
+      cloneState.head = deliveryCommit;
+    }
+
+    return { ok: true, result: { delivery_commit: deliveryCommit, already_existed: false } };
+  }
+
+  async runChecks(req: RunChecksRequest): Promise<LauncherResult<RunChecksResult>> {
+    this.calls.push({ port: 'launcher', op: 'runChecks', commit: req.target_commit, detail: { run_id: req.run_id } });
+    return {
+      ok: true,
+      result: {
+        checkout_path: `/tmp/checks/${req.run_id}`,
+        items: req.commands.map((cmd, idx) => {
+          const ok = !(this.checkItemsFailMode && idx === 0);
+          return {
+            name: cmd.name,
+            required: cmd.required,
+            ok,
+            exit_code: ok ? 0 : 1,
+            timed_out: false,
+            duration_ms: 15,
+            output_b64: this.checkOutputB64,
+            output_truncated: false,
+          };
+        }),
+      },
+    };
+  }
+
+  async killProcessGroup(req: KillProcessGroupRequest): Promise<LauncherResult<KillProcessGroupResult>> {
+    this.calls.push({ port: 'launcher', op: 'killProcessGroup', detail: { pgid: req.pgid } });
+    const rec = this.launched.find((l) => l.pgid === req.pgid);
+    if (rec !== undefined) {
+      rec.killed = true;
+      rec.resolveExit?.({ type: 'exit', code: null, signal: 'SIGKILL' });
+      delete rec.resolveExit;
+    }
+    return { ok: true, result: { status: 'killed', remaining: 0 } };
+  }
+
+  async verifyInstructions(req: VerifyInstructionsRequest): Promise<LauncherResult<VerifyInstructionsResult>> {
+    this.calls.push({ port: 'launcher', op: 'verifyInstructions', detail: { clone_path: req.clone_path } });
+    if (this.verifyInstructionsMismatch) {
+      return {
+        ok: true,
+        result: {
+          mismatches: req.files.map((f) => ({
+            rel_path: f.rel_path,
+            reason: 'differs' as const,
+            actual_sha256: 'f'.repeat(64),
+          })),
+        },
+      };
+    }
+    return { ok: true, result: { mismatches: [] } };
+  }
+}
+
+export async function connectInMemoryMcp(
+  hub: HubInstance,
+  token: string,
+  orchestratorToken: string,
+): Promise<{ client: Client; close: () => Promise<void> }> {
+  const orchHash = hashToken(orchestratorToken);
+  const server = hub.createMcpServer(() => {
+    const caller = authenticateBearerToken(hub.db, token, orchHash, hub.ctx.now());
+    if (caller === null) {
+      throw new Error('テスト用認証に失敗しました');
+    }
+    return caller;
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'test-client', version: '0.1.0' });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  return {
+    client,
+    close: async () => {
+      await client.close();
+      await server.close();
+    },
+  };
+}
+
+export async function callMcpTool<T>(
+  client: Client,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<Envelope<T>> {
+  const res = await client.request({ method: 'tools/call', params: { name, arguments: args } }, CallToolResultSchema);
+  return res.structuredContent as Envelope<T>;
+}

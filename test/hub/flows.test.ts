@@ -1,0 +1,996 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import type { Commit, WorkNo } from '../../src/contracts/common.ts';
+import { createHub, hashToken, verifyApprovalChain } from '../../src/hub/index.ts';
+import {
+  COMMIT_BUILD_1,
+  COMMIT_BUILD_1_DELIV,
+  COMMIT_BUILD_2,
+  COMMIT_BUILD_2_DELIV,
+  COMMIT_DESIGN_1,
+  COMMIT_DESIGN_1_DELIV,
+  COMMIT_DESIGN_2,
+  COMMIT_DESIGN_2_DELIV,
+  COMMIT_MERGE_1,
+  callMcpTool,
+  connectInMemoryMcp,
+  createTestWorkerRuntime,
+  FakeClock,
+  FakeHubGitPort,
+  FakeLauncherPort,
+  type LaunchedWorkerRecord,
+  makeTestConfig,
+} from './fakes.ts';
+
+function getTransitionNos(hub: ReturnType<typeof createHub>, workNo: WorkNo): number[] {
+  const rows = hub.db
+    .prepare(
+      `SELECT tr.transition_no FROM transitions tr
+       JOIN tickets t ON tr.ticket_id = t.id
+       WHERE t.work_no = ? ORDER BY tr.ticket_seq ASC`,
+    )
+    .all(workNo) as Array<{ transition_no: number }>;
+  return rows.map((r) => r.transition_no);
+}
+
+function getLaunchAt(launcher: FakeLauncherPort, index: number): LaunchedWorkerRecord {
+  const item = launcher.launched[index];
+  assert.ok(item !== undefined, `起動履歴 [${index}] が見つかりません`);
+  return item;
+}
+
+describe('業務フロー統合試験', () => {
+  it('A-02: 通常ルート起票から No.14 まで完了し、遷移・ポート順・連鎖・検査ログを検証する', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-flow-a02-1-'));
+    const clock = new FakeClock();
+    const git = new FakeHubGitPort();
+    const launcher = new FakeLauncherPort(git);
+    const orchToken = 'orch-token-a02-1';
+    const hub = createHub({
+      dbPath: ':memory:',
+      config: makeTestConfig(),
+      orchestratorTokenHash: hashToken(orchToken),
+      hubHomeDir: tmpDir,
+      launcher,
+      git,
+      workerRuntime: createTestWorkerRuntime(tmpDir),
+      now: clock.now,
+    });
+
+    const orchConn = await connectInMemoryMcp(hub, orchToken, orchToken);
+    try {
+      // 1. 起票 (No.1)
+      const post = await callMcpTool<{ work_no: WorkNo }>(orchConn.client, 'post_contract', {
+        idempotency_key: 'a02_post_001',
+        project: 'demo',
+        requirement: '設計から完了まで',
+        acceptance: ['テストが通ること'],
+      });
+      assert.equal(post.outcome, 'accepted');
+      if (post.outcome !== 'accepted') throw new Error('unexpected');
+      const workNo = post.hub.work_no;
+
+      // 2. 編成提案 -> 設計起動予約
+      await callMcpTool(orchConn.client, 'propose_roster', {
+        idempotency_key: 'a02_roster_001',
+        work_no: workNo,
+        slots: [
+          { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+          { phase: 'build', cli: 'codex', model: 'gpt-5' },
+          { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+        ],
+      });
+      await hub.jobs.drainJobs();
+      // 設計判子前に製造は起動しない
+      assert.equal(launcher.launched.length, 1);
+      const designLaunch = getLaunchAt(launcher, 0);
+
+      // 3. 設計受注 (No.2) & 設計納品
+      const designConn = await connectInMemoryMcp(hub, designLaunch.token, orchToken);
+      try {
+        await callMcpTool(designConn.client, 'claim_contract', { idempotency_key: 'a02_d_claim_001' });
+        launcher.setCloneHead(designLaunch.clonePath, COMMIT_DESIGN_1);
+        launcher.nextDeliveryMap.set(COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV);
+        git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# Design');
+
+        const dDeliv = await callMcpTool<{ delivery_commit: Commit }>(designConn.client, 'submit_deliverable', {
+          idempotency_key: 'a02_d_deliv_001',
+          target_commit: COMMIT_DESIGN_1,
+          report: {
+            summary: '設計書を作成しました',
+            refs: [{ path: 'docs/design.md', commit: COMMIT_DESIGN_1 }],
+            verification_done: ['構成確認'],
+            not_verified: [],
+            subagents_used: false,
+          },
+          design: { doc_path: 'docs/design.md' },
+        });
+        assert.equal(dDeliv.outcome, 'accepted');
+      } finally {
+        await designConn.close();
+      }
+      await hub.jobs.drainJobs();
+      assert.equal(launcher.launched.length, 1);
+
+      // 4. 承認依頼 (No.4)
+      const appReq = await callMcpTool<{ request_id: number }>(orchConn.client, 'submit_approval_request', {
+        idempotency_key: 'a02_app_req_001',
+        work_no: workNo,
+        design_commit: COMMIT_DESIGN_1_DELIV,
+        design_doc_path: 'docs/design.md',
+        key_points: '要点',
+        open_questions: [
+          {
+            question_no: 'Q1',
+            question: '良いですか？',
+            options: [{ id: 'y', label: 'はい' }],
+            free_text_allowed: false,
+          },
+        ],
+        deferred_points: 'なし',
+      });
+      assert.equal(appReq.outcome, 'accepted');
+      if (appReq.outcome !== 'accepted') throw new Error('unexpected');
+
+      // 5. 設計承認判子 (No.5) -> 製造起動
+      const stampRes = await hub.stamps.submitDesignApproval(
+        {
+          decision: 'approve',
+          idempotency_key: 'a02_stamp_001',
+          work_no: workNo,
+          shown_target: {
+            design_commit: COMMIT_DESIGN_1_DELIV,
+            roster_version: 1,
+            approval_request_id: appReq.hub.request_id,
+          },
+          answers: [{ question_no: 'Q1', option: 'y' }],
+          post_build_review: false,
+          approval_scope: 'until_merge_declaration',
+        },
+        { session_ref: 'sup-sess-1' },
+      );
+      assert.equal(stampRes.outcome, 'accepted');
+      await hub.jobs.drainJobs();
+      assert.equal(launcher.launched.length, 2);
+      const buildLaunch = getLaunchAt(launcher, 1);
+
+      // 6. 製造受注 (No.29) & 製造納品 (No.8) -> 検査起動 -> 検収起動
+      const buildConn = await connectInMemoryMcp(hub, buildLaunch.token, orchToken);
+      try {
+        await callMcpTool(buildConn.client, 'claim_contract', { idempotency_key: 'a02_b_claim_001' });
+        launcher.setCloneHead(buildLaunch.clonePath, COMMIT_BUILD_1);
+        launcher.nextDeliveryMap.set(COMMIT_BUILD_1, COMMIT_BUILD_1_DELIV);
+
+        const bDeliv = await callMcpTool(buildConn.client, 'submit_deliverable', {
+          idempotency_key: 'a02_b_deliv_001',
+          target_commit: COMMIT_BUILD_1,
+          report: {
+            summary: '実装しました',
+            refs: [{ commit: COMMIT_BUILD_1 }],
+            verification_done: ['単体テスト'],
+            not_verified: [],
+            subagents_used: false,
+          },
+        });
+        assert.equal(bDeliv.outcome, 'accepted');
+      } finally {
+        await buildConn.close();
+      }
+      await hub.jobs.drainJobs();
+      assert.equal(launcher.launched.length, 3);
+      const acceptLaunch = getLaunchAt(launcher, 2);
+
+      // 検査ログが 0600 で保存されていること
+      const checkItem = hub.db.prepare('SELECT log_path FROM check_items ORDER BY idx ASC LIMIT 1').get() as {
+        log_path: string;
+      };
+      const logStat = statSync(path.join(tmpDir, checkItem.log_path));
+      assert.equal(logStat.mode & 0o777, 0o600);
+
+      // 7. 検収受注 (No.29) & 合格判定
+      const acceptConn = await connectInMemoryMcp(hub, acceptLaunch.token, orchToken);
+      try {
+        await callMcpTool(acceptConn.client, 'claim_contract', { idempotency_key: 'a02_a_claim_001' });
+        const verdict = await callMcpTool(acceptConn.client, 'submit_verdict', {
+          idempotency_key: 'a02_a_verdict_001',
+          verdict: 'pass',
+          target_commit: COMMIT_BUILD_1_DELIV,
+          summary: 'すべての条件を満たしています',
+        });
+        assert.equal(verdict.outcome, 'accepted');
+      } finally {
+        await acceptConn.close();
+      }
+      await hub.jobs.drainJobs();
+
+      // 8. マージ可能宣言 (No.13)
+      const mergeable = await callMcpTool(orchConn.client, 'declare_mergeable', {
+        idempotency_key: 'a02_mergeable_001',
+        work_no: workNo,
+        target_commit: COMMIT_BUILD_1_DELIV,
+      });
+      assert.equal(mergeable.outcome, 'accepted');
+
+      // 9. 完了判定 (No.14)
+      git.mergeEvidenceValue = {
+        base_head: COMMIT_MERGE_1,
+        merged: true,
+        how: 'merge_commit',
+        merge_commit: COMMIT_MERGE_1,
+        work_side_head: COMMIT_BUILD_1_DELIV,
+        committer: { name: 'Supervisor', email: 'supervisor@example.invalid' },
+        by_supervisor: true,
+        commits_after_accept: [],
+      };
+      await hub.jobs.runMergeCheckOnce();
+
+      assert.deepEqual(getTransitionNos(hub, workNo), [1, 2, 4, 5, 29, 8, 29, 13, 14]);
+      assert.deepEqual(verifyApprovalChain(hub.db), { ok: true, count: 2 });
+
+      // ポート呼出し順に createClone -> launchCli -> runChecks が含まれること
+      const ops = launcher.calls.concat(git.calls).map((c) => c.op);
+      assert.ok(ops.indexOf('createClone') < ops.indexOf('launchCli'));
+      assert.ok(ops.indexOf('makeDeliveryCommit') < ops.indexOf('runChecks'));
+    } finally {
+      await orchConn.close();
+      await hub.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('A-02: 検収不合格からの No.11 再製造・再検収で別識別子が発行され、新版のみ合格・完了できる', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-flow-a02-2-'));
+    const clock = new FakeClock();
+    const git = new FakeHubGitPort();
+    const launcher = new FakeLauncherPort(git);
+    const orchToken = 'orch-token-a02-2';
+    const hub = createHub({
+      dbPath: ':memory:',
+      config: makeTestConfig(),
+      orchestratorTokenHash: hashToken(orchToken),
+      hubHomeDir: tmpDir,
+      launcher,
+      git,
+      workerRuntime: createTestWorkerRuntime(tmpDir),
+      now: clock.now,
+    });
+
+    const orchConn = await connectInMemoryMcp(hub, orchToken, orchToken);
+    try {
+      const post = await callMcpTool<{ work_no: WorkNo }>(orchConn.client, 'post_contract', {
+        idempotency_key: 'r1_post_001',
+        project: 'demo',
+        requirement: '差し戻し試験',
+        acceptance: ['条件'],
+      });
+      if (post.outcome !== 'accepted') throw new Error('unexpected');
+      const workNo = post.hub.work_no;
+
+      await callMcpTool(orchConn.client, 'propose_roster', {
+        idempotency_key: 'r1_roster_001',
+        work_no: workNo,
+        slots: [
+          { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+          { phase: 'build', cli: 'codex', model: 'gpt-5' },
+          { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+        ],
+      });
+      await hub.jobs.drainJobs();
+
+      // 設計受注・納品・承認依頼・判子
+      const d1 = getLaunchAt(launcher, 0);
+      const dConn = await connectInMemoryMcp(hub, d1.token, orchToken);
+      await callMcpTool(dConn.client, 'claim_contract', { idempotency_key: 'r1_dc_001' });
+      launcher.setCloneHead(d1.clonePath, COMMIT_DESIGN_1);
+      launcher.nextDeliveryMap.set(COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV);
+      git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# D1');
+      await callMcpTool(dConn.client, 'submit_deliverable', {
+        idempotency_key: 'r1_dd_001',
+        target_commit: COMMIT_DESIGN_1,
+        report: { summary: 'D1', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        design: { doc_path: 'docs/design.md' },
+      });
+      await dConn.close();
+      await hub.jobs.drainJobs();
+
+      const ar = await callMcpTool<{ request_id: number }>(orchConn.client, 'submit_approval_request', {
+        idempotency_key: 'r1_ar_001',
+        work_no: workNo,
+        design_commit: COMMIT_DESIGN_1_DELIV,
+        design_doc_path: 'docs/design.md',
+        key_points: 'K',
+        open_questions: [],
+        deferred_points: 'N',
+      });
+      if (ar.outcome !== 'accepted') throw new Error('unexpected');
+      await hub.stamps.submitDesignApproval(
+        {
+          decision: 'approve',
+          idempotency_key: 'r1_st_001',
+          work_no: workNo,
+          shown_target: {
+            design_commit: COMMIT_DESIGN_1_DELIV,
+            roster_version: 1,
+            approval_request_id: ar.hub.request_id,
+          },
+          answers: [],
+          post_build_review: false,
+          approval_scope: 'until_merge_declaration',
+        },
+        { session_ref: 's1' },
+      );
+      await hub.jobs.drainJobs();
+
+      // 製造1回目
+      const b1 = getLaunchAt(launcher, 1);
+      const b1Conn = await connectInMemoryMcp(hub, b1.token, orchToken);
+      await callMcpTool(b1Conn.client, 'claim_contract', { idempotency_key: 'r1_bc1_001' });
+      launcher.setCloneHead(b1.clonePath, COMMIT_BUILD_1);
+      launcher.nextDeliveryMap.set(COMMIT_BUILD_1, COMMIT_BUILD_1_DELIV);
+      await callMcpTool(b1Conn.client, 'submit_deliverable', {
+        idempotency_key: 'r1_bd1_001',
+        target_commit: COMMIT_BUILD_1,
+        report: { summary: 'B1', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+      });
+      await b1Conn.close();
+      await hub.jobs.drainJobs();
+
+      // 検収1回目 -> 不合格 (return_count = 1)
+      const a1 = getLaunchAt(launcher, 2);
+      const a1Conn = await connectInMemoryMcp(hub, a1.token, orchToken);
+      await callMcpTool(a1Conn.client, 'claim_contract', { idempotency_key: 'r1_ac1_001' });
+      const failRes = await callMcpTool<{ return_count: number }>(a1Conn.client, 'submit_verdict', {
+        idempotency_key: 'r1_av1_001',
+        verdict: 'fail',
+        findings: [{ title: 'バグ', detail: '修正必要' }],
+        proposed_return: 'building',
+      });
+      assert.equal(failRes.outcome, 'accepted');
+      if (failRes.outcome === 'accepted') assert.equal(failRes.hub.return_count, 1);
+      await a1Conn.close();
+      await hub.jobs.drainJobs();
+
+      // decide_return -> building (No.11) -> 製造2回目が別識別子で起動
+      const retRes = await callMcpTool(orchConn.client, 'decide_return', {
+        idempotency_key: 'r1_dec_001',
+        work_no: workNo,
+        return_to: 'building',
+      });
+      assert.equal(retRes.outcome, 'accepted');
+      await hub.jobs.drainJobs();
+      const b2 = getLaunchAt(launcher, 3);
+      assert.notEqual(b2.token, b1.token);
+
+      // 製造2回目
+      const b2Conn = await connectInMemoryMcp(hub, b2.token, orchToken);
+      await callMcpTool(b2Conn.client, 'claim_contract', { idempotency_key: 'r1_bc2_001' });
+      launcher.setCloneHead(b2.clonePath, COMMIT_BUILD_2);
+      launcher.nextDeliveryMap.set(COMMIT_BUILD_2, COMMIT_BUILD_2_DELIV);
+      await callMcpTool(b2Conn.client, 'submit_deliverable', {
+        idempotency_key: 'r1_bd2_001',
+        target_commit: COMMIT_BUILD_2,
+        report: { summary: 'B2', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+      });
+      await b2Conn.close();
+      await hub.jobs.drainJobs();
+
+      // 検収2回目 -> 旧版 COMMIT_BUILD_1_DELIV での合格は target_mismatch で拒否される
+      const a2 = getLaunchAt(launcher, 4);
+      assert.notEqual(a2.token, a1.token);
+      const a2Conn = await connectInMemoryMcp(hub, a2.token, orchToken);
+      await callMcpTool(a2Conn.client, 'claim_contract', { idempotency_key: 'r1_ac2_001' });
+      const oldPass = await callMcpTool(a2Conn.client, 'submit_verdict', {
+        idempotency_key: 'r1_av2_old',
+        verdict: 'pass',
+        target_commit: COMMIT_BUILD_1_DELIV,
+        summary: '旧版',
+      });
+      assert.equal(oldPass.outcome, 'rejected');
+      if (oldPass.outcome === 'rejected') assert.equal(oldPass.rejection.category, 'target_mismatch');
+
+      // 新版で合格
+      const newPass = await callMcpTool(a2Conn.client, 'submit_verdict', {
+        idempotency_key: 'r1_av2_new',
+        verdict: 'pass',
+        target_commit: COMMIT_BUILD_2_DELIV,
+        summary: '新版OK',
+      });
+      assert.equal(newPass.outcome, 'accepted');
+      await a2Conn.close();
+      await hub.jobs.drainJobs();
+
+      // 旧版での declare_mergeable は拒否され、新版で通る
+      const oldDecl = await callMcpTool(orchConn.client, 'declare_mergeable', {
+        idempotency_key: 'r1_decl_old',
+        work_no: workNo,
+        target_commit: COMMIT_BUILD_1_DELIV,
+      });
+      assert.equal(oldDecl.outcome, 'rejected');
+      const newDecl = await callMcpTool(orchConn.client, 'declare_mergeable', {
+        idempotency_key: 'r1_decl_new',
+        work_no: workNo,
+        target_commit: COMMIT_BUILD_2_DELIV,
+      });
+      assert.equal(newDecl.outcome, 'accepted');
+
+      git.mergeEvidenceValue = {
+        base_head: COMMIT_MERGE_1,
+        merged: true,
+        how: 'merge_commit',
+        merge_commit: COMMIT_MERGE_1,
+        work_side_head: COMMIT_BUILD_2_DELIV,
+        committer: { name: 'Supervisor', email: 'supervisor@example.invalid' },
+        by_supervisor: true,
+        commits_after_accept: [],
+      };
+      await hub.jobs.runMergeCheckOnce();
+      assert.deepEqual(getTransitionNos(hub, workNo), [1, 2, 4, 5, 29, 8, 29, 11, 8, 13, 14]);
+      assert.deepEqual(verifyApprovalChain(hub.db), { ok: true, count: 2 });
+    } finally {
+      await orchConn.close();
+      await hub.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('A-03: 設計差し戻し No.6 と 検収から設計へ No.12、上限到達 No.17 の分岐を検証する', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-flow-a03-'));
+    const clock = new FakeClock();
+    const git = new FakeHubGitPort();
+    const launcher = new FakeLauncherPort(git);
+    const orchToken = 'orch-token-a03';
+    const hub = createHub({
+      dbPath: ':memory:',
+      config: makeTestConfig({ return_limit: 2 }),
+      orchestratorTokenHash: hashToken(orchToken),
+      hubHomeDir: tmpDir,
+      launcher,
+      git,
+      workerRuntime: createTestWorkerRuntime(tmpDir),
+      now: clock.now,
+    });
+
+    const orchConn = await connectInMemoryMcp(hub, orchToken, orchToken);
+    try {
+      // --- シナリオ 1: No.6 -> No.12 -> 再承認 -> 完了 ---
+      const post1 = await callMcpTool<{ work_no: WorkNo }>(orchConn.client, 'post_contract', {
+        idempotency_key: 'a03_p1_001',
+        project: 'demo',
+        requirement: '設計差し戻しとNo.12',
+        acceptance: ['条件'],
+      });
+      if (post1.outcome !== 'accepted') throw new Error('unexpected');
+      const w1 = post1.hub.work_no;
+
+      await callMcpTool(orchConn.client, 'propose_roster', {
+        idempotency_key: 'a03_r1_001',
+        work_no: w1,
+        slots: [
+          { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+          { phase: 'build', cli: 'codex', model: 'gpt-5' },
+          { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+        ],
+      });
+      await hub.jobs.drainJobs();
+
+      // 設計1回目 -> 承認依頼 -> 差し戻し (No.6)
+      const d1 = getLaunchAt(launcher, 0);
+      const d1Conn = await connectInMemoryMcp(hub, d1.token, orchToken);
+      await callMcpTool(d1Conn.client, 'claim_contract', { idempotency_key: 'a03_dc1_001' });
+      launcher.setCloneHead(d1.clonePath, COMMIT_DESIGN_1);
+      launcher.nextDeliveryMap.set(COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV);
+      git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# D1');
+      await callMcpTool(d1Conn.client, 'submit_deliverable', {
+        idempotency_key: 'a03_dd1_001',
+        target_commit: COMMIT_DESIGN_1,
+        report: { summary: 'D1', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        design: { doc_path: 'docs/design.md' },
+      });
+      await d1Conn.close();
+      await hub.jobs.drainJobs();
+
+      const ar1 = await callMcpTool<{ request_id: number }>(orchConn.client, 'submit_approval_request', {
+        idempotency_key: 'a03_ar1_001',
+        work_no: w1,
+        design_commit: COMMIT_DESIGN_1_DELIV,
+        design_doc_path: 'docs/design.md',
+        key_points: 'K1',
+        open_questions: [],
+        deferred_points: 'N1',
+      });
+      if (ar1.outcome !== 'accepted') throw new Error('unexpected');
+
+      const ret6 = await hub.stamps.submitDesignApproval(
+        {
+          decision: 'return',
+          idempotency_key: 'a03_st_ret6',
+          work_no: w1,
+          shown_target: {
+            design_commit: COMMIT_DESIGN_1_DELIV,
+            roster_version: 1,
+            approval_request_id: ar1.hub.request_id,
+          },
+          reason: '設計を見直してください',
+        },
+        { session_ref: 's1' },
+      );
+      assert.equal(ret6.outcome, 'accepted');
+      await hub.jobs.drainJobs();
+
+      // No.6 直後に旧設計納品での承認依頼が拒否されること
+      const staleReqAfter6 = await callMcpTool(orchConn.client, 'submit_approval_request', {
+        idempotency_key: 'a03_ar_stale6',
+        work_no: w1,
+        design_commit: COMMIT_DESIGN_1_DELIV,
+        design_doc_path: 'docs/design.md',
+        key_points: 'K1',
+        open_questions: [],
+        deferred_points: 'N1',
+      });
+      assert.equal(staleReqAfter6.outcome, 'rejected');
+
+      // 設計2回目 (D-2: 新しいクローン) -> 再承認 (No.5)
+      const d2 = getLaunchAt(launcher, 1);
+      assert.notEqual(d2.clonePath, d1.clonePath);
+      const d2Conn = await connectInMemoryMcp(hub, d2.token, orchToken);
+      await callMcpTool(d2Conn.client, 'claim_contract', { idempotency_key: 'a03_dc2_001' });
+      launcher.setCloneHead(d2.clonePath, COMMIT_DESIGN_2);
+      launcher.nextDeliveryMap.set(COMMIT_DESIGN_2, COMMIT_DESIGN_2_DELIV);
+      git.files.set(`${COMMIT_DESIGN_2_DELIV}:docs/design.md`, '# D2');
+      await callMcpTool(d2Conn.client, 'submit_deliverable', {
+        idempotency_key: 'a03_dd2_001',
+        target_commit: COMMIT_DESIGN_2,
+        report: { summary: 'D2', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        design: { doc_path: 'docs/design.md' },
+      });
+      await d2Conn.close();
+      await hub.jobs.drainJobs();
+
+      const ar2 = await callMcpTool<{ request_id: number }>(orchConn.client, 'submit_approval_request', {
+        idempotency_key: 'a03_ar2_001',
+        work_no: w1,
+        design_commit: COMMIT_DESIGN_2_DELIV,
+        design_doc_path: 'docs/design.md',
+        key_points: 'K2',
+        open_questions: [],
+        deferred_points: 'N2',
+      });
+      if (ar2.outcome !== 'accepted') throw new Error('unexpected');
+      await hub.stamps.submitDesignApproval(
+        {
+          decision: 'approve',
+          idempotency_key: 'a03_st_app1',
+          work_no: w1,
+          shown_target: {
+            design_commit: COMMIT_DESIGN_2_DELIV,
+            roster_version: 1,
+            approval_request_id: ar2.hub.request_id,
+          },
+          answers: [],
+          post_build_review: false,
+          approval_scope: 'until_merge_declaration',
+        },
+        { session_ref: 's1' },
+      );
+      await hub.jobs.drainJobs();
+
+      // 製造1 -> 検収1不合格 -> No.12 (designing へ戻す)
+      const b1 = getLaunchAt(launcher, 2);
+      const b1Conn = await connectInMemoryMcp(hub, b1.token, orchToken);
+      await callMcpTool(b1Conn.client, 'claim_contract', { idempotency_key: 'a03_bc1_001' });
+      launcher.setCloneHead(b1.clonePath, COMMIT_BUILD_1);
+      launcher.nextDeliveryMap.set(COMMIT_BUILD_1, COMMIT_BUILD_1_DELIV);
+      await callMcpTool(b1Conn.client, 'submit_deliverable', {
+        idempotency_key: 'a03_bd1_001',
+        target_commit: COMMIT_BUILD_1,
+        report: { summary: 'B1', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+      });
+      await b1Conn.close();
+      await hub.jobs.drainJobs();
+
+      const a1 = getLaunchAt(launcher, 3);
+      const a1Conn = await connectInMemoryMcp(hub, a1.token, orchToken);
+      await callMcpTool(a1Conn.client, 'claim_contract', { idempotency_key: 'a03_ac1_001' });
+      await callMcpTool(a1Conn.client, 'submit_verdict', {
+        idempotency_key: 'a03_av1_001',
+        verdict: 'fail',
+        findings: [{ title: '設計不備', detail: '設計からやり直し' }],
+        proposed_return: 'designing',
+      });
+      await a1Conn.close();
+      await hub.jobs.drainJobs();
+
+      const dec12 = await callMcpTool<{ invalidated: string[] }>(orchConn.client, 'decide_return', {
+        idempotency_key: 'a03_dec12_001',
+        work_no: w1,
+        return_to: 'designing',
+      });
+      assert.equal(dec12.outcome, 'accepted');
+      if (dec12.outcome === 'accepted') {
+        assert.ok(dec12.hub.invalidated.includes('design_approval'));
+      }
+      await hub.jobs.drainJobs();
+
+      // 旧設計納品での承認依頼が拒否され、設計承認が失効していること
+      const staleReqAfter12 = await callMcpTool(orchConn.client, 'submit_approval_request', {
+        idempotency_key: 'a03_ar_stale12',
+        work_no: w1,
+        design_commit: COMMIT_DESIGN_2_DELIV,
+        design_doc_path: 'docs/design.md',
+        key_points: 'K2',
+        open_questions: [],
+        deferred_points: 'N2',
+      });
+      assert.equal(staleReqAfter12.outcome, 'rejected');
+
+      // 設計3回目 -> 再承認 -> 製造2 (D-2 新クローン) -> 検収2 -> 完了
+      const d3 = getLaunchAt(launcher, 4);
+      const d3Conn = await connectInMemoryMcp(hub, d3.token, orchToken);
+      await callMcpTool(d3Conn.client, 'claim_contract', { idempotency_key: 'a03_dc3_001' });
+      const d3Commit: Commit = '7777777777777777777777777777777777777777';
+      const d3DelivCommit: Commit = '777777777777777777777777777777777777777a';
+      launcher.setCloneHead(d3.clonePath, d3Commit);
+      launcher.nextDeliveryMap.set(d3Commit, d3DelivCommit);
+      git.files.set(`${d3DelivCommit}:docs/design.md`, '# D3');
+      await callMcpTool(d3Conn.client, 'submit_deliverable', {
+        idempotency_key: 'a03_dd3_001',
+        target_commit: d3Commit,
+        report: { summary: 'D3', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        design: { doc_path: 'docs/design.md' },
+      });
+      await d3Conn.close();
+      await hub.jobs.drainJobs();
+
+      const ar3 = await callMcpTool<{ request_id: number }>(orchConn.client, 'submit_approval_request', {
+        idempotency_key: 'a03_ar3_001',
+        work_no: w1,
+        design_commit: d3DelivCommit,
+        design_doc_path: 'docs/design.md',
+        key_points: 'K3',
+        open_questions: [],
+        deferred_points: 'N3',
+      });
+      if (ar3.outcome !== 'accepted') throw new Error('unexpected');
+      await hub.stamps.submitDesignApproval(
+        {
+          decision: 'approve',
+          idempotency_key: 'a03_st_app2',
+          work_no: w1,
+          shown_target: { design_commit: d3DelivCommit, roster_version: 1, approval_request_id: ar3.hub.request_id },
+          answers: [],
+          post_build_review: false,
+          approval_scope: 'until_merge_declaration',
+        },
+        { session_ref: 's1' },
+      );
+      await hub.jobs.drainJobs();
+
+      const b2 = getLaunchAt(launcher, 5);
+      assert.notEqual(b2.clonePath, b1.clonePath);
+      const b2Conn = await connectInMemoryMcp(hub, b2.token, orchToken);
+      await callMcpTool(b2Conn.client, 'claim_contract', { idempotency_key: 'a03_bc2_001' });
+      launcher.setCloneHead(b2.clonePath, COMMIT_BUILD_2);
+      launcher.nextDeliveryMap.set(COMMIT_BUILD_2, COMMIT_BUILD_2_DELIV);
+      await callMcpTool(b2Conn.client, 'submit_deliverable', {
+        idempotency_key: 'a03_bd2_001',
+        target_commit: COMMIT_BUILD_2,
+        report: { summary: 'B2', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+      });
+      await b2Conn.close();
+      await hub.jobs.drainJobs();
+
+      const a2 = getLaunchAt(launcher, 6);
+      const a2Conn = await connectInMemoryMcp(hub, a2.token, orchToken);
+      await callMcpTool(a2Conn.client, 'claim_contract', { idempotency_key: 'a03_ac2_001' });
+      await callMcpTool(a2Conn.client, 'submit_verdict', {
+        idempotency_key: 'a03_av2_001',
+        verdict: 'pass',
+        target_commit: COMMIT_BUILD_2_DELIV,
+        summary: '合格',
+      });
+      await a2Conn.close();
+      await hub.jobs.drainJobs();
+
+      await callMcpTool(orchConn.client, 'declare_mergeable', {
+        idempotency_key: 'a03_decl_001',
+        work_no: w1,
+        target_commit: COMMIT_BUILD_2_DELIV,
+      });
+      git.mergeEvidenceValue = {
+        base_head: COMMIT_MERGE_1,
+        merged: true,
+        how: 'merge_commit',
+        merge_commit: COMMIT_MERGE_1,
+        work_side_head: COMMIT_BUILD_2_DELIV,
+        committer: { name: 'Supervisor', email: 'supervisor@example.invalid' },
+        by_supervisor: true,
+        commits_after_accept: [],
+      };
+      await hub.jobs.runMergeCheckOnce();
+
+      assert.deepEqual(getTransitionNos(hub, w1), [1, 2, 4, 6, 4, 5, 29, 8, 29, 12, 4, 5, 8, 13, 14]);
+
+      // --- シナリオ 2: 上限 No.17 (return_limit = 2) ---
+      const launchOffset = launcher.launched.length;
+      const post2 = await callMcpTool<{ work_no: WorkNo }>(orchConn.client, 'post_contract', {
+        idempotency_key: 'a03_p2_001',
+        project: 'demo',
+        requirement: '上限到達試験',
+        acceptance: ['条件'],
+      });
+      if (post2.outcome !== 'accepted') throw new Error('unexpected');
+      const w2 = post2.hub.work_no;
+
+      await callMcpTool(orchConn.client, 'propose_roster', {
+        idempotency_key: 'a03_r2_001',
+        work_no: w2,
+        slots: [
+          { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+          { phase: 'build', cli: 'codex', model: 'gpt-5' },
+          { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+        ],
+      });
+      await hub.jobs.drainJobs();
+
+      const d2x = getLaunchAt(launcher, launchOffset);
+      const d2xConn = await connectInMemoryMcp(hub, d2x.token, orchToken);
+      await callMcpTool(d2xConn.client, 'claim_contract', { idempotency_key: 'a03_2_dc_001' });
+      launcher.setCloneHead(d2x.clonePath, COMMIT_DESIGN_1);
+      await callMcpTool(d2xConn.client, 'submit_deliverable', {
+        idempotency_key: 'a03_2_dd_001',
+        target_commit: COMMIT_DESIGN_1,
+        report: { summary: 'D', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        design: { doc_path: 'docs/design.md' },
+      });
+      await d2xConn.close();
+      await hub.jobs.drainJobs();
+
+      const ar2x = await callMcpTool<{ request_id: number }>(orchConn.client, 'submit_approval_request', {
+        idempotency_key: 'a03_2_ar_001',
+        work_no: w2,
+        design_commit: COMMIT_DESIGN_1_DELIV,
+        design_doc_path: 'docs/design.md',
+        key_points: 'K',
+        open_questions: [],
+        deferred_points: 'N',
+      });
+      if (ar2x.outcome !== 'accepted') throw new Error('unexpected');
+      await hub.stamps.submitDesignApproval(
+        {
+          decision: 'approve',
+          idempotency_key: 'a03_2_st_001',
+          work_no: w2,
+          shown_target: {
+            design_commit: COMMIT_DESIGN_1_DELIV,
+            roster_version: 1,
+            approval_request_id: ar2x.hub.request_id,
+          },
+          answers: [],
+          post_build_review: false,
+          approval_scope: 'until_merge_declaration',
+        },
+        { session_ref: 's1' },
+      );
+      await hub.jobs.drainJobs();
+
+      // 製造1 -> 検収1不合格 (count=1 < 2) -> No.11
+      const b21 = getLaunchAt(launcher, launchOffset + 1);
+      const b21Conn = await connectInMemoryMcp(hub, b21.token, orchToken);
+      await callMcpTool(b21Conn.client, 'claim_contract', { idempotency_key: 'a03_2_bc1' });
+      launcher.setCloneHead(b21.clonePath, COMMIT_BUILD_1);
+      await callMcpTool(b21Conn.client, 'submit_deliverable', {
+        idempotency_key: 'a03_2_bd1',
+        target_commit: COMMIT_BUILD_1,
+        report: { summary: 'B1', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+      });
+      await b21Conn.close();
+      await hub.jobs.drainJobs();
+
+      const a21 = getLaunchAt(launcher, launchOffset + 2);
+      const a21Conn = await connectInMemoryMcp(hub, a21.token, orchToken);
+      await callMcpTool(a21Conn.client, 'claim_contract', { idempotency_key: 'a03_2_ac1' });
+      await callMcpTool(a21Conn.client, 'submit_verdict', {
+        idempotency_key: 'a03_2_av1',
+        verdict: 'fail',
+        findings: [{ title: 'F1', detail: 'D1' }],
+        proposed_return: 'building',
+      });
+      await a21Conn.close();
+      await hub.jobs.drainJobs();
+
+      await callMcpTool(orchConn.client, 'decide_return', {
+        idempotency_key: 'a03_2_dec1',
+        work_no: w2,
+        return_to: 'building',
+      });
+      await hub.jobs.drainJobs();
+
+      // 製造2 -> 検収2不合格 (count=2 >= 2) -> 即 No.17 (escalated)
+      const b22 = getLaunchAt(launcher, launchOffset + 3);
+      const b22Conn = await connectInMemoryMcp(hub, b22.token, orchToken);
+      await callMcpTool(b22Conn.client, 'claim_contract', { idempotency_key: 'a03_2_bc2' });
+      launcher.setCloneHead(b22.clonePath, COMMIT_BUILD_2);
+      await callMcpTool(b22Conn.client, 'submit_deliverable', {
+        idempotency_key: 'a03_2_bd2',
+        target_commit: COMMIT_BUILD_2,
+        report: { summary: 'B2', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+      });
+      await b22Conn.close();
+      await hub.jobs.drainJobs();
+
+      const a22 = getLaunchAt(launcher, launchOffset + 4);
+      const a22Conn = await connectInMemoryMcp(hub, a22.token, orchToken);
+      await callMcpTool(a22Conn.client, 'claim_contract', { idempotency_key: 'a03_2_ac2' });
+      const limitFail = await callMcpTool<{
+        escalated: boolean;
+        awaiting_return_decision: boolean;
+        return_count: number;
+      }>(a22Conn.client, 'submit_verdict', {
+        idempotency_key: 'a03_2_av2',
+        verdict: 'fail',
+        findings: [{ title: 'F2', detail: 'D2' }],
+        proposed_return: 'building',
+      });
+      assert.equal(limitFail.outcome, 'accepted');
+      if (limitFail.outcome === 'accepted') {
+        assert.equal(limitFail.hub.escalated, true);
+        assert.equal(limitFail.hub.awaiting_return_decision, false);
+        assert.equal(limitFail.hub.return_count, 2);
+      }
+      await a22Conn.close();
+      await hub.jobs.drainJobs();
+
+      assert.deepEqual(getTransitionNos(hub, w2), [1, 2, 4, 5, 29, 8, 29, 11, 8, 17]);
+    } finally {
+      await orchConn.close();
+      await hub.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('A-07: 取込み一時失敗再試行・ブランチ更新未済・完了判定異常系を検証する', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-flow-a07-'));
+    const clock = new FakeClock();
+    const git = new FakeHubGitPort();
+    const launcher = new FakeLauncherPort(git);
+    const orchToken = 'orch-token-a07';
+    const hub = createHub({
+      dbPath: ':memory:',
+      config: makeTestConfig(),
+      orchestratorTokenHash: hashToken(orchToken),
+      hubHomeDir: tmpDir,
+      launcher,
+      git,
+      workerRuntime: createTestWorkerRuntime(tmpDir),
+      now: clock.now,
+    });
+
+    const orchConn = await connectInMemoryMcp(hub, orchToken, orchToken);
+    try {
+      const post = await callMcpTool<{ work_no: WorkNo }>(orchConn.client, 'post_contract', {
+        idempotency_key: 'a07_post_001',
+        project: 'demo',
+        requirement: '異常系試験',
+        acceptance: ['条件'],
+      });
+      if (post.outcome !== 'accepted') throw new Error('unexpected');
+      const workNo = post.hub.work_no;
+
+      await callMcpTool(orchConn.client, 'propose_roster', {
+        idempotency_key: 'a07_roster_001',
+        work_no: workNo,
+        slots: [
+          { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+          { phase: 'build', cli: 'codex', model: 'gpt-5' },
+          { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+        ],
+      });
+      await hub.jobs.drainJobs();
+
+      const d1 = getLaunchAt(launcher, 0);
+      const dConn = await connectInMemoryMcp(hub, d1.token, orchToken);
+      await callMcpTool(dConn.client, 'claim_contract', { idempotency_key: 'a07_dc_001' });
+      launcher.setCloneHead(d1.clonePath, COMMIT_DESIGN_1);
+      launcher.nextDeliveryMap.set(COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV);
+      git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# D1');
+
+      // 1. fetchDelivery 一時失敗 -> transient -> 同一キー再試行で二重納品なし
+      git.failNextFetchCount = 1;
+      const transRes = await callMcpTool(dConn.client, 'submit_deliverable', {
+        idempotency_key: 'a07_dd_retry',
+        target_commit: COMMIT_DESIGN_1,
+        report: { summary: 'D1', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        design: { doc_path: 'docs/design.md' },
+      });
+      assert.equal(transRes.outcome, 'rejected');
+      if (transRes.outcome === 'rejected') assert.equal(transRes.rejection.category, 'transient');
+
+      // 2. advanceWorkBranch 失敗を設定して再試行
+      git.failAdvanceBranch = true;
+      const okRes = await callMcpTool(dConn.client, 'submit_deliverable', {
+        idempotency_key: 'a07_dd_retry',
+        target_commit: COMMIT_DESIGN_1,
+        report: { summary: 'D1', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        design: { doc_path: 'docs/design.md' },
+      });
+      assert.equal(okRes.outcome, 'accepted');
+      await dConn.close();
+      await hub.jobs.drainJobs();
+
+      // DT-12 は1件のみ
+      const delivCnt = (hub.db.prepare('SELECT COUNT(*) AS cnt FROM deliveries').get() as { cnt: number }).cnt;
+      assert.equal(delivCnt, 1);
+
+      // ブランチ更新未済で承認依頼が transient になり、DT-22 に失敗記録があること
+      const arTrans = await callMcpTool(orchConn.client, 'submit_approval_request', {
+        idempotency_key: 'a07_ar_trans',
+        work_no: workNo,
+        design_commit: COMMIT_DESIGN_1_DELIV,
+        design_doc_path: 'docs/design.md',
+        key_points: 'K',
+        open_questions: [],
+        deferred_points: 'N',
+      });
+      assert.equal(arTrans.outcome, 'rejected');
+      if (arTrans.outcome === 'rejected') assert.equal(arTrans.rejection.category, 'transient');
+
+      const opLog = hub.db
+        .prepare("SELECT * FROM operation_log WHERE operation = 'advance_work_branch' AND result = 'rejected'")
+        .get();
+      assert.ok(opLog !== undefined);
+
+      // 3. 完了判定の異常系（監督の証拠なし・追加コミットあり）
+      const tRow = hub.db.prepare('SELECT id FROM tickets WHERE work_no = ?').get(workNo) as { id: number };
+      hub.db
+        .prepare(
+          "UPDATE tickets SET state = 'awaiting_merge', accepted_commit = ?, merge_check = 'unchecked' WHERE id = ?",
+        )
+        .run(COMMIT_BUILD_1_DELIV, tRow.id);
+
+      // 監督の証拠なし
+      git.mergeEvidenceValue = {
+        base_head: COMMIT_MERGE_1,
+        merged: true,
+        how: 'merge_commit',
+        merge_commit: COMMIT_MERGE_1,
+        work_side_head: COMMIT_BUILD_1_DELIV,
+        committer: { name: 'Other', email: 'other@example.invalid' },
+        by_supervisor: false,
+        commits_after_accept: [],
+      };
+      await hub.jobs.runMergeCheckOnce();
+      const afterNoSup = hub.db.prepare('SELECT state, merge_check FROM tickets WHERE id = ?').get(tRow.id) as {
+        state: string;
+        merge_check: string | null;
+      };
+      assert.equal(afterNoSup.state, 'awaiting_merge');
+      assert.equal(afterNoSup.merge_check, 'unconfirmed');
+
+      // 追加コミットあり
+      git.mergeEvidenceValue = {
+        base_head: COMMIT_MERGE_1,
+        merged: true,
+        how: 'merge_commit',
+        merge_commit: COMMIT_MERGE_1,
+        work_side_head: COMMIT_BUILD_2_DELIV,
+        committer: { name: 'Supervisor', email: 'supervisor@example.invalid' },
+        by_supervisor: true,
+        commits_after_accept: [COMMIT_BUILD_2_DELIV],
+      };
+      await hub.jobs.runMergeCheckOnce();
+      const afterExtra = hub.db.prepare('SELECT state, merge_check FROM tickets WHERE id = ?').get(tRow.id) as {
+        state: string;
+        merge_check: string | null;
+      };
+      assert.equal(afterExtra.state, 'awaiting_merge');
+      assert.equal(afterExtra.merge_check, 'unconfirmed');
+    } finally {
+      await orchConn.close();
+      await hub.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
