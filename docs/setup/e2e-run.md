@@ -74,6 +74,23 @@ sudo chown "${NRK_SUPERVISOR}:staff" "$NORANEKO_HOME_DIR"
 chmod 0700 "$NORANEKO_HOME_DIR"
 ```
 
+作業の根には、Issue 3 の実機01〜11 の残りがある。`clones/` の下はハブが `clones/<6桁の作業番号>/…`、確認スクリプトが `clones/verify-…` を使うので名前はぶつからない。`checks/` の下は、確認スクリプトが検査の操作を使わないので残りはない見込みである。`launches/` の下は、確認スクリプトの起動 ID とハブの起動 ID（新しい台帳では1から）が同じ番号になりうる。残ったファイルがあるとハブの書出しが止まるため、通しの前に監督が残りを確かめて片付ける。`launches/` と `checks/` は 0700 なので、中を見るのも受注者として行う（パスワードを求められる）。
+
+```sh
+sudo -u "$NRK_WORKER" ls -la "${NRK_WORK_ROOT}/launches" "${NRK_WORK_ROOT}/checks"
+```
+```sh
+sudo -u "$NRK_WORKER" find "${NRK_WORK_ROOT}/launches" -mindepth 1 -depth -delete
+```
+```sh
+sudo -u "$NRK_WORKER" find "${NRK_WORK_ROOT}/checks" -mindepth 1 -depth -delete
+```
+```sh
+find "${NRK_WORK_ROOT}/clones" -maxdepth 1 -name 'verify-*' -exec sudo rm -rf {} +
+```
+
+最初のコマンドの表示が、Issue 3 の確認の残り（数字の名前のフォルダーと、その中の接続設定）だけであることを確かめてから、続く3行を実行する。ほかに見覚えのないものがあれば、消さずに統括へ知らせる。
+
 ### 2.3 起動係設定への追記と実機10（M-08・監督の操作）
 
 試験用本線とハブ領域を用意した後、監督が設置済みの `${NRK_INSTALL_DIR}/launcher-config.json` を編集する（`sudo` を使用。起動係は操作ごとに設定を読むため、ラッパーの置き直しは不要）。
