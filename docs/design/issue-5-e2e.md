@@ -81,7 +81,7 @@ NRK_ORCHESTRATOR_TOKEN="$(cat "$NORANEKO_HOME_DIR/orchestrator-token")" claude -
 3. **起動と通常ルート**。4節の接続から、起票、編成、設計の受注・納品、承認依頼、判子、製造の受注・納品、検査、検収の受注と判定、マージ可能宣言までを案内する。自然な不合格では統括が `decide_return` で製造へ戻し、再納品と再検査を経て再判定する。合格後、監督が基底と合格版を照合し、`supervisor_git` の名とメールで通常の `git merge --no-ff` を行う。定期照合で完了を確認する。
 4. **確認、停止、片付け**。6節の観測順を示す。統括のセッションを終了し、前景のハブを Ctrl-C で停止する。監督が当該試行の起動 ID と終了を照合し、対象の `launches/<launch_id>/brief.json` と残存する接続設定を削除する。起動前に中止したものは識別子が無効であることを確かめてから片付ける。空になった起動ディレクトリも削除し、終了を確認できない起動のファイルは保留する。試行のやり直しには新規チケットを使い、必要なら別の試験領域を用意する。
 
-(6) 確認スクリプト `src/hubgit/verify/verify-launcher.ts` に `--copilot-model <名>` を追加する。実機10で指定を受けたら Copilot の引数末尾に `--model <名>` を加える。実機10の再実行は、[設置手順5節](../setup/launcher-setup.md#5-確認スクリプトの実行と検収) の変数を用いて次の1行で行う。モデル名の正確な文字列と推論の強さを表す末尾は未確認のため、手順には固定値を書かない。
+(6) 確認スクリプト `src/hubgit/verify/verify-launcher.ts` に `--copilot-model <名>` を追加する。実機10で指定を受けたら Copilot の引数末尾に `--model <名>` を加える。実機10の再実行は、[設置手順5節](../setup/launcher-setup.md#5-確認スクリプトの実行と検収) の変数を用いて次の1行で行う。モデル名は、監督が指定した `NRKAZClaudeWorkers/claude-opus-5-5`（推論の強さの末尾なし）で、実機10（M-08）で動作を確かめた。
 
 ```sh
 "$NRK_NODE" src/hubgit/verify/verify-launcher.ts --launcher "$NRK_LAUNCHER" --repo "$NRK_TEST_REPO" --work-root "$NRK_WORK_ROOT" --git "$NRK_GIT" --worker-user "$NRK_WORKER" --items 10 --copilot-model "$NRK_COPILOT_MODEL"

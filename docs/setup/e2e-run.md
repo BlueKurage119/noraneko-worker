@@ -43,7 +43,7 @@ export NORANEKO_HOME_DIR="/opt/noraneko-hub-e2e"
 ```
 
 - `NRK_NODE_REAL` は起動係の `check_executables` と `hub-config.json` の検査 `argv[0]` で完全一致させるため、`realpath` 済みの同じ値を用いる。
-- `NRK_COPILOT_MODEL` に指定した `NRKAZClaudeWorkers/claude-opus-5-5` は、実機10（モデル指定つき）で動作を確認するまでは「未確認」として扱う。
+- `NRK_COPILOT_MODEL` に指定した `NRKAZClaudeWorkers/claude-opus-5-5` は、モデル指定つきの実機10（M-08）で動作を確かめた（推論の強さの末尾なし。記録は `docs/poc/issue-5-e2e.md`）。
 - 既存の検証領域と衝突しないよう、試行ごとに `NORANEKO_HOME_DIR` と `NRK_TEST_REPO` を分ける。
 
 ### 1.2 版と認証の確認

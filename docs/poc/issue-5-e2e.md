@@ -24,9 +24,9 @@
 | Claude Code（統括） | （未記入） | 既定のモデル（対話セッション） |
 | Codex（設計） | （未記入） | 既定のモデル（`default`） |
 | AGY（製造） | （未記入） | 既定のモデル（`default`） |
-| Copilot（検収） | （未記入） | `NRKAZClaudeWorkers/claude-opus-5-5`（実機10モデル指定つき確認前は「未確認」） |
+| Copilot（検収） | （未記入） | `NRKAZClaudeWorkers/claude-opus-5-5`（実機10モデル指定つきで確認済み） |
 
-※ モデル指定つきの実機10（M-08）で確認した正確な指定名（推論の強さを表す末尾があれば含む）：（未確認）
+※ モデル指定つきの実機10（M-08）で確認した正確な指定名（推論の強さを表す末尾があれば含む）：`NRKAZClaudeWorkers/claude-opus-5-5`（末尾なし）
 
 ## 3. 実機確認項目（M-01〜M-08）
 
@@ -39,7 +39,20 @@
 | M-05 | ハブ停止後に読取り専用で `verifyApprovalChain` を実行し、`ok: true` かつ設計承認・合格判定の記録番号が検証対象に含まれる | （未記入） | （未記入） | （未記入） | 未検証 |
 | M-06 | 承認成立後の同一本文・同一 `idempotency_key` 再送で同じ承認記録 1 件が返る | （未記入） | （未記入） | （未記入） | 未検証 |
 | M-07 | 停止後に待受け・起動グループが残らず、終了確認済み起動の接続設定（AGY クローン内を含む）と `brief.json` が削除される | （未記入） | （未記入） | （未記入） | 未検証 |
-| M-08 | `--copilot-model "$NRK_COPILOT_MODEL"` つきで実機10が合格する | （未記入） | （未記入） | （未記入） | 未検証 |
+| M-08 | `--copilot-model "$NRK_COPILOT_MODEL"` つきで実機10が合格する | CLI=copilot, モデル=NRKAZClaudeWorkers/claude-opus-5-5, 終了コード=0, コミット変化=true, 追跡差分=false。合格 1／不合格 0／未実行 0 | 12823ms | 下の「M-08 の出力と経緯」 | 合格 |
+
+### M-08 の出力と経緯
+
+```
+環境: macOS 26.7 (25.6.0) / git version 2.50.1 (Apple Git-155) / 実行主体=<監督>
+実機10  合格    12823ms CLI=copilot, モデル=NRKAZClaudeWorkers/claude-opus-5-5, 終了コード=0, コミット変化=true, 追跡差分=false
+合格 1／不合格 0／未実行 0
+```
+
+- 1回目（`NRKCopilotWorkers/claude-opus-5-5`）は不合格（4232ms、終了コード=1）。標準エラーの末尾は、Copilot の構成が未知の接続先を参照している、という趣旨だった。原因は Copilot 側の構成（接続先の名前の先頭に空白）で、のらねこのコードと起動係の設定には関係しない。
+- 監督が Copilot の構成を直し、Azure の Claude の接続先が別だったため、指定名を `NRKAZClaudeWorkers/claude-opus-5-5` に改めた。接続先 URL の末尾 `/v1/messages` を監督が削って合格した。
+- 起動係の設定への追記（`brief.json`、Copilot の `models`、`check_executables`、`repositories`）は、手順書 2.3 節の Node の1行で監督が行った。
+- Copilot の構成ファイル（API 鍵を含む）は、統括・首席とも読んでいない。この記録にも鍵は書かない。
 
 ## 4. 自動試験（A-01〜A-08）
 
