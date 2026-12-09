@@ -80,6 +80,9 @@ chmod 0700 "$NORANEKO_HOME_DIR"
 sudo -u "$NRK_WORKER" ls -la "${NRK_WORK_ROOT}/launches" "${NRK_WORK_ROOT}/checks"
 ```
 ```sh
+ls -la "${NRK_WORK_ROOT}/clones"
+```
+```sh
 sudo -u "$NRK_WORKER" find "${NRK_WORK_ROOT}/launches" -mindepth 1 -depth -delete
 ```
 ```sh
@@ -89,7 +92,7 @@ sudo -u "$NRK_WORKER" find "${NRK_WORK_ROOT}/checks" -mindepth 1 -depth -delete
 find "${NRK_WORK_ROOT}/clones" -maxdepth 1 -name 'verify-*' -exec sudo rm -rf {} +
 ```
 
-最初のコマンドの表示が、Issue 3 の確認の残り（数字の名前のフォルダーと、その中の接続設定）だけであることを確かめてから、続く3行を実行する。ほかに見覚えのないものがあれば、消さずに統括へ知らせる。
+ハブが止まっていること（4.2 の `lsof` で待受けが無いこと）を確かめてから行う。最初のコマンドの表示が、Issue 3 の確認の残り（数字の名前のフォルダーと、その中の接続設定）だけであることを確かめてから、続く3行を実行する。ほかに見覚えのないものがあれば、消さずに統括へ知らせる。通しをやり直すときに新しいハブ領域（新しい台帳）を使う場合は、作業番号が `000001` から振り直されるので、前回の通しが残した `clones/<6桁の作業番号>` も、4.2 の5.で終了を確かめたうえで片付けてから始める。
 
 ### 2.3 起動係設定への追記と実機10（M-08・監督の操作）
 
@@ -167,11 +170,12 @@ sudo -u "$NRK_WORKER" -- curl -sS -o /dev/null -w "%{http_code}\n" -H "Origin: $
 4. **製造・検査・検収**：製造担当（AGY）が納品すると自動で検査が走り、検収担当（Copilot）が起動する。
    - 自然な不合格が起きた場合は、統括が `decide_return` で製造へ差し戻し、新世代の製造・再検査・再検収を経て進める。
    - 自然な不合格が起きなかった場合は、実機記録に「未発生」と記し、隔離された自動試験 `Issue5-A-06` の結果を証拠とする。
-5. **マージ可能宣言と手動マージ**：検収合格後、統括が `declare_mergeable` を実行する。監督はマージ直前に台帳でチケット状態が `awaiting_merge` であることを確かめ、台帳の合格判定（`deliveries` の `verdict = 'pass'`）の対象コミットから `NRK_ACCEPTED_COMMIT` を取得する。続けて `supervisor_git` の名義で通常の `git merge --no-ff` を実行し、マージ後の `rev-parse` から `NRK_MERGE_COMMIT` を取得する。
+5. **マージ可能宣言と手動マージ**：検収合格後、統括が `declare_mergeable` を実行する。監督はマージ直前に、今回の作業番号 `NRK_WORK_NO` に絞って、チケットの状態が `awaiting_merge` であること、チケットの `accepted_commit` と最新の合格判定の対象コミットが一致することを確かめ、その値を `NRK_ACCEPTED_COMMIT` とする。照合に失敗したらマージしない。続けて、合格版が基底 `main` の上にあることを確かめる。続けて `supervisor_git` の名義で通常の `git merge --no-ff` を実行し、マージ後の `rev-parse` から `NRK_MERGE_COMMIT` を取得する。
 
 ```sh
-"$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const rows = db.prepare("SELECT work_no, state, accepted_commit FROM tickets ORDER BY id DESC").all(); console.log(rows); if (!rows.some((r) => r.state === "awaiting_merge")) process.exitCode = 1; } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
-NRK_ACCEPTED_COMMIT="$("$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const r = db.prepare("SELECT d.declared_commit FROM deliveries d JOIN tickets t ON t.id = d.ticket_id WHERE t.state = '\''awaiting_merge'\'' AND d.kind = '\''verdict'\'' AND d.verdict = '\''pass'\'' ORDER BY d.id DESC LIMIT 1").get(); if (!r?.declared_commit) process.exit(1); process.stdout.write(r.declared_commit); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db")" && export NRK_ACCEPTED_COMMIT
+NRK_WORK_NO="<画面の一覧で確かめた今回の作業番号>" && export NRK_WORK_NO
+NRK_ACCEPTED_COMMIT="$("$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const t = db.prepare("SELECT state, accepted_commit FROM tickets WHERE work_no = ?").get(process.argv[2]); const p = t && db.prepare("SELECT d.declared_commit FROM deliveries d JOIN tickets x ON x.id = d.ticket_id WHERE x.work_no = ? AND d.kind = '\''verdict'\'' AND d.verdict = '\''pass'\'' ORDER BY d.id DESC LIMIT 1").get(process.argv[2]); if (!t || t.state !== "awaiting_merge" || !t.accepted_commit || !p || p.declared_commit !== t.accepted_commit) { console.error("照合に失敗しました", t, p); process.exit(1); } process.stdout.write(t.accepted_commit); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db" "$NRK_WORK_NO")" && export NRK_ACCEPTED_COMMIT
+"$NRK_GIT" -C "$NRK_TEST_REPO" merge-base --is-ancestor main "$NRK_ACCEPTED_COMMIT" && echo "基底から到達できる"
 "$NRK_GIT" -C "$NRK_TEST_REPO" merge --no-ff -m "Merge work branch" "$NRK_ACCEPTED_COMMIT"
 NRK_MERGE_COMMIT="$("$NRK_GIT" -C "$NRK_TEST_REPO" rev-parse HEAD)" && export NRK_MERGE_COMMIT
 ```
@@ -204,13 +208,13 @@ NRK_MERGE_COMMIT="$("$NRK_GIT" -C "$NRK_TEST_REPO" rev-parse HEAD)" && export NR
 
 1. 対話操作：統括の Claude Code セッションを終了する。
 2. 前景実行しているハブの端末で `Ctrl-C` を押し、終了完了を待つ。
-3. **待受けと起動グループの終了確認（M-07）**：ハブ停止後、MCP（`47100`）と UI（`47101`）の待受けが残っていないこと、および台帳の `launches` の `ended_at` と `end_reason`（起動失敗 `launch_failed` は別に扱う）を照合し、記録された PGID ごとに `ps -o pid,pgid,command -g <PGID>` で実プロセスが残っていないことを確認する。
+3. **待受けと起動グループの終了確認（M-07）**：ハブ停止後、MCP（`47100`）と UI（`47101`）の待受けが残っていないこと、および台帳の `launches` の `ended_at` と `end_reason`（起動失敗 `launch_failed` は別に扱う）を照合し、記録された PGID ごとに、制御端末のないプロセスも含めて（`ps -axo`）実プロセスが残っていないことを確認する。PGID の見出しの下に行が出たら、その起動のファイルは片付けず、統括へ知らせる。
 
 ```sh
 lsof -nP -iTCP:47100 -sTCP:LISTEN || true
 lsof -nP -iTCP:47101 -sTCP:LISTEN || true
 "$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { console.log(db.prepare("SELECT id, cli, pgid, ended_at, end_reason FROM launches ORDER BY id").all()); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
-for pgid in $("$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const rows = db.prepare("SELECT DISTINCT pgid FROM launches WHERE pgid IS NOT NULL ORDER BY pgid").all(); process.stdout.write(rows.map((r) => String(r.pgid)).join(" ")); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"); do echo "=== PGID $pgid ==="; ps -o pid,pgid,command -g "$pgid" || true; done
+for pgid in $("$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const rows = db.prepare("SELECT DISTINCT pgid FROM launches WHERE pgid IS NOT NULL ORDER BY pgid").all(); process.stdout.write(rows.map((r) => String(r.pgid)).join(" ")); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"); do echo "=== PGID $pgid ==="; ps -axo pid,pgid,command | awk -v g="$pgid" '$2 == g'; done
 ```
 
 4. **M-05（承認記録連鎖の検証）**：ハブ停止後、リポジトリルートで台帳を読取り専用に開き、`verifyApprovalChain` の検証結果（`ok: true` と `count`）および同じ台帳上の設計承認（`design_approval`）と合格判定（`acceptance_pass`）の記録番号 `seq` を取得し、両方の記録番号が検証対象（`1..count`）に含まれることを照合する。
@@ -219,7 +223,7 @@ for pgid in $("$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "
 "$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; import { verifyApprovalChain } from "./src/hub/chain.ts"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const result = verifyApprovalChain(db); const records = db.prepare("SELECT seq, ticket_id, kind, at FROM approval_records ORDER BY seq").all(); console.log({ result, records }); if (!result.ok || result.count === 0) process.exitCode = 1; } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
 ```
 
-5. **片付け（M-07・監督の操作）**：同じ台帳の `launches` 表と `clones` 表から、`ended_at IS NOT NULL` かつ終了区分（`end_reason`：`exited`／`killed`／`timeout`／`waiting`、起動失敗 `launch_failed` は別途記録）を確認した起動 ID と対応するクローンパスを特定する。あわせて、起動行の登録前に中止したもの（`operation_log` に起動関連記録があり `launches` に行がないもの）も確認する。終了を確認できない（`ended_at IS NULL` かつ `end_reason IS NULL`）起動のファイルは保留する。
+5. **片付け（M-07・監督の操作）**：同じ台帳の `launches` 表と `clones` 表から、`ended_at IS NOT NULL` かつ終了区分（`end_reason`：`exited`／`killed`／`timeout`／`waiting`、起動失敗 `launch_failed` は別途記録）を確認した起動 ID と対応するクローンパスを特定する。あわせて、起動行の登録前に中止したもの（`operation_log` に起動関連記録があり `launches` に行がないもの）も確認する。終了を確認できない（`ended_at IS NULL` かつ `end_reason IS NULL`）起動と、3. で PGID の下にプロセスが出た起動のファイルは保留する。起動行の登録前に中止したものは、台帳に起動 ID が無く識別子が発行されていないので、その起動 ID のフォルダーだけを片付ける（AGY のクローン内の接続設定は、クローンパスから作業番号と枠を確かめて対応づける）。
 
 ```sh
 "$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { console.log({ launches: db.prepare("SELECT l.id AS launch_id, l.cli, l.ended_at, l.end_reason, c.path AS clone_path FROM launches l LEFT JOIN clones c ON c.id = l.clone_id ORDER BY l.id").all(), pre_launch_aborts: db.prepare("SELECT id, at, operation, target, result, reject_category, detail FROM operation_log WHERE operation LIKE '\''%launch%'\'' ORDER BY id").all() }); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
