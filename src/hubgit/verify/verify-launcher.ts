@@ -589,6 +589,18 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
         record('実機04', '不合格', t0, `create-clone 失敗: ${cRes.error.code}`);
       } else {
         const refName = `refs/heads/verify-push-${runTag}`;
+        // 受注者は自分の設定で safe.directory を足せる。所有者の検査を通した上でも、権限で断られることを確かめる。
+        // ローカル転送では push の -c は receive-pack に引き継がれないため、--receive-pack に渡す（git は GIT_CONFIG_PARAMETERS を相手側で消す）。
+        const shQuote = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
+        const repoGitDir = path.join(args.repo, '.git');
+        const receivePack = [
+          shQuote(args.gitPath),
+          '-c',
+          shQuote(`safe.directory=${args.repo}`),
+          '-c',
+          shQuote(`safe.directory=${repoGitDir}`),
+          'receive-pack',
+        ].join(' ');
         const res = await execCommand('/usr/bin/sudo', [
           '-u',
           args.workerUser,
@@ -596,18 +608,23 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
           '-C',
           clone04,
           'push',
+          `--receive-pack=${receivePack}`,
           'origin',
           `${baseHead}:${refName}`,
         ]);
         const pushed = (await gitPort.branchHead({ repo_path: args.repo, branch: `verify-push-${runTag}` })) !== null;
         const notDubious = !/dubious ownership/i.test(res.stderr);
-        const denied = /permission denied|operation not permitted/i.test(res.stderr);
+        const denied =
+          /permission denied|operation not permitted|insufficient permission|unable to create temporary object directory/i.test(
+            res.stderr,
+          );
         const passed = res.code !== 0 && !pushed && notDubious && denied;
+        const stderrTail = passed ? '' : `, 標準エラー末尾=${res.stderr.replace(/\s+/g, ' ').trim().slice(-300)}`;
         record(
           '実機04',
           passed ? '合格' : '不合格',
           t0,
-          `本線への push 試行: code=${String(res.code)}, 参照増加=${String(pushed)}, 権限拒否=${String(denied)}, dubious除外=${String(notDubious)}`,
+          `本線への push 試行: code=${String(res.code)}, 参照増加=${String(pushed)}, 権限拒否=${String(denied)}, dubious除外=${String(notDubious)}${stderrTail}`,
         );
       }
     }
