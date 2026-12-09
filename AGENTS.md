@@ -49,7 +49,11 @@ Issue ごとに、ヒアリング、設計、製造、検収の順に進める�
 - 設計から製造へ移る前に、必ずターンを終え、監督の承認を受ける。承認は、監督が自分の言葉で書いたものだけを有効とする。
 - 設計書が実現できない、又は矛盾している場合、製造担当は別の方式で実装せず、その箇所を止めて報告する。
 - 委託先の報告は自己申告である。受け取る側が、`git log`、`git diff`、テストの再実行で確かめる。
-- 担当に充てるモデルは、監督が指定する。【未確定】
+- 担当に充てるモデルは、次の基準をもとに監督が指定する。
+  - フロンティアモデル（例: GPT Astra・Gemini Carbon・Claude Fable）: 特に必要な場合の、設計書または実装の独立レビュー
+  - フラッグシップモデル（例: GPT Sol・Gemini Neon・Claude Opus）: 設計・検収とそれらの独立レビュー
+  - 中堅モデル（例: GPT Terra・Gemini Hydrogen・CLaude Sonnet）: 製造・測定・簡単な作業など
+  - 設計担当と設計書のレビュー担当、製造担当と検収担当、検収担当と独立レビュー担当は、それぞれ同じモデルは使用しない。可能ならばベンダーを分けること。
 
 ## 5. 技術
 
@@ -62,3 +66,25 @@ Issue ごとに、ヒアリング、設計、製造、検収の順に進める�
 - コミットメッセージは、種別（`feat`、`fix`、`docs`、`chore` など）＋日本語の要約とする。
 - コミットの末尾に、書いた製品とモデルを `Co-Authored-By:` で記す。署名は、誰がコミットしたかではなく、誰が書いたかで決める。
 - Issue と PR は GitHub で扱う。PR の base は `main` とする。
+
+### 署名の付け方
+
+フォーマット中のモデル表示およびメールアドレスは、統計のため以下の表によること。
+
+| 製品名 | モデル表示例 | メールアドレス |
+| --- | --- | --- |
+| Claude | `Claude (<model>)` | `<noreply@anthropic.com>` |
+| Codex | `Codex (GPT <model>)` | `<noreply@openai.com>` |
+| Antigravity | `Antigravity (<model>)` | `<gemini-code-assist@users.noreply.github.com>` |
+| Github Copilot | `Copilot (<model>)` | `<223556219+Copilot@users.noreply.github.com>` |
+
+#### PR・コメントの署名
+
+以下の表の通りとする。PR・コメントの署名は、それを書いて投稿した担当のものを使用すること。
+
+| 製品名 | 表示例 |
+| --- | --- |
+| Claude | `🤖 Generated with [Claude Code](https://claude.com/claude-code)` |
+| Codex | `🤖 Generated with Codex` |
+| Antigravity | `🤖 Generated with Antigravity` |
+| Github Copilot | `🤖 Generated with Copilot` |
