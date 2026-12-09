@@ -205,9 +205,12 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
   const orchestratorTokenHash = hashToken(orchestratorToken);
 
   const dbPath = path.join(hubHomeDir, 'ledger.db');
-  if (existsSync(dbPath)) {
-    const st = lstatSync(dbPath);
-    assertOwnedAndMode(st, dbPath, 0o600, 'file');
+  const dbFiles = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`];
+  for (const target of dbFiles) {
+    if (existsSync(target)) {
+      const st = lstatSync(target);
+      assertOwnedAndMode(st, target, 0o600, 'file');
+    }
   }
 
   const hub = createHub({
@@ -222,9 +225,11 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
     startPeriodicMergeCheck: options.startPeriodicMergeCheck ?? true,
   });
 
-  // 新規作成された ledger.db の権限を 0600 に保つ
-  if (existsSync(dbPath)) {
-    chmodSync(dbPath, 0o600);
+  // 新規作成された ledger.db と付随ファイルの権限を 0600 に保つ
+  for (const target of dbFiles) {
+    if (existsSync(target)) {
+      chmodSync(target, 0o600);
+    }
   }
 
   let stopUi: (() => Promise<void>) | null = null;
@@ -233,11 +238,20 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
   const closeAll = async () => {
     if (closed) return;
     closed = true;
+    let uiErr: unknown = null;
     if (stopUi !== null) {
-      await stopUi().catch(() => undefined);
-      stopUi = null;
+      try {
+        await stopUi();
+      } catch (err) {
+        uiErr = err;
+      } finally {
+        stopUi = null;
+      }
     }
     await hub.close();
+    if (uiErr !== null) {
+      throw uiErr;
+    }
   };
 
   try {
@@ -260,7 +274,7 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
       close: closeAll,
     };
   } catch (err) {
-    await closeAll();
+    await closeAll().catch(() => undefined);
     throw err;
   }
 }
@@ -306,7 +320,10 @@ if (isDirectExecution()) {
     .then((h) => {
       handle = h;
       if (shuttingDown) {
-        void h.close();
+        void h.close().catch((err) => {
+          console.error('終了処理に失敗しました:', err instanceof Error ? err.message : String(err));
+          process.exitCode = 1;
+        });
       }
     })
     .catch((err) => {

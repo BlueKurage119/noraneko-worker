@@ -131,7 +131,10 @@ export class FakeHubGitPort implements HubGitPort {
     commits_after_accept: [],
   };
 
-  constructor() {
+  constructor(sharedCalls?: PortCallRecord[]) {
+    if (sharedCalls !== undefined) {
+      this.calls = sharedCalls;
+    }
     this.branches.set('main', COMMIT_BASE);
     this.files.set(`${COMMIT_BASE}:AGENTS.md`, '# AGENTS\n');
   }
@@ -250,8 +253,11 @@ export class FakeLauncherPort implements LauncherPort {
   private pgidSeq = 1000;
   private autoExit = false;
 
-  constructor(git: FakeHubGitPort) {
+  constructor(git: FakeHubGitPort, sharedCalls?: PortCallRecord[]) {
     this.git = git;
+    if (sharedCalls !== undefined) {
+      this.calls = sharedCalls;
+    }
   }
 
   setAutoExit(value: boolean): void {

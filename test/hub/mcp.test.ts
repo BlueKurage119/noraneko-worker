@@ -4,9 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { ListToolsResultSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
+import type { WorkNo } from '../../src/contracts/common.ts';
 import { createHub, hashToken } from '../../src/hub/index.ts';
 import {
   COMMIT_BUILD_1_DELIV,
+  COMMIT_DESIGN_1,
   COMMIT_DESIGN_1_DELIV,
   callMcpTool,
   connectInMemoryMcp,
@@ -60,6 +62,17 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
       if (postRes.outcome !== 'accepted') throw new Error('unexpected');
       const workNo = postRes.hub.work_no;
 
+      // 別チケット（他人の作業番号）を起票
+      const postRes2 = await callMcpTool<{ work_no: string }>(orchConn.client, 'post_contract', {
+        idempotency_key: 'mcp_post_2',
+        project: 'demo',
+        requirement: '別チケット要件',
+        acceptance: ['別条件'],
+      });
+      assert.equal(postRes2.outcome, 'accepted');
+      if (postRes2.outcome !== 'accepted') throw new Error('unexpected');
+      const otherWorkNo = postRes2.hub.work_no;
+
       const rosterRes = await callMcpTool(orchConn.client, 'propose_roster', {
         idempotency_key: 'mcp_roster_1',
         work_no: workNo,
@@ -95,23 +108,75 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
         const regSame = await callMcpTool(designConn.client, 'register', { display_name: '設計太郎', available: true });
         assert.equal(regSame.outcome, 'unchanged');
 
-        // 担当の他チケット参照（get_board scope='tickets' または work_no 指定）は forbidden
+        // 担当の他チケット参照（他人の作業番号 otherWorkNo を指定）は forbidden
         const otherBoard = await callMcpTool(designConn.client, 'get_board', {
           scope: 'thread',
-          work_no: workNo,
+          work_no: otherWorkNo,
         });
         assert.equal(otherBoard.outcome, 'rejected');
         if (otherBoard.outcome === 'rejected') {
           assert.equal(otherBoard.rejection.category, 'forbidden');
         }
 
-        // get_board 既定値省略（limit 省略）で my_queue / thread が通る
+        // get_board 既定値省略（limit 省略）で my_queue が通る
         const myQueue = await callMcpTool(designConn.client, 'get_board', { scope: 'my_queue' });
         assert.equal(myQueue.outcome, 'unchanged');
 
-        // 設計担当（製造も同様）が引数不足で submit_verdict を呼んでも forbidden であり、DT-20 に行が増えない
+        // 設計を完了させて製造担当を起動し、製造識別子で submit_verdict({}) が forbidden かつ DT-20 不変であることを検証
+        await callMcpTool(designConn.client, 'claim_contract', { idempotency_key: 'mcp_d_claim_1' });
+        launcher.setCloneHead(designLaunch.clonePath, COMMIT_DESIGN_1);
+        launcher.nextDeliveryMap.set(COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV);
+        git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# Design');
+        const dDeliv = await callMcpTool(designConn.client, 'submit_deliverable', {
+          idempotency_key: 'mcp_d_deliv_1',
+          target_commit: COMMIT_DESIGN_1,
+          report: { summary: 'D', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+          design: { doc_path: 'docs/design.md' },
+        });
+        assert.equal(dDeliv.outcome, 'accepted');
+      } finally {
+        await designConn.close();
+      }
+      await hub.jobs.drainJobs();
+
+      const appReq = await callMcpTool<{ request_id: number }>(orchConn.client, 'submit_approval_request', {
+        idempotency_key: 'mcp_app_req_1',
+        work_no: workNo,
+        design_commit: COMMIT_DESIGN_1_DELIV,
+        design_doc_path: 'docs/design.md',
+        key_points: '要点',
+        open_questions: [],
+        deferred_points: 'なし',
+      });
+      assert.equal(appReq.outcome, 'accepted');
+      if (appReq.outcome !== 'accepted') throw new Error('unexpected');
+
+      const stampRes = await hub.stamps.submitDesignApproval(
+        {
+          decision: 'approve',
+          idempotency_key: 'mcp_stamp_1',
+          work_no: workNo,
+          shown_target: {
+            design_commit: COMMIT_DESIGN_1_DELIV,
+            roster_version: 1,
+            approval_request_id: appReq.hub.request_id,
+          },
+          answers: [],
+          post_build_review: false,
+          approval_scope: 'until_merge_declaration',
+        },
+        { session_ref: 'sess-mcp-1' },
+      );
+      assert.equal(stampRes.outcome, 'accepted');
+      await hub.jobs.drainJobs();
+
+      const buildLaunch = launcher.launched[1];
+      assert.ok(buildLaunch !== undefined);
+      const buildConn = await connectInMemoryMcp(hub, buildLaunch.token, orchToken);
+      try {
+        // 製造担当の識別子が引数不足で submit_verdict を呼んでも forbidden であり、DT-20 に行が増えない
         const dt20Before = (hub.db.prepare('SELECT COUNT(*) AS cnt FROM idempotency').get() as { cnt: number }).cnt;
-        const badVerdict = await callMcpTool(designConn.client, 'submit_verdict', {});
+        const badVerdict = await callMcpTool(buildConn.client, 'submit_verdict', {});
         assert.equal(badVerdict.outcome, 'rejected');
         if (badVerdict.outcome === 'rejected') {
           assert.equal(badVerdict.rejection.category, 'forbidden');
@@ -119,7 +184,7 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
         const dt20After = (hub.db.prepare('SELECT COUNT(*) AS cnt FROM idempotency').get() as { cnt: number }).cnt;
         assert.equal(dt20After, dt20Before);
       } finally {
-        await designConn.close();
+        await buildConn.close();
       }
     } finally {
       await orchConn.close();
@@ -202,6 +267,123 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
       } finally {
         await conn1.close();
       }
+
+      // 明示失効（納品による失効）および旧世代の検証用に別チケットを用意
+      const postRes2 = await callMcpTool<{ work_no: string }>(orchConn.client, 'post_contract', {
+        idempotency_key: 'rev_post_2',
+        project: 'demo',
+        requirement: '要件B2',
+        acceptance: ['条件B2'],
+      });
+      if (postRes2.outcome !== 'accepted') throw new Error('unexpected');
+      const w2 = postRes2.hub.work_no;
+      await callMcpTool(orchConn.client, 'propose_roster', {
+        idempotency_key: 'rev_roster_2',
+        work_no: w2,
+        slots: [
+          { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+          { phase: 'build', cli: 'codex', model: 'gpt-5' },
+          { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+        ],
+      });
+      await hub.jobs.drainJobs();
+
+      const launch2 = launcher.launched[1];
+      assert.ok(launch2 !== undefined);
+      const conn2 = await connectInMemoryMcp(hub, launch2.token, orchToken);
+      try {
+        await callMcpTool(conn2.client, 'claim_contract', { idempotency_key: 'rev_claim_2' });
+        launcher.setCloneHead(launch2.clonePath, COMMIT_DESIGN_1);
+        launcher.nextDeliveryMap.set(COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV);
+        git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# D');
+        const delivInput = {
+          idempotency_key: 'rev_deliv_2',
+          target_commit: COMMIT_DESIGN_1,
+          report: { summary: 'D', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+          design: { doc_path: 'docs/design.md' },
+        };
+        const delivRes = await callMcpTool<{ token_revoked: boolean }>(conn2.client, 'submit_deliverable', delivInput);
+        assert.equal(delivRes.outcome, 'accepted');
+        if (delivRes.outcome === 'accepted') assert.equal(delivRes.hub.token_revoked, true);
+
+        // 明示失効後：一致する照会は通り、新規操作は revoked、tools/list は -32001
+        const delivReplay = await callMcpTool(conn2.client, 'submit_deliverable', delivInput);
+        assert.equal(delivReplay.outcome, 'accepted');
+        const boardRevoked = await callMcpTool(conn2.client, 'get_board', { scope: 'my_queue' });
+        assert.equal(boardRevoked.outcome, 'rejected');
+        if (boardRevoked.outcome === 'rejected') assert.equal(boardRevoked.rejection.category, 'revoked');
+        await assert.rejects(
+          () => conn2.client.request({ method: 'tools/list', params: {} }, ListToolsResultSchema),
+          (err: unknown) => err instanceof McpError && err.code === -32001,
+        );
+      } finally {
+        await conn2.close();
+      }
+
+      // 旧世代（同一担当で generation=2 が claim_contract を実行した後に generation=3 を追加し、generation=2 を旧世代にする）
+      const oldGenToken = 'old-generation-token-1';
+      const newGenToken = 'new-generation-token-2';
+      const genAt = clock.now();
+      const l2Row = hub.db
+        .prepare('SELECT assignee_id, ticket_id, slot_id, clone_id FROM launches WHERE id = ?')
+        .get(launch2.launchId) as { assignee_id: number; ticket_id: number; slot_id: number; clone_id: number };
+      hub.db
+        .prepare(
+          `INSERT INTO launches (
+            assignee_id, ticket_id, slot_id, generation, token_hash, os_user, cli, args_json, home, path_env,
+            clone_id, start_commit, deadline_at, started_at
+          ) VALUES (?, ?, ?, 2, ?, 'noraneko-worker', 'claude', '[]', '/tmp', '/usr/bin', ?, ?, '2099-01-01T00:00:00.000Z', ?)`,
+        )
+        .run(
+          l2Row.assignee_id,
+          l2Row.ticket_id,
+          l2Row.slot_id,
+          hashToken(oldGenToken),
+          l2Row.clone_id,
+          COMMIT_DESIGN_1,
+          genAt,
+        );
+
+      const oldGenConn = await connectInMemoryMcp(hub, oldGenToken, orchToken);
+      try {
+        // まだ最新世代(generation=2)のうちに claim_contract の確定応答を DT-20 に作る
+        const firstGenClaim = await callMcpTool(oldGenConn.client, 'claim_contract', {
+          idempotency_key: 'old_gen_claim_2',
+        });
+        assert.equal(firstGenClaim.outcome, 'unchanged');
+
+        // generation=3 を挿入して generation=2 を旧世代にする
+        hub.db
+          .prepare(
+            `INSERT INTO launches (
+              assignee_id, ticket_id, slot_id, generation, token_hash, os_user, cli, args_json, home, path_env,
+              clone_id, start_commit, deadline_at, started_at
+            ) VALUES (?, ?, ?, 3, ?, 'noraneko-worker', 'claude', '[]', '/tmp', '/usr/bin', ?, ?, '2099-01-01T00:00:00.000Z', ?)`,
+          )
+          .run(
+            l2Row.assignee_id,
+            l2Row.ticket_id,
+            l2Row.slot_id,
+            hashToken(newGenToken),
+            l2Row.clone_id,
+            COMMIT_DESIGN_1,
+            genAt,
+          );
+
+        const oldClaim = await callMcpTool(oldGenConn.client, 'claim_contract', {
+          idempotency_key: 'old_gen_claim_2',
+        });
+        assert.equal(oldClaim.outcome, 'unchanged');
+        const oldNewOp = await callMcpTool(oldGenConn.client, 'get_board', { scope: 'my_queue' });
+        assert.equal(oldNewOp.outcome, 'rejected');
+        if (oldNewOp.outcome === 'rejected') assert.equal(oldNewOp.rejection.category, 'revoked');
+        await assert.rejects(
+          () => oldGenConn.client.request({ method: 'tools/list', params: {} }, ListToolsResultSchema),
+          (err: unknown) => err instanceof McpError && err.code === -32001,
+        );
+      } finally {
+        await oldGenConn.close();
+      }
     } finally {
       await orchConn.close();
       await hub.close();
@@ -237,6 +419,13 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
       if (postRes.outcome !== 'accepted') throw new Error('unexpected');
       const workNo = postRes.hub.work_no;
 
+      let scheduleLaunchCount = 0;
+      const origSchedule = hub.jobs.scheduleLaunch.bind(hub.jobs);
+      hub.jobs.scheduleLaunch = (req, autoStart) => {
+        scheduleLaunchCount += 1;
+        return origSchedule(req, autoStart);
+      };
+
       // 1. 同ベンダーの別モデル（Copilot の claude-opus と claude-sonnet はどちらも anthropic）
       const sameVendorRes = await callMcpTool<{ independence: { ok: boolean } }>(orchConn.client, 'propose_roster', {
         idempotency_key: 'ind_bad_1',
@@ -251,8 +440,10 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
       if (sameVendorRes.outcome === 'accepted') {
         assert.equal(sameVendorRes.hub.independence.ok, false);
       }
+      assert.equal(scheduleLaunchCount, 0);
       await hub.jobs.drainJobs();
       assert.equal(launcher.launched.length, 0);
+      assert.equal((hub.db.prepare('SELECT COUNT(*) AS cnt FROM launches').get() as { cnt: number }).cnt, 0);
 
       // 2. Copilot の背後モデル（codex gpt-5 と copilot gpt-5-mini はどちらも openai）
       const copilotVendorRes = await callMcpTool<{ independence: { ok: boolean } }>(orchConn.client, 'propose_roster', {
@@ -268,8 +459,10 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
       if (copilotVendorRes.outcome === 'accepted') {
         assert.equal(copilotVendorRes.hub.independence.ok, false);
       }
+      assert.equal(scheduleLaunchCount, 0);
       await hub.jobs.drainJobs();
       assert.equal(launcher.launched.length, 0);
+      assert.equal((hub.db.prepare('SELECT COUNT(*) AS cnt FROM launches').get() as { cnt: number }).cnt, 0);
 
       // 3. 合格編成で起動し、投稿ページングと tickets/thread スコープを検証
       const okRoster = await callMcpTool(orchConn.client, 'propose_roster', {
@@ -301,27 +494,93 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
         summary: '質問2',
       });
 
-      const ticketsBoard = await callMcpTool<{ tickets: Array<{ work_no: string }>; posts: unknown[] }>(
-        orchConn.client,
-        'get_board',
-        { scope: 'tickets', project: 'demo' },
-      );
+      const ticketsBoard = await callMcpTool<{
+        tickets: Array<{ work_no: string }>;
+        roster?: unknown;
+        checks?: unknown;
+        posts: unknown[];
+        next_after_post_id: number | null;
+      }>(orchConn.client, 'get_board', { scope: 'tickets', project: 'demo' });
       assert.equal(ticketsBoard.outcome, 'unchanged');
       if (ticketsBoard.outcome === 'unchanged') {
         assert.equal(ticketsBoard.hub.tickets.length, 1);
+        assert.equal(ticketsBoard.hub.roster, undefined);
+        assert.equal(ticketsBoard.hub.checks, undefined);
         assert.equal(ticketsBoard.hub.posts.length, 0);
-        assert.equal(ticketsBoard.external.length, 2);
+        assert.equal(ticketsBoard.hub.next_after_post_id, null);
+        assert.deepEqual(ticketsBoard.external, [
+          { source: `ticket:${workNo}:requirement`, author_kind: 'orchestrator', untrusted_text: '要件C' },
+          {
+            source: `ticket:${workNo}:acceptance`,
+            author_kind: 'orchestrator',
+            untrusted_text: JSON.stringify(['条件C1', '条件C2']),
+          },
+        ]);
       }
 
-      const threadPage1 = await callMcpTool<{ posts: Array<{ post_id: number }>; next_after_post_id: number | null }>(
-        orchConn.client,
-        'get_board',
-        { scope: 'thread', work_no: workNo, limit: 2 },
-      );
+      const threadPage1 = await callMcpTool<{
+        tickets: Array<{ work_no: string }>;
+        roster?: { version: number };
+        checks?: unknown[];
+        posts: Array<{ post_id: number; external_index: number }>;
+        next_after_post_id: number | null;
+      }>(orchConn.client, 'get_board', { scope: 'thread', work_no: workNo, limit: 2 });
       assert.equal(threadPage1.outcome, 'unchanged');
       if (threadPage1.outcome === 'unchanged') {
+        assert.equal(threadPage1.hub.tickets.length, 1);
+        assert.equal(threadPage1.hub.roster?.version, 3);
+        assert.deepEqual(threadPage1.hub.checks, []);
         assert.equal(threadPage1.hub.posts.length, 2);
         assert.notEqual(threadPage1.hub.next_after_post_id, null);
+        assert.equal(threadPage1.external[0]?.source, `ticket:${workNo}:requirement`);
+        assert.equal(threadPage1.external[1]?.source, `ticket:${workNo}:acceptance`);
+        for (const p of threadPage1.hub.posts) {
+          assert.equal(threadPage1.external[p.external_index]?.source, `post:${p.post_id}`);
+        }
+      }
+
+      // 担当の my_queue スコープ（設計担当宛ての投稿のみが返る）と StampService.getBoard / getTicket
+      const d1Launch = launcher.launched[0];
+      assert.ok(d1Launch !== undefined);
+      const d1Conn = await connectInMemoryMcp(hub, d1Launch.token, orchToken);
+      try {
+        const myQ = await callMcpTool<{
+          tickets: Array<{ work_no: string }>;
+          posts: Array<{ post_id: number; to: string[]; external_index: number }>;
+        }>(d1Conn.client, 'get_board', { scope: 'my_queue' });
+        assert.equal(myQ.outcome, 'unchanged');
+        if (myQ.outcome === 'unchanged') {
+          assert.equal(myQ.hub.tickets[0]?.work_no, workNo);
+          assert.ok(myQ.hub.posts.length >= 1);
+          assert.ok(myQ.hub.posts.every((p) => p.to.includes('design')));
+          for (const p of myQ.hub.posts) {
+            assert.equal(myQ.external[p.external_index]?.source, `post:${p.post_id}`);
+          }
+        }
+      } finally {
+        await d1Conn.close();
+      }
+
+      const stampBoard = await hub.stamps.getBoard(workNo as WorkNo, {});
+      assert.equal(stampBoard.outcome, 'unchanged');
+      if (stampBoard.outcome === 'unchanged') {
+        assert.ok(stampBoard.hub.posts.length >= 1);
+        assert.equal(stampBoard.external[0]?.source, `ticket:${workNo}:requirement`);
+      }
+
+      const stampDetail = await hub.stamps.getTicket(workNo as WorkNo);
+      assert.equal(stampDetail.outcome, 'unchanged');
+      if (stampDetail.outcome === 'unchanged') {
+        assert.equal(stampDetail.hub.ticket.work_no, workNo);
+        assert.equal(stampDetail.hub.roster?.version, 3);
+        assert.deepEqual(stampDetail.external, [
+          { source: `ticket:${workNo}:requirement`, author_kind: 'orchestrator', untrusted_text: '要件C' },
+          {
+            source: `ticket:${workNo}:acceptance`,
+            author_kind: 'orchestrator',
+            untrusted_text: JSON.stringify(['条件C1', '条件C2']),
+          },
+        ]);
       }
 
       // 4. 過去版との衝突テスト（別チケットを用意し、過去の設計が anthropic のまま検収を anthropic にすると BR-058）
@@ -436,6 +695,331 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
         }
       } finally {
         await accConn.close();
+      }
+    } finally {
+      await orchConn.close();
+      await hub.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('A-05: 全11ツールのハブ経由の入出力と listPendingStamps の §5.1 投影を検証する', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-mcp-11-'));
+    const clock = new FakeClock();
+    const git = new FakeHubGitPort();
+    const launcher = new FakeLauncherPort(git);
+    const orchToken = 'orch-secret-token-value-11';
+    const hub = createHub({
+      dbPath: ':memory:',
+      config: makeTestConfig(),
+      orchestratorTokenHash: hashToken(orchToken),
+      hubHomeDir: tmpDir,
+      launcher,
+      git,
+      workerRuntime: createTestWorkerRuntime(tmpDir),
+      now: clock.now,
+    });
+
+    const orchConn = await connectInMemoryMcp(hub, orchToken, orchToken);
+    try {
+      // 1. post_contract
+      const post = await callMcpTool<{ work_no: string; state: string; base_commit: string }>(
+        orchConn.client,
+        'post_contract',
+        {
+          idempotency_key: 'all11_post',
+          project: 'demo',
+          requirement: '11ツール試験',
+          acceptance: ['条件1'],
+        },
+      );
+      assert.equal(post.outcome, 'accepted');
+      if (post.outcome !== 'accepted') throw new Error('unexpected');
+      const workNo = post.hub.work_no;
+      assert.equal(post.hub.state, 'opened');
+      assert.equal(post.hub.base_commit.length, 40);
+
+      // 2. propose_roster
+      const roster = await callMcpTool<{
+        roster_version: number;
+        independence: { ok: boolean };
+        stamp_required: boolean;
+        design_slot_effective: boolean;
+      }>(orchConn.client, 'propose_roster', {
+        idempotency_key: 'all11_roster',
+        work_no: workNo,
+        slots: [
+          { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+          { phase: 'build', cli: 'codex', model: 'gpt-5' },
+          { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+        ],
+      });
+      assert.equal(roster.outcome, 'accepted');
+      if (roster.outcome === 'accepted') {
+        assert.equal(roster.hub.roster_version, 1);
+        assert.equal(roster.hub.independence.ok, true);
+        assert.equal(roster.hub.stamp_required, false);
+        assert.equal(roster.hub.design_slot_effective, true);
+      }
+      await hub.jobs.drainJobs();
+
+      // 3. register / 4. claim_contract / 5. submit_deliverable (design)
+      const dLaunch = launcher.launched[0];
+      assert.ok(dLaunch !== undefined);
+      const dConn = await connectInMemoryMcp(hub, dLaunch.token, orchToken);
+      try {
+        const reg = await callMcpTool<{ role: string; model: string }>(dConn.client, 'register', {
+          display_name: '設計者',
+          tags: ['t1'],
+        });
+        assert.equal(reg.outcome, 'accepted');
+        if (reg.outcome === 'accepted') {
+          assert.equal(reg.hub.role, 'design');
+          assert.equal(reg.hub.model, 'claude-sonnet');
+        }
+
+        const claim = await callMcpTool<{ state: string; transition_no: number | null }>(
+          dConn.client,
+          'claim_contract',
+          { idempotency_key: 'all11_d_claim' },
+        );
+        assert.equal(claim.outcome, 'accepted');
+        if (claim.outcome === 'accepted') {
+          assert.equal(claim.hub.state, 'designing');
+          assert.equal(claim.hub.transition_no, 2);
+        }
+
+        launcher.setCloneHead(dLaunch.clonePath, COMMIT_DESIGN_1);
+        launcher.nextDeliveryMap.set(COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV);
+        git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# D');
+        const deliv = await callMcpTool<{
+          delivery_commit: string;
+          token_revoked: boolean;
+          transition_no: number | null;
+        }>(dConn.client, 'submit_deliverable', {
+          idempotency_key: 'all11_d_deliv',
+          target_commit: COMMIT_DESIGN_1,
+          report: { summary: 'D', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+          design: { doc_path: 'docs/design.md' },
+        });
+        assert.equal(deliv.outcome, 'accepted');
+        if (deliv.outcome === 'accepted') {
+          assert.equal(deliv.hub.delivery_commit, COMMIT_DESIGN_1_DELIV);
+          assert.equal(deliv.hub.token_revoked, true);
+          assert.equal(deliv.hub.transition_no, null);
+        }
+      } finally {
+        await dConn.close();
+      }
+      await hub.jobs.drainJobs();
+
+      // 6. submit_approval_request & listPendingStamps (§5.1)
+      const appReq = await callMcpTool<{ request_id: number; state: string; transition_no: number }>(
+        orchConn.client,
+        'submit_approval_request',
+        {
+          idempotency_key: 'all11_app_req',
+          work_no: workNo,
+          design_commit: COMMIT_DESIGN_1_DELIV,
+          design_doc_path: 'docs/design.md',
+          key_points: '要点X',
+          open_questions: [
+            {
+              question_no: 'Q-2',
+              question: '質問2',
+              options: [{ id: 'a', label: 'A' }],
+              recommended_option: 'a',
+              recommendation_reason: '理由2',
+              free_text_allowed: false,
+            },
+            {
+              question_no: 'Q-10',
+              question: '質問10',
+              options: [{ id: 'b', label: 'B' }],
+              free_text_allowed: false,
+            },
+          ],
+          deferred_points: '先送りY',
+        },
+      );
+      assert.equal(appReq.outcome, 'accepted');
+      if (appReq.outcome !== 'accepted') throw new Error('unexpected');
+      assert.equal(appReq.hub.state, 'awaiting_design_approval');
+      assert.equal(appReq.hub.transition_no, 4);
+
+      const pending = await hub.stamps.listPendingStamps();
+      assert.equal(pending.outcome, 'unchanged');
+      if (pending.outcome === 'unchanged') {
+        const reqId = appReq.hub.request_id;
+        assert.equal(pending.hub.pending.length, 1);
+        assert.deepEqual(pending.external, [
+          {
+            source: `approval_request:${reqId}:design_doc_path`,
+            author_kind: 'orchestrator',
+            untrusted_text: 'docs/design.md',
+          },
+          { source: `approval_request:${reqId}:key_points`, author_kind: 'orchestrator', untrusted_text: '要点X' },
+          {
+            source: `approval_request:${reqId}:deferred_points`,
+            author_kind: 'orchestrator',
+            untrusted_text: '先送りY',
+          },
+          { source: `approval_request:${reqId}:question:Q-10`, author_kind: 'orchestrator', untrusted_text: '質問10' },
+          { source: `approval_request:${reqId}:question:Q-2`, author_kind: 'orchestrator', untrusted_text: '質問2' },
+          {
+            source: `approval_request:${reqId}:question:Q-2:recommendation_reason`,
+            author_kind: 'orchestrator',
+            untrusted_text: '理由2',
+          },
+        ]);
+      }
+
+      // 承認 -> 製造1
+      await hub.stamps.submitDesignApproval(
+        {
+          decision: 'approve',
+          idempotency_key: 'all11_stamp',
+          work_no: workNo,
+          shown_target: {
+            design_commit: COMMIT_DESIGN_1_DELIV,
+            roster_version: 1,
+            approval_request_id: appReq.hub.request_id,
+          },
+          answers: [
+            { question_no: 'Q-10', option: 'b' },
+            { question_no: 'Q-2', option: 'a' },
+          ],
+          post_build_review: false,
+          approval_scope: 'until_merge_declaration',
+        },
+        { session_ref: 'sess-11' },
+      );
+      await hub.jobs.drainJobs();
+
+      // 7. post_message / 8. get_board
+      const msg = await callMcpTool<{ post_id: number; thread_seq: number }>(orchConn.client, 'post_message', {
+        idempotency_key: 'all11_msg',
+        work_no: workNo,
+        kind: 'question',
+        to: ['build'],
+        summary: 'メモ',
+      });
+      assert.equal(msg.outcome, 'accepted');
+      if (msg.outcome === 'accepted') {
+        assert.ok(msg.hub.post_id > 0);
+        assert.ok(msg.hub.thread_seq > 1);
+      }
+
+      const board = await callMcpTool<{ tickets: unknown[] }>(orchConn.client, 'get_board', { scope: 'tickets' });
+      assert.equal(board.outcome, 'unchanged');
+
+      // 製造1納品 -> 検収1 fail -> 9. decide_return -> 製造2納品 -> 10. submit_verdict pass -> 11. declare_mergeable
+      const b1 = launcher.launched[1];
+      assert.ok(b1 !== undefined);
+      const b1Conn = await connectInMemoryMcp(hub, b1.token, orchToken);
+      await callMcpTool(b1Conn.client, 'claim_contract', { idempotency_key: 'all11_bc1' });
+      launcher.setCloneHead(b1.clonePath, '4444444444444444444444444444444444444441');
+      launcher.nextDeliveryMap.set('4444444444444444444444444444444444444441', COMMIT_BUILD_1_DELIV);
+      await callMcpTool(b1Conn.client, 'submit_deliverable', {
+        idempotency_key: 'all11_bd1',
+        target_commit: '4444444444444444444444444444444444444441',
+        report: { summary: 'B1', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+      });
+      await b1Conn.close();
+      await hub.jobs.drainJobs();
+
+      const a1 = launcher.launched[2];
+      assert.ok(a1 !== undefined);
+      const a1Conn = await connectInMemoryMcp(hub, a1.token, orchToken);
+      await callMcpTool(a1Conn.client, 'claim_contract', { idempotency_key: 'all11_ac1' });
+      const failVerdict = await callMcpTool<{
+        delivery_id: number;
+        return_count: number;
+        awaiting_return_decision: boolean;
+        token_revoked: boolean;
+      }>(a1Conn.client, 'submit_verdict', {
+        idempotency_key: 'all11_av1',
+        verdict: 'fail',
+        findings: [{ title: 'F', detail: 'D' }],
+        proposed_return: 'building',
+      });
+      assert.equal(failVerdict.outcome, 'accepted');
+      if (failVerdict.outcome === 'accepted') {
+        assert.ok(failVerdict.hub.delivery_id > 0);
+        assert.equal(failVerdict.hub.return_count, 1);
+        assert.equal(failVerdict.hub.awaiting_return_decision, true);
+        assert.equal(failVerdict.hub.token_revoked, true);
+      }
+      await a1Conn.close();
+      await hub.jobs.drainJobs();
+
+      // 9. decide_return
+      const decRet = await callMcpTool<{ state: string; transition_no: number }>(orchConn.client, 'decide_return', {
+        idempotency_key: 'all11_dec_ret',
+        work_no: workNo,
+        return_to: 'building',
+      });
+      assert.equal(decRet.outcome, 'accepted');
+      if (decRet.outcome === 'accepted') {
+        assert.equal(decRet.hub.state, 'building');
+        assert.equal(decRet.hub.transition_no, 11);
+      }
+      await hub.jobs.drainJobs();
+
+      // 製造2 -> 検収2 pass -> declare_mergeable
+      const b2 = launcher.launched[3];
+      assert.ok(b2 !== undefined);
+      const b2Conn = await connectInMemoryMcp(hub, b2.token, orchToken);
+      await callMcpTool(b2Conn.client, 'claim_contract', { idempotency_key: 'all11_bc2' });
+      launcher.setCloneHead(b2.clonePath, '4444444444444444444444444444444444444442');
+      const b2DelivCommit = '444444444444444444444444444444444444444b';
+      launcher.nextDeliveryMap.set('4444444444444444444444444444444444444442', b2DelivCommit);
+      await callMcpTool(b2Conn.client, 'submit_deliverable', {
+        idempotency_key: 'all11_bd2',
+        target_commit: '4444444444444444444444444444444444444442',
+        report: { summary: 'B2', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+      });
+      await b2Conn.close();
+      await hub.jobs.drainJobs();
+
+      const a2 = launcher.launched[4];
+      assert.ok(a2 !== undefined);
+      const a2Conn = await connectInMemoryMcp(hub, a2.token, orchToken);
+      await callMcpTool(a2Conn.client, 'claim_contract', { idempotency_key: 'all11_ac2' });
+      // 10. submit_verdict (pass)
+      const passVerdict = await callMcpTool<{
+        delivery_id: number;
+        approval_record_seq?: number;
+        token_revoked: boolean;
+      }>(a2Conn.client, 'submit_verdict', {
+        idempotency_key: 'all11_av2',
+        verdict: 'pass',
+        target_commit: b2DelivCommit,
+        summary: 'OK',
+      });
+      assert.equal(passVerdict.outcome, 'accepted');
+      if (passVerdict.outcome === 'accepted') {
+        assert.ok(passVerdict.hub.delivery_id > 0);
+        assert.ok((passVerdict.hub.approval_record_seq ?? 0) > 0);
+        assert.equal(passVerdict.hub.token_revoked, true);
+      }
+      await a2Conn.close();
+      await hub.jobs.drainJobs();
+
+      // 11. declare_mergeable
+      const mergeable = await callMcpTool<{ state: string; transition_no: number }>(
+        orchConn.client,
+        'declare_mergeable',
+        {
+          idempotency_key: 'all11_mergeable',
+          work_no: workNo,
+          target_commit: b2DelivCommit,
+        },
+      );
+      assert.equal(mergeable.outcome, 'accepted', JSON.stringify(mergeable));
+      if (mergeable.outcome === 'accepted') {
+        assert.equal(mergeable.hub.state, 'awaiting_merge');
+        assert.equal(mergeable.hub.transition_no, 13);
       }
     } finally {
       await orchConn.close();

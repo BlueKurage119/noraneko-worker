@@ -85,9 +85,19 @@ describe('承認記録の連鎖と StampService（A-06）', () => {
         device: 'ui-session:s1',
         at,
       });
+      const r3 = appendApprovalRecord(db, {
+        ticketId: null,
+        projectId: 1,
+        kind: 'acceptance_pass',
+        input: { decision: 'pass' },
+        shownTarget: { v: 3 },
+        device: 'ui-session:s1',
+        at,
+      });
       assert.equal(r1.seq, 1);
       assert.equal(r2.seq, 2);
-      assert.deepEqual(verifyApprovalChain(db), { ok: true, count: 2 });
+      assert.equal(r3.seq, 3);
+      assert.deepEqual(verifyApprovalChain(db), { ok: true, count: 3 });
 
       // 内容改変を検出
       db.prepare('UPDATE approval_records SET input_json = \'{"decision":"tampered"}\' WHERE seq = 1').run();
@@ -99,7 +109,6 @@ describe('承認記録の連鎖と StampService（A-06）', () => {
       }
 
       // 戻して前ハッシュ不一致を検出
-      const r1Row = db.prepare('SELECT * FROM approval_records WHERE seq = 1').get() as { hash: string };
       db.prepare('UPDATE approval_records SET input_json = ? WHERE seq = 1').run('{"decision":"approve"}');
       db.prepare('UPDATE approval_records SET prev_hash = ? WHERE seq = 2').run('f'.repeat(64));
       const prevMismatch = verifyApprovalChain(db);
@@ -109,13 +118,13 @@ describe('承認記録の連鎖と StampService（A-06）', () => {
         assert.equal(prevMismatch.condition, 'chain_prev_hash_mismatch');
       }
 
-      // 戻して中間欠番（seq=1 を消して seq=2 だけ残す）を検出
-      db.prepare('UPDATE approval_records SET prev_hash = ? WHERE seq = 2').run(r1Row.hash);
-      db.prepare('DELETE FROM approval_records WHERE seq = 1').run();
+      // 戻して中間欠番（seq=2 を消し、前後に seq=1 と seq=3 が残る状態）を検出
+      db.prepare('UPDATE approval_records SET prev_hash = ? WHERE seq = 2').run(r1.hash);
+      db.prepare('DELETE FROM approval_records WHERE seq = 2').run();
       const gap = verifyApprovalChain(db);
       assert.equal(gap.ok, false);
       if (!gap.ok) {
-        assert.equal(gap.seq, 1);
+        assert.equal(gap.seq, 2);
         assert.equal(gap.condition, 'chain_seq_gap');
       }
     } finally {

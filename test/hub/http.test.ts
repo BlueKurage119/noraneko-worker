@@ -7,7 +7,13 @@ import { describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { CallToolResultSchema, ListToolsResultSchema } from '@modelcontextprotocol/sdk/types.js';
-import { createHub, hashToken, loadOrCreateSecretLine, startMain } from '../../src/hub/index.ts';
+import {
+  computeIdempotencyDigest,
+  createHub,
+  hashToken,
+  loadOrCreateSecretLine,
+  startMain,
+} from '../../src/hub/index.ts';
 import {
   callMcpTool,
   connectInMemoryMcp,
@@ -53,12 +59,17 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
     writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
     chmodSync(configPath, 0o600);
 
+    let uiStopCalled = false;
     const handle = await startMain({
       env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
       launcher,
       git,
       workerRuntime: createTestWorkerRuntime(tmpHome),
       startPeriodicMergeCheck: false,
+      startUi: async () => async () => {
+        uiStopCalled = true;
+        throw new Error('UI停止失敗');
+      },
     });
 
     try {
@@ -167,7 +178,8 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
         await client.close();
       }
     } finally {
-      await handle.close();
+      await assert.rejects(() => handle.close(), /UI停止失敗/);
+      assert.equal(uiStopCalled, true);
       rmSync(tmpHome, { recursive: true, force: true });
     }
   });
@@ -181,7 +193,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       chmodSync(secretFile, 0o600);
       assert.equal(loadOrCreateSecretLine(secretFile), 'fixed-token-value');
 
-      // 2. 権限不一致で起動停止
+      // 2. 権限不一致で起動停止（設定ファイルおよび台帳付随ファイル -wal）
       const configPath = path.join(tmpHome, 'hub-config.json');
       writeFileSync(configPath, JSON.stringify(makeTestConfig()), { mode: 0o644 });
       chmodSync(configPath, 0o644);
@@ -191,8 +203,22 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
         /権限が不正です/,
       );
 
-      // 3. 再起動時の既存非終端チケット凍結(not_accepting)と旧in_progress確定、連鎖不整合での起動停止
+      // 設定ファイルを 0600 に直しても、ledger.db-wal が 0644 なら起動停止する
+      chmodSync(configPath, 0o600);
       const dbPath = path.join(tmpHome, 'ledger.db');
+      const walPath = `${dbPath}-wal`;
+      writeFileSync(dbPath, '', { mode: 0o600 });
+      chmodSync(dbPath, 0o600);
+      writeFileSync(walPath, '', { mode: 0o644 });
+      chmodSync(walPath, 0o644);
+      await assert.rejects(
+        () => startMain({ env: { ...process.env, NORANEKO_HOME_DIR: tmpHome }, startPeriodicMergeCheck: false }),
+        /権限が不正です/,
+      );
+      rmSync(dbPath, { force: true });
+      rmSync(walPath, { force: true });
+
+      // 3. 再起動時の既存非終端チケット凍結(not_accepting)と旧in_progress確定、連鎖不整合での起動停止
       const clock = new FakeClock();
       const git = new FakeHubGitPort();
       const launcher = new FakeLauncherPort(git);
@@ -222,13 +248,21 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
         workNo = post.hub.work_no;
 
         // 旧プロセスで in_progress のまま残った冪等キーを模擬
+        const inProgDigest = computeIdempotencyDigest('propose_roster', {
+          work_no: workNo,
+          slots: [
+            { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+            { phase: 'build', cli: 'codex', model: 'gpt-5' },
+            { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+          ],
+        });
         hub1.db
           .prepare(
             `INSERT INTO idempotency (
               caller_kind, caller_ref, idem_key, operation, content_digest, status, response_json, created_at, finished_at
-            ) VALUES ('orchestrator', 'orchestrator', 'rs_in_prog_1', 'propose_roster', 'dummy_digest', 'in_progress', NULL, ?, NULL)`,
+            ) VALUES ('orchestrator', 'orchestrator', 'rs_in_prog_1', 'propose_roster', ?, 'in_progress', NULL, ?, NULL)`,
           )
-          .run(clock.now());
+          .run(inProgDigest, clock.now());
       } finally {
         await c1.close();
         await hub1.close();
@@ -271,6 +305,24 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
         const parsedEnv = JSON.parse(idemRow.response_json) as { outcome: string; rejection: { category: string } };
         assert.equal(parsedEnv.outcome, 'rejected');
         assert.equal(parsedEnv.rejection.category, 'not_accepting');
+
+        // 旧キーをサービス入口から再照会しても、not_accepting が返り、再実行されないこと
+        const rostersBefore = (hub2.db.prepare('SELECT COUNT(*) AS cnt FROM rosters').get() as { cnt: number }).cnt;
+        const replayOld = await callMcpTool(c2.client, 'propose_roster', {
+          idempotency_key: 'rs_in_prog_1',
+          work_no: workNo,
+          slots: [
+            { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+            { phase: 'build', cli: 'codex', model: 'gpt-5' },
+            { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+          ],
+        });
+        assert.equal(replayOld.outcome, 'rejected');
+        if (replayOld.outcome === 'rejected') {
+          assert.equal(replayOld.rejection.category, 'not_accepting');
+        }
+        const rostersAfter = (hub2.db.prepare('SELECT COUNT(*) AS cnt FROM rosters').get() as { cnt: number }).cnt;
+        assert.equal(rostersAfter, rostersBefore);
 
         // 連鎖を意図的に破壊して閉じ、再起動時に停止することを確認
         hub2.db
