@@ -1,0 +1,46 @@
+# Issue 3 実機確認の記録（実機01〜11）
+
+手順は [起動係の設置手順書](../setup/launcher-setup.md) の5節による。監督が実機で実行し、確認スクリプト（`src/hubgit/verify/verify-launcher.ts`）の標準出力を貼ったものを記録する。
+
+## 環境
+
+```
+環境: macOS 26.7 (25.6.0) / git version 2.50.1 (Apple Git-155) / 実行主体=<監督>
+```
+
+## 結果
+
+| 項目 | 結果 | 所要 | 実行した版 | 要点 |
+|---|---|---|---|---|
+| 実機01〜05・07 | 合格 | — | 7054e03 | 1回目の一括実行（`--items 01-07`） |
+| 実機06 | 合格 | 6066ms | 45da562 | 下記。1回目（7054e03）はスクリプトの欠陥で不合格、edce852 で修正 |
+| 実機08（claude） | 合格 | 12378ms | 7054e03 | 終了コード=0, コミット変化=true, 追跡差分=false |
+| 実機09（codex） | 不合格 | 25798ms | 7054e03 | 終了コード=0, コミット変化=false, 追跡差分=false。下記「既知の問題」 |
+| 実機10（copilot） | 合格 | 22801ms | 7054e03 | 終了コード=0, コミット変化=true, 追跡差分=false |
+| 実機11（agy） | 合格 | 34993ms | 45da562 | `--items 11 --agy-skip-permissions`。1回目はスクリプトが権限引数を渡さず不合格、45da562 で修正 |
+
+edce852 と 45da562 で直したのは確認スクリプトの実機06と08〜11の部分、および手順書だけである。起動係（`src/launcher/`）は変えていないため、7054e03 で合格した項目はやり直していない。
+
+### 実機06 の出力（45da562）
+
+```
+実機06  合格    6066ms  開始=93ae4157e588ef3b07a93026ab584bfbb546682d, 申告=93ae4157e588ef3b07a93026ab584bfbb546682d, 納品=6f9043cb04f4ab62fa4774520a287d6406ed0e8d, 取込み=6f9043cb04f4ab62fa4774520a287d6406ed0e8d, 親数=1, ツリー一致=true, main不変=true, 所有者一致=true, inode非共有=true, フック仕込み成功=true, フック発火なし=true, global設定不変=true
+```
+
+### 実機11 の出力（45da562）
+
+```
+実機11  合格    34993ms CLI=agy, 終了コード=0, コミット変化=true, 追跡差分=false
+```
+
+## 修正の経緯
+
+- 実機06（1回目不合格）：起動係は `--template=` で clone するため、クローンに `.git/hooks` が無く、スクリプトがフックを仕込めなかった（`hooksReady=false`）。仕込む前に受注者として置き場を作り、仕込めたことを確かめ、ログを「フック仕込み成功」と「フック発火なし」に分けた（edce852）。
+- 実機11（1回目不合格）：起動係の設定が `clis.agy.skip_permissions: true` なのに、スクリプトが `--dangerously-skip-permissions` を渡さず、起動係が `invalid_input` で拒否した。引数を足し、CLI 試験の不合格時に失敗区分と標準エラーの末尾を出すようにした（45da562）。
+- 手順書：4.1節と4.2節の `chown` が zsh で `bad substitution` になったため、`${...}` で囲んだ（edce852）。
+
+## 既知の問題：実機09（codex）
+
+Codex はファイルを作ったが、コミットしなかった（未追跡の `verify-note.txt` が残り、HEAD は開始のまま）。Codex の公式文書（https://learn.chatgpt.com/docs/agent-approvals-security の「Protected paths in writable roots」）によると、`workspace-write` では `.git` が再帰的に読み取り専用で守られる。`writable_roots` を足してもこの守りは外れない。
+
+対応方針は監督が検討中である（a案：Codex の固定引数を sandbox なしに替える、b案：起動係が作業ツリーをコミットする）。決まるまで実装しない。
