@@ -832,11 +832,11 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
         approval_scope: 'until_merge_declaration',
       },
       summaryText:
-        '操作: 承認\n作業番号: ' + item.work_no +
-        '\n対象版: design_commit=' + item.shown_target.design_commit +
+        '操作: 承認\\n作業番号: ' + item.work_no +
+        '\\n対象版: design_commit=' + item.shown_target.design_commit +
         ', roster_version=' + item.shown_target.roster_version +
         ', approval_request_id=' + item.shown_target.approval_request_id +
-        '\n遷移先: 製造中 (building)\nスコープ: マージ可能宣言まで / 製造後監修: なし\n回答数: ' + answers.length,
+        '\\n遷移先: 製造中 (building)\\nスコープ: マージ可能宣言まで / 製造後監修: なし\\n回答数: ' + answers.length,
     };
   }
 
@@ -859,11 +859,11 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
         reason,
       },
       summaryText:
-        '操作: 差し戻し\n作業番号: ' + item.work_no +
-        '\n対象版: design_commit=' + item.shown_target.design_commit +
+        '操作: 差し戻し\\n作業番号: ' + item.work_no +
+        '\\n対象版: design_commit=' + item.shown_target.design_commit +
         ', roster_version=' + item.shown_target.roster_version +
         ', approval_request_id=' + item.shown_target.approval_request_id +
-        '\n遷移先: 設計中 (designing)\n理由: ' + reason,
+        '\\n遷移先: 設計中 (designing)\\n理由: ' + reason,
     };
   }
 

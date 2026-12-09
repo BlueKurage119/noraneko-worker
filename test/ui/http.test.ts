@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { connect as netConnect } from 'node:net';
 import { describe, it } from 'node:test';
+import vm from 'node:vm';
 import type { RejectCategory } from '../../src/contracts/rejection.ts';
 import { rejectCategoryHttpStatus } from '../../src/contracts/ui-api.ts';
 import { type StampUiHandle, startStampUi } from '../../src/ui/index.ts';
@@ -132,7 +133,7 @@ function makeApproveBody(workNo = 'NRK-0001234'): string {
   });
 }
 
-describe('判子の画面 HTTP 受け入れ検査（AC-02〜AC-08）', () => {
+describe('判子の画面 HTTP 受け入れ検査（AC-02〜AC-09）', () => {
   it('startStampUi の引数検証と close() の冪等性を確認する', async () => {
     const fake = new FakeStampService();
     await assert.rejects(startStampUi({ port: -1, passphrase: PASSPHRASE, stampService: fake }), TypeError);
@@ -837,6 +838,30 @@ describe('判子の画面 HTTP 受け入れ検査（AC-02〜AC-08）', () => {
       assert.equal(errRes.status, 503);
       assert.ok(!errRes.bodyText.includes('SECRET_DB_INTERNAL_DETAIL'));
       assert.equal(errRes.json<{ rejection: { category: string } }>().rejection.category, 'transient');
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('AC-09: GET / で返る HTML の <script> に構文エラーがないことを確認する', async () => {
+    const fake = new FakeStampService();
+    const handle = await startStampUi({ port: 0, passphrase: PASSPHRASE, stampService: fake });
+    try {
+      const res = await sendRawHttp({
+        port: handle.port,
+        method: 'GET',
+        path: '/',
+        headers: {
+          Host: `127.0.0.1:${handle.port}`,
+        },
+      });
+      assert.equal(res.status, 200);
+
+      const scriptMatches = [...res.bodyText.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+      assert.equal(scriptMatches.length, 1, '<script> 要素が1つだけ含まれるべきです');
+      const scriptBody = scriptMatches[0]?.[1] ?? '';
+      assert.ok(scriptBody.trim().length > 0, '<script> の中身が空です');
+      assert.doesNotThrow(() => new vm.Script(scriptBody));
     } finally {
       await handle.close();
     }
