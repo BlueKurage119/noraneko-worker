@@ -1,0 +1,342 @@
+import { spawn } from 'node:child_process';
+import path from 'node:path';
+import {
+  type LaunchCliRequest,
+  LauncherErr,
+  type LauncherError,
+  LauncherOk,
+  type LauncherOperationName,
+  LauncherRequest,
+  LauncherResultSchema,
+  type LaunchFrame,
+  LaunchFrame as LaunchFrameSchemaRef,
+} from '../contracts/launcher.ts';
+import type { LauncherPort, LauncherResult } from '../contracts/ports.ts';
+
+const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_LINE_BYTES = 2 * 1024 * 1024;
+
+function isExpectedExitCode(errorCode: LauncherError['code'], exitCode: number | null): boolean {
+  if (errorCode === 'invalid_input') {
+    return exitCode === 2;
+  }
+  if (errorCode === 'internal') {
+    return exitCode === 3;
+  }
+  return exitCode === 1;
+}
+
+function internalError<R>(message: string): LauncherResult<R> {
+  return {
+    ok: false,
+    error: { code: 'internal', message },
+  };
+}
+
+export function createLauncherPort(options: { executable: string; fixedArgs: readonly string[] }): LauncherPort {
+  if (
+    typeof options.executable !== 'string' ||
+    options.executable.length === 0 ||
+    !path.isAbsolute(options.executable) ||
+    options.executable.includes('\0')
+  ) {
+    throw new TypeError('executable は NUL を含まない絶対パスで指定してください');
+  }
+  if (!Array.isArray(options.fixedArgs)) {
+    throw new TypeError('fixedArgs は配列で指定してください');
+  }
+  for (const arg of options.fixedArgs) {
+    if (typeof arg !== 'string' || arg.includes('\0')) {
+      throw new TypeError('fixedArgs の要素に不正な文字列が含まれています');
+    }
+  }
+
+  const executable = options.executable;
+  const fixedArgs = [...options.fixedArgs];
+
+  async function invokeStandard<Op extends Exclude<LauncherOperationName, 'launch-cli'>, R>(
+    op: Op,
+    req: unknown,
+    maxResponseBytes: number,
+  ): Promise<LauncherResult<R>> {
+    const parsedReq = LauncherRequest[op].safeParse(req);
+    if (!parsedReq.success) {
+      return {
+        ok: false,
+        error: { code: 'invalid_input', message: '要求データの形式が仕様と一致しません' },
+      };
+    }
+
+    const inputJson = JSON.stringify(parsedReq.data);
+
+    return new Promise((resolve) => {
+      const child = spawn(executable, [...fixedArgs, op], {
+        stdio: ['pipe', 'pipe', 'ignore'],
+        windowsHide: true,
+      });
+
+      const stdoutChunks: Buffer[] = [];
+      let totalBytes = 0;
+      let overflow = false;
+      let settled = false;
+
+      const finish = (res: LauncherResult<R>) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        resolve(res);
+      };
+
+      child.on('error', () => {
+        finish(internalError('起動係の実行に失敗しました'));
+      });
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (overflow) {
+          return;
+        }
+        totalBytes += chunk.length;
+        if (totalBytes > maxResponseBytes) {
+          overflow = true;
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // 無視
+          }
+          return;
+        }
+        stdoutChunks.push(chunk);
+      });
+
+      child.on('close', (code) => {
+        if (overflow) {
+          finish(internalError('起動係の応答サイズが上限を超えました'));
+          return;
+        }
+        let text: string;
+        try {
+          text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(stdoutChunks)).trim();
+        } catch {
+          finish(internalError('起動係の応答を UTF-8 として復号できませんでした'));
+          return;
+        }
+        if (text.length === 0) {
+          finish(internalError('起動係の応答が空です'));
+          return;
+        }
+        let jsonVal: unknown;
+        try {
+          jsonVal = JSON.parse(text);
+        } catch {
+          finish(internalError('起動係の応答 JSON が壊れています'));
+          return;
+        }
+
+        if (code === 0) {
+          const okParsed = LauncherOk(LauncherResultSchema[op]).safeParse(jsonVal);
+          if (!okParsed.success) {
+            finish(internalError('起動係の成功応答が仕様と一致しません'));
+            return;
+          }
+          finish({ ok: true, result: okParsed.data.result as R });
+          return;
+        }
+
+        const errParsed = LauncherErr.safeParse(jsonVal);
+        if (!errParsed.success) {
+          finish(internalError('起動係の失敗応答が仕様と一致しません'));
+          return;
+        }
+        if (!isExpectedExitCode(errParsed.data.error.code, code)) {
+          finish(internalError('起動係の終了コードとエラー区分が一致しません'));
+          return;
+        }
+        finish({ ok: false, error: errParsed.data.error });
+      });
+
+      if (child.stdin) {
+        child.stdin.on('error', () => {
+          // 早期終了時の EPIPE 等は close 側で処理する
+        });
+        child.stdin.end(inputJson, 'utf8');
+      }
+    });
+  }
+
+  return {
+    createClone: (req) => invokeStandard('create-clone', req, DEFAULT_MAX_RESPONSE_BYTES),
+    writeFile: (req) => invokeStandard('write-file', req, DEFAULT_MAX_RESPONSE_BYTES),
+    cloneStatus: (req) => invokeStandard('clone-status', req, DEFAULT_MAX_RESPONSE_BYTES),
+    makeDeliveryCommit: (req) => invokeStandard('make-delivery-commit', req, DEFAULT_MAX_RESPONSE_BYTES),
+    runChecks: (req) => {
+      const cmdCount = Array.isArray(req?.commands) ? req.commands.length : 1;
+      const limit = Math.max(DEFAULT_MAX_RESPONSE_BYTES, cmdCount * 1536 * 1024 + 512 * 1024);
+      return invokeStandard('run-checks', req, limit);
+    },
+    killProcessGroup: (req) => invokeStandard('kill-process-group', req, DEFAULT_MAX_RESPONSE_BYTES),
+    verifyInstructions: (req) => invokeStandard('verify-instructions', req, DEFAULT_MAX_RESPONSE_BYTES),
+
+    async launchCli(req: LaunchCliRequest, onFrame: (f: LaunchFrame) => void) {
+      const parsedReq = LauncherRequest['launch-cli'].safeParse(req);
+      if (!parsedReq.success) {
+        return {
+          ok: false,
+          error: { code: 'invalid_input', message: '要求データの形式が仕様と一致しません' },
+        };
+      }
+
+      const inputJson = JSON.stringify(parsedReq.data);
+
+      return new Promise((resolve) => {
+        const child = spawn(executable, [...fixedArgs, 'launch-cli'], {
+          stdio: ['pipe', 'pipe', 'ignore'],
+          windowsHide: true,
+        });
+
+        let lineBuffer = Buffer.alloc(0);
+        let state: 'init' | 'started' | 'ended' | 'errored' = 'init';
+        let exitFrame: Extract<LaunchFrame, { type: 'exit' }> | null = null;
+        let errorFrame: Extract<LaunchFrame, { type: 'error' }> | null = null;
+        let protocolError: string | null = null;
+        let settled = false;
+
+        const abortWithInternal = (message: string) => {
+          if (protocolError === null) {
+            protocolError = message;
+          }
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // 無視
+          }
+        };
+
+        const processLine = (lineBuf: Buffer) => {
+          if (protocolError !== null) {
+            return;
+          }
+          let lineText: string;
+          try {
+            lineText = new TextDecoder('utf-8', { fatal: true }).decode(lineBuf).trim();
+          } catch {
+            abortWithInternal('起動係の NDJSON 行を UTF-8 復号できませんでした');
+            return;
+          }
+          if (lineText.length === 0) {
+            return;
+          }
+          let parsedJson: unknown;
+          try {
+            parsedJson = JSON.parse(lineText);
+          } catch {
+            abortWithInternal('起動係の NDJSON 行が壊れています');
+            return;
+          }
+
+          // LaunchFrame を動的 import せず契約スキーマで検証するため、ここで同期 import 済みを使う
+          const frameParsed = LaunchFrameSchemaRef.safeParse(parsedJson);
+          if (!frameParsed.success) {
+            abortWithInternal('起動係の NDJSON フレーム形式が不正です');
+            return;
+          }
+          const frame = frameParsed.data;
+
+          if (frame.type === 'started') {
+            if (state !== 'init') {
+              abortWithInternal('started フレームの順序が不正です');
+              return;
+            }
+            state = 'started';
+          } else if (frame.type === 'stdout' || frame.type === 'stderr') {
+            if (state !== 'started') {
+              abortWithInternal('出力フレームが started の前または終了後に届きました');
+              return;
+            }
+          } else if (frame.type === 'exit') {
+            if (state !== 'started') {
+              abortWithInternal('exit フレームの順序が不正です');
+              return;
+            }
+            state = 'ended';
+            exitFrame = frame;
+          } else if (frame.type === 'error') {
+            if (state !== 'init') {
+              abortWithInternal('error フレームの順序が不正です');
+              return;
+            }
+            state = 'errored';
+            errorFrame = frame;
+          }
+
+          try {
+            onFrame(frame);
+          } catch {
+            abortWithInternal('フレーム処理コールバックで例外が発生しました');
+          }
+        };
+
+        child.on('error', () => {
+          if (!settled) {
+            settled = true;
+            resolve(internalError('起動係の実行に失敗しました'));
+          }
+        });
+
+        child.stdout?.on('data', (chunk: Buffer) => {
+          if (protocolError !== null) {
+            return;
+          }
+          lineBuffer = Buffer.concat([lineBuffer, chunk]);
+          while (true) {
+            const nlIdx = lineBuffer.indexOf(0x0a);
+            if (nlIdx === -1) {
+              if (lineBuffer.length > MAX_LINE_BYTES) {
+                abortWithInternal('起動係の NDJSON 行長が上限を超えました');
+              }
+              break;
+            }
+            if (nlIdx > MAX_LINE_BYTES) {
+              abortWithInternal('起動係の NDJSON 行長が上限を超えました');
+              break;
+            }
+            const line = lineBuffer.subarray(0, nlIdx);
+            lineBuffer = lineBuffer.subarray(nlIdx + 1);
+            processLine(line);
+          }
+        });
+
+        child.on('close', (code) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+
+          if (protocolError === null && lineBuffer.length > 0) {
+            processLine(lineBuffer);
+          }
+          if (protocolError !== null) {
+            resolve(internalError(protocolError));
+            return;
+          }
+          if (state === 'ended' && exitFrame !== null && code === 0) {
+            resolve({ ok: true, result: { exit: exitFrame } });
+            return;
+          }
+          if (state === 'errored' && errorFrame !== null && isExpectedExitCode(errorFrame.error.code, code)) {
+            resolve({ ok: false, error: errorFrame.error });
+            return;
+          }
+          resolve(internalError('起動係が正しい終端フレームを返さずに終了しました'));
+        });
+
+        if (child.stdin) {
+          child.stdin.on('error', () => {
+            // close で処理する
+          });
+          child.stdin.end(inputJson, 'utf8');
+        }
+      });
+    },
+  };
+}
