@@ -54,8 +54,10 @@ export NORANEKO_HOME_DIR="/opt/noraneko-hub-e2e"
 "$NRK_NODE" --version
 "$NRK_GIT" --version
 claude --version
-sudo -H -u "$NRK_WORKER" /bin/zsh -lc 'for c in claude codex copilot agy; do printf "%s: %s " "$c" "$(command -v "$c")"; "$c" --version 2>&1 | head -n 1; done'
+sudo -H -u "$NRK_WORKER" "$NRK_NODE" -e 'const fs=require("node:fs"),cp=require("node:child_process");const cfg=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));for(const c of ["claude","codex","copilot","agy"]){const r=cp.spawnSync(cfg.clis[c].executable,["--version"],{encoding:"utf8",timeout:30000});const out=((r.stdout||"")+(r.stderr||"")).split("\n")[0]||(r.error?r.error.code:"");console.log(c+": "+out);}' "${NRK_INSTALL_DIR}/launcher-config.json"
 ```
+
+4 CLI の版は、受注者のログインシェルの `PATH` ではなく、起動係の設定（`launcher-config.json` の `clis.<CLI>.executable`）にある、起動係が実際に使う実行ファイルを受注者として `--version` で呼んで確かめる。`PATH` で見つかるものは、起動係が使うものと別の場合がある。表示は CLI 名と版の1行だけで、実行ファイルのパスは出さない（個人パスを記録に残さないため）。記録（`docs/poc/issue-5-e2e.md`）の版の欄には、この表示の値を書く。
 
 ---
 
