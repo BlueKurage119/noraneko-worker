@@ -5,8 +5,10 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { z } from 'zod';
 import {
   GetBoardAssigneeInput,
+  GetBoardInput,
   GetBoardOrchestratorInput,
   mcpTools,
+  RegisterInput,
   toolRoles,
 } from '../../src/contracts/mcp-tools.ts';
 
@@ -184,13 +186,30 @@ describe('MCP 11本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
     assert.throws(() => GetBoardAssigneeInput.parse({ scope: 'tickets' }));
     GetBoardOrchestratorInput.parse({ scope: 'tickets' });
     GetBoardAssigneeInput.parse({ scope: 'my_queue' });
+
+    // 省略時の既定値が parse の結果に入る（5.5）
+    const registeredDefault = RegisterInput.parse({ display_name: '設計担当A' });
+    assert.equal(registeredDefault.available, true);
+    const registeredFalse = RegisterInput.parse({ display_name: '設計担当A', available: false });
+    assert.equal(registeredFalse.available, false);
+
+    const boardOrchThread = GetBoardOrchestratorInput.parse({ scope: 'thread', work_no: VALID_WORK_NO });
+    assert.equal(boardOrchThread.scope === 'thread' ? boardOrchThread.limit : undefined, 100);
+    const boardAssigneeThread = GetBoardAssigneeInput.parse({ scope: 'thread' });
+    assert.equal(boardAssigneeThread.limit, 100);
+    const boardAssigneeQueue = GetBoardAssigneeInput.parse({ scope: 'my_queue' });
+    assert.equal(boardAssigneeQueue.limit, 100);
+    const boardViaUnion = GetBoardInput.parse({ scope: 'thread', work_no: VALID_WORK_NO });
+    assert.equal(boardViaUnion.scope === 'thread' ? boardViaUnion.limit : undefined, 100);
+    const boardCustomLimit = GetBoardAssigneeInput.parse({ scope: 'my_queue', limit: 25 });
+    assert.equal(boardCustomLimit.limit, 25);
   });
 
   it('A-16: SDK の低水準 Server に tools/list と tools/call を登録でき、JSON Schema が strict である', () => {
     const server = new Server({ name: 'noraneko-test', version: '0.0.1' }, { capabilities: { tools: {} } });
 
     const listedTools = mcpTools.map((tool) => {
-      const jsonSchema = z.toJSONSchema(z.object(tool.shape).strict()) as Record<string, unknown>;
+      const jsonSchema = z.toJSONSchema(z.object(tool.shape).strict(), { io: 'input' }) as Record<string, unknown>;
       return {
         name: tool.name,
         description: `tool:${tool.name}`,
@@ -207,6 +226,20 @@ describe('MCP 11本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
         `${entry.name} の inputSchema.additionalProperties が false ではありません`,
       );
     }
+
+    const registerSchema = listedTools.find((t) => t.name === 'register')?.inputSchema as
+      | { required?: string[]; properties?: Record<string, { default?: unknown }> }
+      | undefined;
+    assert.ok(registerSchema);
+    assert.ok(!registerSchema.required?.includes('available'));
+    assert.equal(registerSchema.properties?.available?.default, true);
+
+    const getBoardSchema = listedTools.find((t) => t.name === 'get_board')?.inputSchema as
+      | { required?: string[]; properties?: Record<string, { default?: unknown }> }
+      | undefined;
+    assert.ok(getBoardSchema);
+    assert.ok(!getBoardSchema.required?.includes('limit'));
+    assert.equal(getBoardSchema.properties?.limit?.default, 100);
 
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: listedTools as never,

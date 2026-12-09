@@ -47,7 +47,7 @@ export const toolRoles: Record<ToolName, readonly Role[]> = {
 export const RegisterShape = {
   display_name: z.string().min(1).max(40),
   tags: z.array(z.string().min(1).max(20)).max(10).optional(),
-  available: z.boolean().optional(),
+  available: z.boolean().default(true),
 };
 export const RegisterInput = z.object(RegisterShape).strict();
 export type RegisterInput = z.infer<typeof RegisterInput>;
@@ -279,7 +279,7 @@ export const GetBoardOrchestratorInput = z.discriminatedUnion('scope', [
       scope: z.literal('thread'),
       work_no: WorkNo,
       after_post_id: z.number().int().nonnegative().optional(),
-      limit: z.number().int().min(1).max(200).optional(),
+      limit: z.number().int().min(1).max(200).default(100),
     })
     .strict(),
 ]);
@@ -290,14 +290,14 @@ export const GetBoardAssigneeInput = z.discriminatedUnion('scope', [
     .object({
       scope: z.literal('thread'),
       after_post_id: z.number().int().nonnegative().optional(),
-      limit: z.number().int().min(1).max(200).optional(),
+      limit: z.number().int().min(1).max(200).default(100),
     })
     .strict(),
   z
     .object({
       scope: z.literal('my_queue'),
       after_post_id: z.number().int().nonnegative().optional(),
-      limit: z.number().int().min(1).max(200).optional(),
+      limit: z.number().int().min(1).max(200).default(100),
     })
     .strict(),
 ]);
@@ -312,7 +312,7 @@ export const GetBoardShape = {
   project: z.string().min(1).optional(),
   work_no: WorkNo.optional(),
   after_post_id: z.number().int().nonnegative().optional(),
-  limit: z.number().int().min(1).max(200).optional(),
+  limit: z.number().int().min(1).max(200).default(100),
 };
 
 export const TicketSummary = z

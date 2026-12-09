@@ -158,7 +158,7 @@ export const WriteFileRequest = z
   .object({
     target: WriteFileTarget,
     content: z.string(),
-    mode: z.union([z.literal(0o600), z.literal(0o644)]).optional(),
+    mode: z.union([z.literal(0o600), z.literal(0o644)]).default(0o600),
     git_exclude: z.boolean(),
   })
   .strict();

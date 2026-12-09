@@ -110,6 +110,21 @@ describe('起動係 8操作の入出力（A-18）', () => {
       ok: false,
       error: { code: 'path_not_allowed', message: '作業の根の外のパスは指定できません' },
     });
+
+    // write-file の mode を省略した場合は既定値 0o600 が入る（6.4）
+    const writeDefaultMode = LauncherRequest['write-file'].parse({
+      target: { kind: 'launch_dir', launch_id: 1, rel_path: 'env.json' },
+      content: '{}',
+      git_exclude: false,
+    });
+    assert.equal(writeDefaultMode.mode, 0o600);
+    const writeMode644 = LauncherRequest['write-file'].parse({
+      target: { kind: 'launch_dir', launch_id: 1, rel_path: 'env.json' },
+      content: '{}',
+      mode: 0o644,
+      git_exclude: false,
+    });
+    assert.equal(writeMode644.mode, 0o644);
   });
 
   it('A-18: write-file の危険な rel_path と launch-cli の余分な env を拒む', () => {

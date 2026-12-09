@@ -21,6 +21,9 @@ export const USER_VERSION = 1;
 
 const sqlList = (values: readonly string[]): string => values.map((v) => `'${v}'`).join(',');
 
+// SQLite の真偽値（0 又は 1。3.1）
+const SqliteBool = z.union([z.literal(0), z.literal(1)]);
+
 // JSON 列の中身のスキーマ（3.2）
 export const AcceptanceJson = z.array(z.string());
 export type AcceptanceJson = z.infer<typeof AcceptanceJson>;
@@ -172,7 +175,7 @@ export const LEDGER_DDL: readonly string[] = [
   ticket_id                INTEGER NOT NULL REFERENCES tickets(id),
   version                  INTEGER NOT NULL,
   proposed_by              TEXT NOT NULL,
-  independence_ok          INTEGER NOT NULL,
+  independence_ok          INTEGER NOT NULL CHECK (independence_ok IN (0, 1)),
   independence_detail_json TEXT NOT NULL,
   approved_record_seq      INTEGER REFERENCES approval_records(seq),
   created_at               TEXT NOT NULL,
@@ -188,7 +191,7 @@ export const LEDGER_DDL: readonly string[] = [
   cli                   TEXT NOT NULL CHECK (cli IN (${sqlList(CliKind.options)})),
   model                 TEXT NOT NULL,
   model_vendor          TEXT NOT NULL CHECK (model_vendor IN (${sqlList(ModelVendor.options)})),
-  in_table              INTEGER NOT NULL,
+  in_table              INTEGER NOT NULL CHECK (in_table IN (0, 1)),
   same_vendor_exception INTEGER NOT NULL DEFAULT 0 CHECK (same_vendor_exception = 0),
   UNIQUE (roster_id, phase)
 ) STRICT;`,
@@ -212,7 +215,7 @@ export const LEDGER_DDL: readonly string[] = [
   model             TEXT NOT NULL,
   display_name      TEXT,
   tags_json         TEXT NOT NULL DEFAULT '[]',
-  available         INTEGER NOT NULL DEFAULT 1,
+  available         INTEGER NOT NULL DEFAULT 1 CHECK (available IN (0, 1)),
   git_author_name   TEXT NOT NULL,
   git_author_email  TEXT NOT NULL,
   assigned_at       TEXT NOT NULL,
@@ -287,7 +290,7 @@ export const LEDGER_DDL: readonly string[] = [
   options_json          TEXT NOT NULL,
   recommended_option    TEXT,
   recommendation_reason TEXT,
-  free_text_allowed     INTEGER NOT NULL,
+  free_text_allowed     INTEGER NOT NULL CHECK (free_text_allowed IN (0, 1)),
   answer_option         TEXT,
   answer_text           TEXT,
   answered_record_seq   INTEGER REFERENCES approval_records(seq),
@@ -321,7 +324,7 @@ export const LEDGER_DDL: readonly string[] = [
   ticket_id       INTEGER NOT NULL REFERENCES tickets(id),
   target_commit   TEXT NOT NULL,
   os_user         TEXT NOT NULL,
-  all_required_ok INTEGER,
+  all_required_ok INTEGER CHECK (all_required_ok IN (0, 1)),
   started_at      TEXT NOT NULL,
   ended_at        TEXT
 ) STRICT;`,
@@ -330,12 +333,12 @@ export const LEDGER_DDL: readonly string[] = [
   run_id           INTEGER NOT NULL REFERENCES check_runs(id),
   idx              INTEGER NOT NULL,
   name             TEXT NOT NULL,
-  required         INTEGER NOT NULL,
-  ok               INTEGER NOT NULL,
+  required         INTEGER NOT NULL CHECK (required IN (0, 1)),
+  ok               INTEGER NOT NULL CHECK (ok IN (0, 1)),
   exit_code        INTEGER,
   duration_ms      INTEGER NOT NULL,
   log_path         TEXT NOT NULL,
-  output_truncated INTEGER NOT NULL,
+  output_truncated INTEGER NOT NULL CHECK (output_truncated IN (0, 1)),
   PRIMARY KEY (run_id, idx)
 ) STRICT;`,
 
@@ -445,7 +448,7 @@ export const RosterRow = z
     ticket_id: z.number().int(),
     version: z.number().int(),
     proposed_by: z.string(),
-    independence_ok: z.number().int(),
+    independence_ok: SqliteBool,
     independence_detail_json: z.string(),
     approved_record_seq: z.number().int().nullable(),
     created_at: IsoTime,
@@ -463,7 +466,7 @@ export const RosterSlotRow = z
     cli: CliKind,
     model: z.string(),
     model_vendor: ModelVendor,
-    in_table: z.number().int(),
+    in_table: SqliteBool,
     same_vendor_exception: z.literal(0),
   })
   .strict();
@@ -477,7 +480,7 @@ export const AssigneeRow = z
     model: z.string(),
     display_name: z.string().nullable(),
     tags_json: z.string(),
-    available: z.number().int(),
+    available: SqliteBool,
     git_author_name: z.string(),
     git_author_email: z.string(),
     assigned_at: IsoTime,
@@ -569,7 +572,7 @@ export const OpenQuestionRow = z
     options_json: z.string(),
     recommended_option: z.string().nullable(),
     recommendation_reason: z.string().nullable(),
-    free_text_allowed: z.number().int(),
+    free_text_allowed: SqliteBool,
     answer_option: z.string().nullable(),
     answer_text: z.string().nullable(),
     answered_record_seq: z.number().int().nullable(),
@@ -624,7 +627,7 @@ export const CheckRunRow = z
     ticket_id: z.number().int(),
     target_commit: Commit,
     os_user: z.string(),
-    all_required_ok: z.number().int().nullable(),
+    all_required_ok: SqliteBool.nullable(),
     started_at: IsoTime,
     ended_at: IsoTime.nullable(),
   })
@@ -636,12 +639,12 @@ export const CheckItemRow = z
     run_id: z.number().int(),
     idx: z.number().int(),
     name: z.string(),
-    required: z.number().int(),
-    ok: z.number().int(),
+    required: SqliteBool,
+    ok: SqliteBool,
     exit_code: z.number().int().nullable(),
     duration_ms: z.number().int(),
     log_path: z.string(),
-    output_truncated: z.number().int(),
+    output_truncated: SqliteBool,
   })
   .strict();
 export type CheckItemRow = z.infer<typeof CheckItemRow>;
