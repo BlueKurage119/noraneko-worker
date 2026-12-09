@@ -114,11 +114,11 @@ export function ensureDirUnderBase(baseReal: string, targetDir: string, mode: nu
           throw new LauncherOpError('internal', 'ディレクトリの作成に失敗しました');
         }
       }
-      if (created) {
-        // umask の影響を受けないよう指定モードを明示する
+      st = lstatSync(cur);
+      if (created && !st.isSymbolicLink() && st.isDirectory()) {
+        // umask の影響を受けないよう指定モードを明示する（リンクでないことを確かめてから）
         chmodSync(cur, mode);
       }
-      st = lstatSync(cur);
     }
     if (st.isSymbolicLink() || !st.isDirectory()) {
       throw new LauncherOpError('path_not_allowed', 'ディレクトリ以外の要素またはリンクが存在します');

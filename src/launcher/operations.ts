@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { type Commit, type GitAuthor, WorkNo } from '../contracts/common.ts';
 import type { CliKind } from '../contracts/domain.ts';
@@ -1124,7 +1124,16 @@ export async function opRunChecks(deps: LauncherDeps, req: RunChecksRequest): Pr
   verifyNoSymlinkFromBase(checksRoot, runDir);
   try {
     mkdirSync(runDir, { mode: 0o700 });
+    // umask の影響を受けないよう指定モードを明示する（作成直後、検査領域は受注者だけが触れる）
+    const runSt = lstatSync(runDir);
+    if (runSt.isSymbolicLink() || !runSt.isDirectory()) {
+      throw new LauncherOpError('path_not_allowed', '検査領域が実ディレクトリではありません');
+    }
+    chmodSync(runDir, 0o700);
   } catch (err) {
+    if (err instanceof LauncherOpError) {
+      throw err;
+    }
     if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
       throw new LauncherOpError('precondition', '同じ run_id の検査領域が既に存在します');
     }
@@ -1256,6 +1265,9 @@ export async function opRunChecks(deps: LauncherDeps, req: RunChecksRequest): Pr
       }
 
       const pgid = child.pid;
+      // 終了を確認するまでは未確認として扱う（途中の例外で finally が検査領域を消さないように）
+      const prevUnverified: boolean = unverifiedGroupLeft;
+      unverifiedGroupLeft = true;
       const startedAt = await observeGroupLeader(deps.processControl, pgid, deps.processControl.selfUid());
       if (startedAt !== null) {
         activeGroups.push({ pgid, startedAt });
@@ -1302,9 +1314,7 @@ export async function opRunChecks(deps: LauncherDeps, req: RunChecksRequest): Pr
         }
       }
 
-      if (!groupVerifiedGone) {
-        unverifiedGroupLeft = true;
-      }
+      unverifiedGroupLeft = prevUnverified || !groupVerifiedGone;
 
       const durationMs = Math.max(0, Math.round(deps.processControl.nowMs() - startMs));
       const unchanged = await isCheckoutUnchanged(deps, checkoutPath, req.target_commit);
