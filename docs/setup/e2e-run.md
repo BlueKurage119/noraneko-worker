@@ -208,6 +208,10 @@ NRK_ORCHESTRATOR_TOKEN="$(cat "${NORANEKO_HOME_DIR}/orchestrator-token")" claude
 各段階で、何をしたか・次に何を待つかを短く報告し、監督の指示を待つ場面では止まること。チケットの作業番号は、起票の結果から必ず報告すること。
 ```
 
+**統括への声かけ（大事）**：ハブは、担当の納品・検査・判定を統括のセッションへ通知しない。統括の Claude Code は対話セッションなので、監督が話しかけるまで動かない。判子の画面か掲示板に納品・判定が出たら、監督が統括のセッションへ「get_board で確かめて、次へ進めて」と声をかける。所要の目安は、設計（Codex）の起動から納品まで約40秒（初回の通しの実測）。数分たっても画面に何も出ないときは、まず統括に get_board を頼んで状態を確かめる。
+
+納品・判定が済んだ起動は、台帳の `launches` で `revoke_reason=delivered`（判定なら `verdict`）、`end_reason=killed`、`exit_code` が0以外（例：1）と記録される。これは仕様どおりである。ハブは納品・判定を受け付けると起動識別子を失効させ、その CLI のプロセスグループを終了させる（`src/hub/jobs.ts` の `killLaunch`）。終了させられた CLI の終了コードが残るだけで、失敗ではない。失敗かどうかは `revoke_reason` と掲示板の納品の投稿で見る。
+
 続けて、以下の順に進める。題材は 2.4 節の検査とそろえる（例：`src/hello.js` を作成して挨拶関数をエクスポートする。別の題材にする場合は 2.4 節の `checks` も題材に合わせて設定する）。
 
 1. **起票と編成**：統括が `post_contract` と `propose_roster`（設計：`codex` / `default` / `openai`、製造：`agy` / `default` / `google`、検収：`copilot` / `$NRK_COPILOT_MODEL` / `anthropic`）を実行する。
