@@ -6,52 +6,39 @@
 
 ## 1. 前提と変数
 
-Issue 3 の[設置手順](launcher-setup.md)と[実機記録](../poc/issue-3-machine-check.md)に従い、起動係の設置と 4 CLI の受注者側認証が完了していることを前提とする。受注者ユーザーの認証ファイルやキーチェーンは一切読み出さず、転記もしない。
+Issue 3 の[設置手順](launcher-setup.md)と[実機記録](../poc/issue-3-machine-check.md)に従い、起動係の設置、作業の根（[設置手順 4.2 節](launcher-setup.md#42-作業の根の準備)）の用意、および 4 CLI の受注者側認証が完了していることを前提とする。受注者ユーザーの認証ファイルやキーチェーンは一切読み出さず、転記もしない。
 
 ### 1.1 環境変数の設定
 
-監督の端末（zsh または bash）で、1 行ずつ実行する。
+監督の端末（zsh または bash）で、1 行ずつ実行する。作業の根（`NRK_WORK_ROOT`）は Issue 3 で設置済みのものをそのまま使い、試験用本線（`NRK_TEST_REPO`）とハブ領域（`NORANEKO_HOME_DIR`）を新規に用意する。
 
 ```sh
 export NRK_SUPERVISOR="$(id -un)"
 export NRK_WORKER="noraneko-worker"
 export NRK_INSTALL_DIR="/opt/noraneko-launcher"
 export NRK_LAUNCHER="${NRK_INSTALL_DIR}/launcher-wrapper"
-export NRK_WORK_ROOT="/opt/noraneko-work-e2e"
+export NRK_WORK_ROOT="/opt/noraneko-work"
 export NRK_TEST_REPO="/opt/noraneko-test-repo-e2e"
 export NRK_NODE="$(command -v node)"
+export NRK_NODE_REAL="$("$NRK_NODE" -e 'process.stdout.write(require("node:fs").realpathSync(process.execPath))')"
 export NRK_GIT="$(command -v git)"
 export NRK_COPILOT_MODEL="NRKCopilotWorkers/claude-opus-5-5"
 export NORANEKO_HOME_DIR="/opt/noraneko-hub-e2e"
 ```
 
+- `NRK_NODE_REAL` は起動係の `check_executables` と `hub-config.json` の検査 `argv[0]` で完全一致させるため、`realpath` 済みの同じ値を用いる。
 - `NRK_COPILOT_MODEL` に指定した `NRKCopilotWorkers/claude-opus-5-5` は、実機10（モデル指定つき）で動作を確認するまでは「未確認」として扱う。
-- 既存の検証領域と作業番号・起動 ID が衝突しないよう、試行ごとに `NORANEKO_HOME_DIR`・`NRK_WORK_ROOT`・`NRK_TEST_REPO` を分ける。
+- 既存の検証領域と衝突しないよう、試行ごとに `NORANEKO_HOME_DIR` と `NRK_TEST_REPO` を分ける。
 
 ### 1.2 版と認証の確認
 
-`sudo` を伴う操作はすべて監督が実行する。
+`sudo` を伴う操作はすべて監督が実行する。監督側（統括）の Claude Code の版も記録する。
 
 ```sh
 "$NRK_NODE" --version
 "$NRK_GIT" --version
+claude --version
 sudo -u "$NRK_WORKER" /bin/zsh -lc 'for c in claude codex copilot agy; do printf "%s: %s " "$c" "$(command -v "$c")"; "$c" --version 2>&1 | head -n 1; done'
-```
-
-### 1.3 起動係設定への追記と実機10（モデル指定つき）の再実行
-
-監督が設置済みの `${NRK_INSTALL_DIR}/launcher-config.json` を編集する（`sudo` を使用。起動係は操作ごとに設定を読むため、ラッパーの置き直しは不要）。
-
-1. `work_root` をハブ側の `worker_runtime.work_root`（`"$NRK_WORK_ROOT"`）と同じ領域にそろえる。
-2. `write_file.launch_dir` の配列に `"brief.json"` を追加する。
-3. `clis.copilot.models` の配列に `"$NRK_COPILOT_MODEL"` の値（例：`NRKCopilotWorkers/claude-opus-5-5`）を追加する。
-4. 検査で `node` 等を使う場合は、`check_executables` の配列に `"$NRK_NODE"` の実パスを追加する。
-5. 後述 2.1 で作成した試験用本線の実パスを `repositories` に追加する。
-
-試験用本線の作成後、起票前にモデル指定つきの実機10を実行し、登録したモデル名で Copilot が動作することを確認する（M-08）。失敗時に標準エラーの末尾を記録へ貼る場合は、トークン・API 鍵・合言葉・個人パス等が含まれないことを事前に確認し、必要に応じて伏せ字にすること。
-
-```sh
-"$NRK_NODE" src/hubgit/verify/verify-launcher.ts --launcher "$NRK_LAUNCHER" --repo "$NRK_TEST_REPO" --work-root "$NRK_WORK_ROOT" --git "$NRK_GIT" --worker-user "$NRK_WORKER" --items 10 --copilot-model "$NRK_COPILOT_MODEL"
 ```
 
 ---
@@ -60,7 +47,7 @@ sudo -u "$NRK_WORKER" /bin/zsh -lc 'for c in claude codex copilot agy; do printf
 
 ### 2.1 試験用本線の作成と初期コミット（監督の操作）
 
-空のリポジトリを作成し、照合用の `AGENTS.md` を含む初期コミットを `main` に置く。受注者から書き込めない権限（所有者は監督、グループ・その他は読取りと実行のみ）を整える。
+空のリポジトリを作成し、照合用の `AGENTS.md` を含む初期コミットを `main` に置く。最後に `chmod -R u+rwX,go+rX,go-w` で受注者から書き込めない権限（所有者は監督、グループ・その他は読取りと実行のみ）を整える。
 
 ```sh
 sudo mkdir -p "$NRK_TEST_REPO"
@@ -73,27 +60,43 @@ cp AGENTS.md "${NRK_TEST_REPO}/AGENTS.md"
 printf '%s\n' '{"name":"e2e-sample","private":true}' > "${NRK_TEST_REPO}/package.json"
 "$NRK_GIT" -C "$NRK_TEST_REPO" add AGENTS.md package.json
 "$NRK_GIT" -C "$NRK_TEST_REPO" commit -m "初期コミット"
+chmod -R u+rwX,go+rX,go-w "$NRK_TEST_REPO"
 ```
 
-### 2.2 作業の根・ハブ領域の作成（監督の操作）
+### 2.2 作業の根の確認とハブ領域の作成（監督の操作）
+
+作業の根（`NRK_WORK_ROOT`）は [設置手順 4.2 節](launcher-setup.md#42-作業の根の準備) で設置済みのものをそのまま使い、`clones`・`launches`・`checks` の所有と権限を確かめる。ハブ領域（`NORANEKO_HOME_DIR`）を新規作成する。
 
 ```sh
-sudo mkdir -p "${NRK_WORK_ROOT}/clones" "${NRK_WORK_ROOT}/launches"
-sudo chown -R "${NRK_WORKER}:staff" "$NRK_WORK_ROOT"
-sudo chmod 0755 "$NRK_WORK_ROOT" "${NRK_WORK_ROOT}/clones" "${NRK_WORK_ROOT}/launches"
+ls -lde "$NRK_WORK_ROOT" "${NRK_WORK_ROOT}/clones" "${NRK_WORK_ROOT}/launches" "${NRK_WORK_ROOT}/checks"
 sudo mkdir -p "$NORANEKO_HOME_DIR"
 sudo chown "${NRK_SUPERVISOR}:staff" "$NORANEKO_HOME_DIR"
 chmod 0700 "$NORANEKO_HOME_DIR"
 ```
 
-### 2.3 設定ファイルと統括 MCP 設定の作成
+### 2.3 起動係設定への追記と実機10（M-08・監督の操作）
 
-`$NORANEKO_HOME_DIR/hub-config.json`（権限 `0600`）を作成する。個人パスを含めず、環境変数から物理 1 行のコマンドで生成する（`worker_runtime.work_root` は 1.3 で設定した起動係の `work_root` と同じ領域を指定する）。検査コマンドには対象コミットの成果物を実際に検証する必須項目を 1 つ以上登録する。
+試験用本線とハブ領域を用意した後、監督が設置済みの `${NRK_INSTALL_DIR}/launcher-config.json` を編集する（`sudo` を使用。起動係は操作ごとに設定を読むため、ラッパーの置き直しは不要）。
+
+1. `work_root` が `"$NRK_WORK_ROOT"` と同じ値であることを確認する。
+2. `write_file.launch_dir` の配列に `"brief.json"` を追加する。
+3. `clis.copilot.models` の配列に `"$NRK_COPILOT_MODEL"` の値（例：`NRKCopilotWorkers/claude-opus-5-5`）を追加する。
+4. `check_executables` の配列に `"$NRK_NODE_REAL"` の値（`realpath` 済みの Node パス）を追加する。
+5. 2.1 で作成した `"$NRK_TEST_REPO"` の実パスを `repositories` に追加する。
+
+起票前にモデル指定つきの実機10を実行し、登録したモデル名で Copilot が動作することを確認する（M-08）。失敗時に標準エラーの末尾を記録へ貼る場合は、トークン・API 鍵・合言葉・個人パス等が含まれないことを事前に確認し、必要に応じて伏せ字にすること。
 
 ```sh
-NRK_WORKER_HOME="$(sudo -u "$NRK_WORKER" /bin/zsh -lc 'printf "%s" "$HOME"')"
-export NRK_WORKER_HOME
-"$NRK_NODE" -e 'const fs=require("node:fs"),path=require("node:path");const cfg={mcp_port:47100,ui_port:47101,launcher_command:process.env.NRK_LAUNCHER,worker_user:process.env.NRK_WORKER,launch_timeout_ms:300000,return_limit:3,model_table:[{cli:"codex",model:"default",model_vendor:"openai"},{cli:"agy",model:"default",model_vendor:"google"},{cli:"copilot",model:process.env.NRK_COPILOT_MODEL,model_vendor:"anthropic"}],projects:[{name:"e2e-demo",repo_path:process.env.NRK_TEST_REPO,default_base_branch:"main",supervisor_git:{name:process.env.NRK_SUPERVISOR,email:"supervisor@example.invalid"},checks:[{name:"verify-deliverable",argv:[process.env.NRK_NODE,"-e","if(!require(\"node:fs\").existsSync(\"src/hello.js\"))process.exit(1);"],required:true,timeout_ms:10000}]}],worker_runtime:{work_root:process.env.NRK_WORK_ROOT,git_path:process.env.NRK_GIT,worker_home:process.env.NRK_WORKER_HOME,path:Array.from(new Set([path.dirname(process.env.NRK_NODE),path.dirname(process.env.NRK_GIT),"/usr/local/bin","/opt/homebrew/bin","/usr/bin","/bin"])),claude_allowed_tools:["Read","Edit","Write","Bash"],agy_skip_permissions:true}};fs.writeFileSync(path.join(process.env.NORANEKO_HOME_DIR,"hub-config.json"),JSON.stringify(cfg,null,2)+"\n",{mode:0o600});'
+"$NRK_NODE" src/hubgit/verify/verify-launcher.ts --launcher "$NRK_LAUNCHER" --repo "$NRK_TEST_REPO" --work-root "$NRK_WORK_ROOT" --git "$NRK_GIT" --worker-user "$NRK_WORKER" --items 10 --copilot-model "$NRK_COPILOT_MODEL"
+```
+
+### 2.4 設定ファイルと統括 MCP 設定の作成
+
+`$NORANEKO_HOME_DIR/hub-config.json`（権限 `0600`）を作成する。個人パスを含めず、環境変数から物理 1 行のコマンドで生成する。`worker_runtime.work_root` には起動係と同じ `"$NRK_WORK_ROOT"` を、検査 `argv[0]` には起動係の `check_executables` と完全一致する `"$NRK_NODE_REAL"` を指定する。検査コマンドには対象コミットの成果物を実際に検証する必須項目を 1 つ以上登録する（下の例は題材 `src/hello.js` を確認する設定。題材を変える場合はこの検査も合わせる）。
+
+```sh
+NRK_WORKER_HOME="$(sudo -u "$NRK_WORKER" /bin/zsh -lc 'printf "%s" "$HOME"')" && export NRK_WORKER_HOME
+"$NRK_NODE" -e 'const fs=require("node:fs"),path=require("node:path");const cfg={mcp_port:47100,ui_port:47101,launcher_command:process.env.NRK_LAUNCHER,worker_user:process.env.NRK_WORKER,launch_timeout_ms:300000,return_limit:3,model_table:[{cli:"codex",model:"default",model_vendor:"openai"},{cli:"agy",model:"default",model_vendor:"google"},{cli:"copilot",model:process.env.NRK_COPILOT_MODEL,model_vendor:"anthropic"}],projects:[{name:"e2e-demo",repo_path:process.env.NRK_TEST_REPO,default_base_branch:"main",supervisor_git:{name:process.env.NRK_SUPERVISOR,email:"supervisor@example.invalid"},checks:[{name:"verify-deliverable",argv:[process.env.NRK_NODE_REAL,"-e","if(!require(\"node:fs\").existsSync(\"src/hello.js\"))process.exit(1);"],required:true,timeout_ms:10000}]}],worker_runtime:{work_root:process.env.NRK_WORK_ROOT,git_path:process.env.NRK_GIT,worker_home:process.env.NRK_WORKER_HOME,path:Array.from(new Set([path.dirname(process.env.NRK_NODE_REAL),path.dirname(process.env.NRK_GIT),"/usr/local/bin","/opt/homebrew/bin","/usr/bin","/bin"])),claude_allowed_tools:["Read","Edit","Write","Bash"],agy_skip_permissions:true}};fs.writeFileSync(path.join(process.env.NORANEKO_HOME_DIR,"hub-config.json"),JSON.stringify(cfg,null,2)+"\n",{mode:0o600});'
 chmod 0600 "${NORANEKO_HOME_DIR}/hub-config.json"
 ```
 
@@ -127,14 +130,16 @@ NRK_ORCHESTRATOR_TOKEN="$(cat "${NORANEKO_HOME_DIR}/orchestrator-token")" claude
 
 ### 3.2 通常ルートの進行
 
-統括セッションへプロジェクト名（`e2e-demo`）、題材、受け入れ条件を伝え、以下の順に進める。
+統括セッションへプロジェクト名（`e2e-demo`）、題材、受け入れ条件を伝え、以下の順に進める。題材は 2.4 節の検査とそろえる（例：`src/hello.js` を作成して挨拶関数をエクスポートする。別の題材にする場合は 2.4 節の `checks` も題材に合わせて設定する）。
 
 1. **起票と編成**：統括が `post_contract` と `propose_roster`（設計：`codex` / `default` / `openai`、製造：`agy` / `default` / `google`、検収：`copilot` / `$NRK_COPILOT_MODEL` / `anthropic`）を実行する。
 2. **設計と承認依頼**：設計担当（Codex）が自動起動して `register`・`claim_contract`・コミット・`submit_deliverable` を実行し、統括が `submit_approval_request` を実行する。
 3. **判子（設計承認）と未認証拒否（M-03）**：
-   - **M-03（未認証拒否・設計承認の前に実行）**：設計承認待ち（`awaiting_design_approval`）の状態で、ブラウザーから設計承認を行う**前に**、監督の端末で `NRK_UI_ORIGIN`（`http://127.0.0.1:47101`）と `NRK_APPROVAL_JSON` を設定し、実行前後の台帳の承認件数・状態を確認しつつ、受注者として Cookie なしで POST する（`sudo -n` では許可されないため、パスワードを求められる監督の操作 `sudo -u "$NRK_WORKER"` を用いる）。HTTP `401` と台帳の承認件数・状態が不変であることを照合する。
+   - **M-03（未認証拒否・設計承認の前に実行）**：設計承認待ち（`awaiting_design_approval`）の状態で、ブラウザーから設計承認を行う**前に**、監督の端末で `NRK_UI_ORIGIN` を設定し、`src/contracts/ui-api.ts` の承認入力（`DesignApprovalInput`）に従う JSON 本文 `NRK_APPROVAL_JSON` を台帳の実在する承認依頼から 1 行のコマンドで組み立てる（画面は認証より先に本文の形を検査するため、契約に沿った本文でないと HTTP `401` に到達しない）。実行前後の台帳の承認件数・状態を確認しつつ、受注者として Cookie・合言葉なしで POST する（`sudo -n` では許可されないため、パスワードを求められる監督の操作 `sudo -u "$NRK_WORKER"` を用いる）。期待は HTTP `401` と、前後で承認件数・状態が変わらないこと。
 
 ```sh
+export NRK_UI_ORIGIN="http://127.0.0.1:47101"
+NRK_APPROVAL_JSON="$("$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const row = db.prepare("SELECT t.work_no, ar.id AS approval_request_id, ar.design_commit, MAX(r.version) AS roster_version FROM tickets t JOIN approval_requests ar ON ar.ticket_id = t.id JOIN rosters r ON r.ticket_id = t.id WHERE t.state = '\''awaiting_design_approval'\'' GROUP BY ar.id ORDER BY ar.id DESC LIMIT 1").get(); if (!row) process.exit(1); process.stdout.write(JSON.stringify({ decision: "approve", idempotency_key: "m03-unauth-check-1", work_no: row.work_no, shown_target: { design_commit: row.design_commit, roster_version: row.roster_version, approval_request_id: row.approval_request_id }, answers: [], post_build_review: false, approval_scope: "until_merge_declaration" })); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db")" && export NRK_APPROVAL_JSON
 "$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { console.log({ approvals: db.prepare("SELECT COUNT(*) AS cnt FROM approval_records").get(), tickets: db.prepare("SELECT work_no, state FROM tickets").all() }); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
 sudo -u "$NRK_WORKER" -- curl -sS -o /dev/null -w "%{http_code}\n" -H "Origin: $NRK_UI_ORIGIN" -H "Content-Type: application/json" --data-binary "$NRK_APPROVAL_JSON" "${NRK_UI_ORIGIN}/api/stamps/design-approval"
 "$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { console.log({ approvals: db.prepare("SELECT COUNT(*) AS cnt FROM approval_records").get(), tickets: db.prepare("SELECT work_no, state FROM tickets").all() }); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
@@ -145,10 +150,13 @@ sudo -u "$NRK_WORKER" -- curl -sS -o /dev/null -w "%{http_code}\n" -H "Origin: $
 4. **製造・検査・検収**：製造担当（AGY）が納品すると自動で検査が走り、検収担当（Copilot）が起動する。
    - 自然な不合格が起きた場合は、統括が `decide_return` で製造へ差し戻し、新世代の製造・再検査・再検収を経て進める。
    - 自然な不合格が起きなかった場合は、実機記録に「未発生」と記し、隔離された自動試験 `Issue5-A-06` の結果を証拠とする。
-5. **マージ可能宣言と手動マージ**：検収合格後、統括が `declare_mergeable` を実行する。監督が基底と合格版を照合し、`supervisor_git` の名義で通常の `git merge --no-ff` を実行する。
+5. **マージ可能宣言と手動マージ**：検収合格後、統括が `declare_mergeable` を実行する。監督はマージ直前に台帳でチケット状態が `awaiting_merge` であることを確かめ、台帳の合格判定（`deliveries` の `verdict = 'pass'`）の対象コミットから `NRK_ACCEPTED_COMMIT` を取得する。続けて `supervisor_git` の名義で通常の `git merge --no-ff` を実行し、マージ後の `rev-parse` から `NRK_MERGE_COMMIT` を取得する。
 
 ```sh
+"$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const rows = db.prepare("SELECT work_no, state, accepted_commit FROM tickets ORDER BY id DESC").all(); console.log(rows); if (!rows.some((r) => r.state === "awaiting_merge")) process.exitCode = 1; } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
+NRK_ACCEPTED_COMMIT="$("$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const r = db.prepare("SELECT d.declared_commit FROM deliveries d JOIN tickets t ON t.id = d.ticket_id WHERE t.state = '\''awaiting_merge'\'' AND d.kind = '\''verdict'\'' AND d.verdict = '\''pass'\'' ORDER BY d.id DESC LIMIT 1").get(); if (!r?.declared_commit) process.exit(1); process.stdout.write(r.declared_commit); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db")" && export NRK_ACCEPTED_COMMIT
 "$NRK_GIT" -C "$NRK_TEST_REPO" merge --no-ff -m "Merge work branch" "$NRK_ACCEPTED_COMMIT"
+NRK_MERGE_COMMIT="$("$NRK_GIT" -C "$NRK_TEST_REPO" rev-parse HEAD)" && export NRK_MERGE_COMMIT
 ```
 
    - ハブの定期照合（5 秒間隔）により状態が `done` へ遷移したことを確認する。
@@ -159,10 +167,10 @@ sudo -u "$NRK_WORKER" -- curl -sS -o /dev/null -w "%{http_code}\n" -H "Origin: $
 
 ### 4.1 観測と照合
 
-1. **M-01（掲示板・台帳・Git 照合）**：通常ルート完了後、掲示板（統括セッションの `get_board` または UI の掲示板表示）および台帳（`ledger.db` の読取り専用クエリ）から、各役割の処理・納品 ID・検査対象コミット・検収対象コミットが同じ製造納品コミットであること、独立性（`independence_ok=1` および各枠の CLI と提供元の相違）を照合する。あわせて、マージコミット `NRK_MERGE_COMMIT` を指定して、第 2 親と合格版の一致、監督のコミッター名義、基底からの到達を確認する。
+1. **M-01（掲示板・台帳・Git 照合）**：通常ルート完了後、掲示板（統括セッションの `get_board` または UI の掲示板表示）および台帳（`ledger.db` の読取り専用クエリ）から、各役割の処理・納品 ID・検査対象コミット・検収対象コミットが同じ製造納品コミットであること、独立性（`independence_ok=1` および各枠の CLI と提供元の相違）を照合する。あわせて、前節で取得した `NRK_MERGE_COMMIT` を指定して、第 2 親と合格版の一致、監督のコミッター名義、基底からの到達を確認する。
 
 ```sh
-"$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { console.log({ tickets: db.prepare("SELECT id, work_no, state FROM tickets").all(), rosters: db.prepare("SELECT id, ticket_id, version, independence_ok FROM rosters").all(), slots: db.prepare("SELECT roster_id, phase, cli, model, model_vendor FROM roster_slots").all(), deliveries: db.prepare("SELECT id, ticket_id, kind, phase, delivery_commit, verdict FROM deliveries").all(), checks: db.prepare("SELECT id, ticket_id, target_commit, all_required_ok FROM check_runs").all(), posts: db.prepare("SELECT ticket_id, thread_seq, kind, author_kind, summary FROM posts").all() }); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
+"$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { console.log({ tickets: db.prepare("SELECT id, work_no, state FROM tickets").all(), rosters: db.prepare("SELECT id, ticket_id, version, independence_ok FROM rosters").all(), slots: db.prepare("SELECT roster_id, phase, cli, model, model_vendor FROM roster_slots").all(), deliveries: db.prepare("SELECT id, ticket_id, kind, phase, declared_commit, delivery_commit, verdict FROM deliveries").all(), checks: db.prepare("SELECT id, ticket_id, target_commit, all_required_ok FROM check_runs").all(), posts: db.prepare("SELECT ticket_id, thread_seq, kind, author_kind, summary FROM posts").all() }); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
 "$NRK_GIT" -C "$NRK_TEST_REPO" show -s --format="%P%n%cn <%ce>" "$NRK_MERGE_COMMIT"
 "$NRK_GIT" -C "$NRK_TEST_REPO" merge-base --is-ancestor "$NRK_MERGE_COMMIT" main
 ```
@@ -179,12 +187,13 @@ sudo -u "$NRK_WORKER" -- curl -sS -o /dev/null -w "%{http_code}\n" -H "Origin: $
 
 1. 対話操作：統括の Claude Code セッションを終了する。
 2. 前景実行しているハブの端末で `Ctrl-C` を押し、終了完了を待つ。
-3. **待受けと起動グループの終了確認（M-07）**：ハブ停止後、MCP（`47100`）と UI（`47101`）の待受けが残っていないこと、および台帳の `launches` に記録された起動グループ（PGID）や作業プロセスが残っていないことを確認する。
+3. **待受けと起動グループの終了確認（M-07）**：ハブ停止後、MCP（`47100`）と UI（`47101`）の待受けが残っていないこと、および台帳の `launches` の `ended_at` と `end_reason`（起動失敗 `launch_failed` は別に扱う）を照合し、記録された PGID ごとに `ps -o pid,pgid,command -g <PGID>` で実プロセスが残っていないことを確認する。
 
 ```sh
 lsof -nP -iTCP:47100 -sTCP:LISTEN || true
 lsof -nP -iTCP:47101 -sTCP:LISTEN || true
 "$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { console.log(db.prepare("SELECT id, cli, pgid, ended_at, end_reason FROM launches ORDER BY id").all()); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
+for pgid in $("$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const rows = db.prepare("SELECT DISTINCT pgid FROM launches WHERE pgid IS NOT NULL ORDER BY pgid").all(); process.stdout.write(rows.map((r) => String(r.pgid)).join(" ")); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"); do echo "=== PGID $pgid ==="; ps -o pid,pgid,command -g "$pgid" || true; done
 ```
 
 4. **M-05（承認記録連鎖の検証）**：ハブ停止後、リポジトリルートで台帳を読取り専用に開き、`verifyApprovalChain` の検証結果（`ok: true` と `count`）および同じ台帳上の設計承認（`design_approval`）と合格判定（`acceptance_pass`）の記録番号 `seq` を取得し、両方の記録番号が検証対象（`1..count`）に含まれることを照合する。
@@ -193,12 +202,20 @@ lsof -nP -iTCP:47101 -sTCP:LISTEN || true
 "$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; import { verifyApprovalChain } from "./src/hub/chain.ts"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const result = verifyApprovalChain(db); const records = db.prepare("SELECT seq, ticket_id, kind, at FROM approval_records ORDER BY seq").all(); console.log({ result, records }); if (!result.ok || result.count === 0) process.exitCode = 1; } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
 ```
 
-5. **片付け（M-07・監督の操作）**：同じ台帳の `launches` 表と `clones` 表から、終了確認済み（`ended_at IS NOT NULL`）の起動 ID と対応するクローンパスを特定する。対象となる `${NRK_WORK_ROOT}/launches/<launch_id>/brief.json` と接続設定（`claude-mcp.json`、`copilot-mcp.json`）、空になった起動ディレクトリ、および AGY 起動に紐づくクローン内接続設定（`<clone_path>/.agents/mcp_config.json`）を削除する。終了を確認できない（`ended_at IS NULL`）起動のファイルは保留する。
+5. **片付け（M-07・監督の操作）**：同じ台帳の `launches` 表と `clones` 表から、`ended_at IS NOT NULL` かつ終了区分（`end_reason`：`exited`／`killed`／`timeout`／`waiting`、起動失敗 `launch_failed` は別途記録）を確認した起動 ID と対応するクローンパスを特定する。あわせて、起動行の登録前に中止したもの（`operation_log` に起動関連記録があり `launches` に行がないもの）も確認する。終了を確認できない（`ended_at IS NULL` かつ `end_reason IS NULL`）起動のファイルは保留する。
 
 ```sh
-"$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { console.log(db.prepare("SELECT l.id AS launch_id, l.cli, l.ended_at, c.path AS clone_path FROM launches l LEFT JOIN clones c ON c.id = l.clone_id ORDER BY l.id").all()); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
+"$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { console.log({ launches: db.prepare("SELECT l.id AS launch_id, l.cli, l.ended_at, l.end_reason, c.path AS clone_path FROM launches l LEFT JOIN clones c ON c.id = l.clone_id ORDER BY l.id").all(), pre_launch_aborts: db.prepare("SELECT id, at, operation, target, result, reject_category, detail FROM operation_log WHERE operation LIKE '\''%launch%'\'' ORDER BY id").all() }); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
 sudo find "${NRK_WORK_ROOT}/launches" -maxdepth 2 -type f
 sudo find "${NRK_WORK_ROOT}/clones" -maxdepth 4 -path "*/.agents/mcp_config.json"
 ```
 
-6. 試行をやり直す場合は、新規チケットを使うか、別の試験領域を用意する。
+確認した起動 ID・クローンパスごとに、`rm -rf` は使わず、対象ファイルを個別に指定して `sudo rm -f` と `sudo rmdir` で削除する（`<LAUNCH_ID>` と `<CLONE_PATH>` は上で確認した個別の値に置き換えて実行する）。
+
+```sh
+sudo rm -f "${NRK_WORK_ROOT}/launches/<LAUNCH_ID>/brief.json" "${NRK_WORK_ROOT}/launches/<LAUNCH_ID>/claude-mcp.json" "${NRK_WORK_ROOT}/launches/<LAUNCH_ID>/copilot-mcp.json"
+sudo rm -f "<CLONE_PATH>/.agents/mcp_config.json"
+sudo rmdir "${NRK_WORK_ROOT}/launches/<LAUNCH_ID>"
+```
+
+6. 試行をやり直す場合は、新規チケットを使うか、別の試験用本線・ハブ領域を用意する。
