@@ -1,0 +1,6 @@
+Reading additional input from stdin...
+{"type":"thread.started","thread_id":"01a23ebe-168b-7051-bf78-017609085655"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"hub サーバーの echo ツールを探します。"}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"hub サーバーの echo ツールは利用できません。エラーメッセージは返されていません。"}}
+{"type":"turn.completed","usage":{"input_tokens":86373,"cached_input_tokens":59520,"cache_write_input_tokens":0,"output_tokens":125,"reasoning_output_tokens":0}}

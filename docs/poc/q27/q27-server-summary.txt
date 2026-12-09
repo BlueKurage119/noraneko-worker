@@ -1,0 +1,74 @@
+== Q-27 検証サーバーの集計（2026-12-04T03:29:26.633Z） ==
+識別子ごとの記録（ハブ側で見えた事実。CLIの回答文には依らない）
+- poc-agy-narrow
+    接続（initialize）: 1 回　ツール一覧の取得: 1 回　GET（通知用の接続）: 1 回　DELETE（終了の通知）: 1 回
+    名乗り（clientInfo）: antigravity-client v1.0.0
+    プロトコルの版: 2026-07-28 / 2025-11-25
+    User-Agent: Go-http-client/1.1
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: echo → 成功
+- poc-agy-ws-a
+    接続（initialize）: 1 回　ツール一覧の取得: 1 回　GET（通知用の接続）: 1 回　DELETE（終了の通知）: 1 回
+    名乗り（clientInfo）: antigravity-client v1.0.0
+    プロトコルの版: 2026-07-28 / 2025-11-25
+    User-Agent: Go-http-client/1.1
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: slow_echo（20秒） → 20秒待って応答を返した
+- poc-agy-ws-b
+    接続（initialize）: 1 回　ツール一覧の取得: 1 回　GET（通知用の接続）: 1 回　DELETE（終了の通知）: 1 回
+    名乗り（clientInfo）: antigravity-client v1.0.0
+    プロトコルの版: 2026-07-28 / 2025-11-25
+    User-Agent: Go-http-client/1.1
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: slow_echo（20秒） → 20秒待って応答を返した
+- poc-claude-s
+    接続（initialize）: 1 回　ツール一覧の取得: 1 回　GET（通知用の接続）: 1 回　DELETE（終了の通知）: 0 回
+    名乗り（clientInfo）: claude-code 2.1.336
+    プロトコルの版: 2026-07-28 / 2025-11-25
+    User-Agent: claude-code/2.1.336 (sdk-cli)
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: なし
+- poc-claude-sources
+    接続（initialize）: 1 回　ツール一覧の取得: 1 回　GET（通知用の接続）: 1 回　DELETE（終了の通知）: 0 回
+    名乗り（clientInfo）: claude-code 2.1.336
+    プロトコルの版: 2026-07-28 / 2025-11-25
+    User-Agent: claude-code/2.1.336 (sdk-cli)
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: echo → 成功
+- poc-codex-disable
+    接続（initialize）: 1 回　ツール一覧の取得: 1 回　GET（通知用の接続）: 1 回　DELETE（終了の通知）: 1 回
+    名乗り（clientInfo）: codex-mcp-client 0.173.0
+    プロトコルの版: 2025-06-18
+    User-Agent: codex-mcp-client/0.173.0
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: echo → 成功
+- poc-codex-s
+    接続（initialize）: 1 回　ツール一覧の取得: 1 回　GET（通知用の接続）: 1 回　DELETE（終了の通知）: 1 回
+    名乗り（clientInfo）: codex-mcp-client 0.173.0
+    プロトコルの版: 2025-06-18
+    User-Agent: codex-mcp-client/0.173.0
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: なし
+- poc-copilot-narrow
+    接続（initialize）: 1 回　ツール一覧の取得: 1 回　GET（通知用の接続）: 1 回　DELETE（終了の通知）: 1 回
+    名乗り（clientInfo）: copilot-cli 1.0.120
+    プロトコルの版: 2026-07-28 / 2025-11-25
+    User-Agent: copilot-cli/1.0.120
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: echo → 成功
+- poc-copilot-s
+    接続（initialize）: 1 回　ツール一覧の取得: 1 回　GET（通知用の接続）: 1 回　DELETE（終了の通知）: 1 回
+    名乗り（clientInfo）: copilot-cli 1.0.120
+    プロトコルの版: 2026-07-28 / 2025-11-25
+    User-Agent: copilot-cli/1.0.120
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: なし
+- poc-desktop-code
+    接続（initialize）: 1 回　ツール一覧の取得: 1 回　GET（通知用の接続）: 1 回　DELETE（終了の通知）: 0 回
+    名乗り（clientInfo）: claude-code 2.1.334
+    プロトコルの版: 2026-07-28 / 2025-11-25
+    User-Agent: claude-code/2.1.334 (claude-desktop, agent-sdk/0.3.334)
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: なし
+拒否（401）: 1 件
+    1 件: curl/8.7.1 ／ Authorization: （なし）

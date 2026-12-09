@@ -1,0 +1,10 @@
+{
+  "name": "noraneko-q27-poc",
+  "private": true,
+  "version": "0.1.0",
+  "description": "のらねこ建設 Q-27 技術検証用（Streamable HTTP の検証サーバー）",
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1"
+  }
+}

@@ -1,0 +1,42 @@
+Synced from claude.ai:
+
+  ❯ cowork-plugin-management@synced
+    Version: 0.2.2
+    Path: /Users/noraneko-worker/.claude/plugins/synced/bc2af245-11ce-4f70-9ff7-46304774eef0_3ec5f01d-92e9-4f91-85be-a4b0222e2f44/cowork-plugin-management
+    Status: ✔ loaded
+
+  ❯ eli5@synced
+    Version: unknown
+    Path: /Users/noraneko-worker/.claude/plugins/synced/bc2af245-11ce-4f70-9ff7-46304774eef0_3ec5f01d-92e9-4f91-85be-a4b0222e2f44/eli5
+    Status: ✔ loaded
+
+  ❯ emoji-gen@synced
+    Version: unknown
+    Path: /Users/noraneko-worker/.claude/plugins/synced/bc2af245-11ce-4f70-9ff7-46304774eef0_3ec5f01d-92e9-4f91-85be-a4b0222e2f44/emoji-gen
+    Status: ✔ loaded
+
+  ❯ figma@synced
+    Version: 2.2.211
+    Path: /Users/noraneko-worker/.claude/plugins/synced/bc2af245-11ce-4f70-9ff7-46304774eef0_3ec5f01d-92e9-4f91-85be-a4b0222e2f44/figma
+    Status: ✔ loaded
+
+Built-in plugins:
+
+  ❯ cc-plugin-agents-md@builtin
+    Status: ✔ enabled
+
+  ❯ cc-plugin-plugin-authoring@builtin
+    Status: ✔ enabled
+
+  ❯ cc-plugin-privacy@builtin
+    Status: ✔ enabled
+
+  ❯ cc-plugin-telemetry@builtin
+    Status: ✔ enabled
+
+  ❯ cc-plugin-verbs@builtin
+    Status: ✔ enabled
+
+  ❯ cc-plugin-you-should-know@builtin
+    Status: ✘ disabled
+

@@ -1,0 +1,8 @@
+Reading additional input from stdin...
+{"type":"thread.started","thread_id":"01a23eed-83fc-7710-abe3-2bf99b58c164"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"hub の echo ツールを確認します。"}}
+{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"hub","tool":"echo","arguments":{"text":"にゃーん"},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"hub","tool":"echo","arguments":{"text":"にゃーん"},"result":{"content":[{"type":"text","text":"にゃーん（呼出し元: poc-codex）"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"にゃーん（呼出し元: poc-codex）"}}
+{"type":"turn.completed","usage":{"input_tokens":66659,"cached_input_tokens":57728,"cache_write_input_tokens":0,"output_tokens":95,"reasoning_output_tokens":0}}

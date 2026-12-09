@@ -1,0 +1,8 @@
+Reading additional input from stdin...
+{"type":"thread.started","thread_id":"01a23ebe-975b-7580-a9be-baedf9cd423d"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"指定された引数で slow_echo を1回呼び出します。"}}
+{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"hub","tool":"slow_echo","arguments":{"text":"にゃーん","seconds":75},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"hub","tool":"slow_echo","arguments":{"text":"にゃーん","seconds":75},"result":null,"error":{"message":"MCP tool call requires approval, but approval policy is never"},"status":"failed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"MCP tool call requires approval, but approval policy is never"}}
+{"type":"turn.completed","usage":{"input_tokens":66506,"cached_input_tokens":57728,"cache_write_input_tokens":0,"output_tokens":128,"reasoning_output_tokens":0}}

@@ -1,0 +1,8 @@
+Reading additional input from stdin...
+{"type":"thread.started","thread_id":"01a23eed-e3b0-7042-af87-1d667cf21941"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"指定された `slow_echo` を1回だけ呼び出します。"}}
+{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"hub","tool":"slow_echo","arguments":{"text":"にゃーん","seconds":75},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"hub","tool":"slow_echo","arguments":{"text":"にゃーん","seconds":75},"result":{"content":[{"type":"text","text":"にゃーん（75秒待った。呼出し元: poc-codex）"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"にゃーん（75秒待った。呼出し元: poc-codex）"}}
+{"type":"turn.completed","usage":{"input_tokens":111253,"cached_input_tokens":102016,"cache_write_input_tokens":0,"output_tokens":186,"reasoning_output_tokens":0}}

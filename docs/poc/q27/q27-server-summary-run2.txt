@@ -1,0 +1,29 @@
+== Q-27 検証サーバーの集計（2026-12-04T02:46:42.886Z） ==
+識別子ごとの記録（ハブ側で見えた事実。CLIの回答文には依らない）
+- poc-claude
+    接続（initialize）: 2 回　ツール一覧の取得: 2 回　GET（通知用の接続）: 2 回　DELETE（終了の通知）: 0 回
+    名乗り（clientInfo）: claude-code 2.1.336
+    プロトコルの版: 2026-07-28 / 2025-11-25
+    User-Agent: claude-code/2.1.336 (sdk-cli)
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: echo → 成功
+    ツール呼出し: slow_echo（75秒） → 75秒待って応答を返した
+- poc-codex
+    接続（initialize）: 2 回　ツール一覧の取得: 2 回　GET（通知用の接続）: 2 回　DELETE（終了の通知）: 2 回
+    名乗り（clientInfo）: codex-mcp-client 0.173.0
+    プロトコルの版: 2025-06-18
+    User-Agent: codex-mcp-client/0.173.0
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: echo → 成功
+    ツール呼出し: slow_echo（75秒） → 75秒待って応答を返した
+- poc-codex-t3b
+    接続（initialize）: 1 回　ツール一覧の取得: 1 回　GET（通知用の接続）: 1 回　DELETE（終了の通知）: 1 回
+    名乗り（clientInfo）: codex-mcp-client 0.173.0
+    プロトコルの版: 2025-06-18
+    User-Agent: codex-mcp-client/0.173.0
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: slow_echo（75秒） → 75秒待って応答を返した
+拒否（401）: 5 件
+    1 件: curl/8.7.1 ／ Authorization: （なし）
+    2 件: claude-code/2.1.336 (sdk-cli) ／ Authorization: Bearer invalid-claude
+    2 件: codex-mcp-client/0.173.0 ／ Authorization: Bearer invalid-codex

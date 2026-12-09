@@ -1,0 +1,17 @@
+== 実行環境 ==
+日時: 2026-12-04 10:45　実行ユーザー: noraneko-worker　対象: claude codex copilot agy
+claude: 2.1.336 (Claude Code)
+codex: codex-cli 0.173.0
+copilot: GitHub Copilot CLI 1.0.120.
+agy: 1.5.23
+検証サーバー: http://127.0.0.1:8765/mcp に届いた（識別子なしの要求は 401 で拒否された）
+
+== Claude Code（--mcp-config と --strict-mcp-config。設定には残さない） ==
+== Codex（-c で mcp_servers を上書きし、識別子は環境変数で渡す。config.toml には残さない） ==
+== GitHub Copilot CLI（--additional-mcp-config。設定には残さない） ==
+== Antigravity CLI（agy mcp add で登録し、最後に取り外す。起動ごとの渡し方があるかは別に試す） ==
+AGY: agy mcp add の結果: Added MCP server "hub" (http)
+AGY: agy mcp remove の結果: Removed MCP server "hub"
+AGY: 取外し後の一覧: No MCP servers configured. 
+全ログ: /Users/noraneko-worker/q27-results
+要約:   /Users/noraneko-worker/q27-results/summary.txt

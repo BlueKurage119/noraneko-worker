@@ -1,0 +1,1 @@
+/Users/Shared/noraneko-q27/q29-worker.sh: line 123:   220 Alarm clock: 14         perl -e 'alarm shift; exec @ARGV' 60 "$@"

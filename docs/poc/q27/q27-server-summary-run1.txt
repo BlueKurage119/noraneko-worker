@@ -1,0 +1,37 @@
+== Q-27 検証サーバーの集計（2026-12-04T02:36:17.164Z） ==
+識別子ごとの記録（ハブ側で見えた事実。CLIの回答文には依らない）
+- poc-agy
+    接続（initialize）: 2 回　ツール一覧の取得: 2 回　GET（通知用の接続）: 2 回　DELETE（終了の通知）: 2 回
+    名乗り（clientInfo）: antigravity-client v1.0.0
+    プロトコルの版: 2026-07-28 / 2025-11-25
+    User-Agent: Go-http-client/1.1
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: echo → 成功
+    ツール呼出し: slow_echo（75秒） → 75秒待って応答を返した
+- poc-codex
+    接続（initialize）: 2 回　ツール一覧の取得: 2 回　GET（通知用の接続）: 2 回　DELETE（終了の通知）: 1 回
+    名乗り（clientInfo）: codex-mcp-client 0.173.0
+    プロトコルの版: 2025-06-18
+    User-Agent: codex-mcp-client/0.173.0
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: なし
+- poc-codex-t3b
+    接続（initialize）: 1 回　ツール一覧の取得: 1 回　GET（通知用の接続）: 1 回　DELETE（終了の通知）: 1 回
+    名乗り（clientInfo）: codex-mcp-client 0.173.0
+    プロトコルの版: 2025-06-18
+    User-Agent: codex-mcp-client/0.173.0
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: なし
+- poc-copilot
+    接続（initialize）: 2 回　ツール一覧の取得: 4 回　GET（通知用の接続）: 2 回　DELETE（終了の通知）: 2 回
+    名乗り（clientInfo）: copilot-cli 1.0.120
+    プロトコルの版: 2026-07-28 / 2025-11-25
+    User-Agent: copilot-cli/1.0.120
+    Origin ヘッダー: （付けてこない）
+    ツール呼出し: echo → 成功
+    ツール呼出し: slow_echo（75秒） → 75秒待って応答を返した
+拒否（401）: 12 件
+    2 件: curl/8.7.1 ／ Authorization: （なし）
+    2 件: codex-mcp-client/0.173.0 ／ Authorization: Bearer invalid-codex
+    4 件: copilot-cli/1.0.120 ／ Authorization: Bearer invalid-copilot
+    4 件: Go-http-client/1.1 ／ Authorization: Bearer invalid-agy
