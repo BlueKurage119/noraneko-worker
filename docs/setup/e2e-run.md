@@ -8,6 +8,22 @@
 
 Issue 3 の[設置手順](launcher-setup.md)と[実機記録](../poc/issue-3-machine-check.md)に従い、起動係の設置、作業の根（[設置手順 4.2 節](launcher-setup.md#42-作業の根の準備)）の用意、および 4 CLI の受注者側認証が完了していることを前提とする。受注者ユーザーの認証ファイルやキーチェーンは一切読み出さず、転記もしない。
 
+### 1.0 実行するチェックアウト
+
+手順のコマンドは `src/` の下をリポジトリの根からの相対パスで呼ぶ。コードはブランチ `feat/issue-5-e2e` にしかないので、監督の main のチェックアウトの根で、このブランチの先頭に切り離して移り、依存を入れる。ブランチは統括の作業ツリーが使っているため、`git switch feat/issue-5-e2e` は拒否される。`--detach` なら移れる。以降のコマンドは、すべてこのチェックアウトの根で実行する。
+
+```sh
+git switch --detach feat/issue-5-e2e
+```
+```sh
+git log --oneline -1
+```
+```sh
+npm ci
+```
+
+`git log` の表示が、統括から伝えられたコミット番号であることを確かめる。通しの後は `git switch main` で戻る。
+
 ### 1.1 環境変数の設定
 
 監督の端末（zsh または bash）で、1 行ずつ実行する。作業の根（`NRK_WORK_ROOT`）は Issue 3 で設置済みのものをそのまま使い、試験用本線（`NRK_TEST_REPO`）とハブ領域（`NORANEKO_HOME_DIR`）を新規に用意する。
@@ -38,7 +54,7 @@ export NORANEKO_HOME_DIR="/opt/noraneko-hub-e2e"
 "$NRK_NODE" --version
 "$NRK_GIT" --version
 claude --version
-sudo -u "$NRK_WORKER" /bin/zsh -lc 'for c in claude codex copilot agy; do printf "%s: %s " "$c" "$(command -v "$c")"; "$c" --version 2>&1 | head -n 1; done'
+sudo -H -u "$NRK_WORKER" /bin/zsh -lc 'for c in claude codex copilot agy; do printf "%s: %s " "$c" "$(command -v "$c")"; "$c" --version 2>&1 | head -n 1; done'
 ```
 
 ---
@@ -74,25 +90,7 @@ sudo chown "${NRK_SUPERVISOR}:staff" "$NORANEKO_HOME_DIR"
 chmod 0700 "$NORANEKO_HOME_DIR"
 ```
 
-作業の根には、Issue 3 の実機01〜11 の残りがある。`clones/` の下はハブが `clones/<6桁の作業番号>/…`、確認スクリプトが `clones/verify-…` を使うので名前はぶつからない。`checks/` の下は、確認スクリプトが検査の操作を使わないので残りはない見込みである。`launches/` の下は、確認スクリプトの起動 ID とハブの起動 ID（新しい台帳では1から）が同じ番号になりうる。残ったファイルがあるとハブの書出しが止まるため、通しの前に監督が残りを確かめて片付ける。`launches/` と `checks/` は 0700 なので、中を見るのも受注者として行う（パスワードを求められる）。
-
-```sh
-sudo -u "$NRK_WORKER" ls -la "${NRK_WORK_ROOT}/launches" "${NRK_WORK_ROOT}/checks"
-```
-```sh
-ls -la "${NRK_WORK_ROOT}/clones"
-```
-```sh
-sudo -u "$NRK_WORKER" find "${NRK_WORK_ROOT}/launches" -mindepth 1 -depth -delete
-```
-```sh
-sudo -u "$NRK_WORKER" find "${NRK_WORK_ROOT}/checks" -mindepth 1 -depth -delete
-```
-```sh
-find "${NRK_WORK_ROOT}/clones" -maxdepth 1 -name 'verify-*' -exec sudo rm -rf {} +
-```
-
-ハブが止まっていること（4.2 の `lsof` で待受けが無いこと）を確かめてから行う。最初のコマンドの表示が、Issue 3 の確認の残り（数字の名前のフォルダーと、その中の接続設定）だけであることを確かめてから、続く3行を実行する。ほかに見覚えのないものがあれば、消さずに統括へ知らせる。通しをやり直すときに新しいハブ領域（新しい台帳）を使う場合は、作業番号が `000001` から振り直されるので、前回の通しが残した `clones/<6桁の作業番号>` も、4.2 の5.で終了を確かめたうえで片付けてから始める。
+作業の根に残る実機確認の残りは、2.3 の実機10 の後（2.3 の末尾）で片付ける。実機10 も `launches/` の下に残りを作るためである。
 
 ### 2.3 起動係設定への追記と実機10（M-08・監督の操作）
 
@@ -110,12 +108,40 @@ find "${NRK_WORK_ROOT}/clones" -maxdepth 1 -name 'verify-*' -exec sudo rm -rf {}
 "$NRK_NODE" src/hubgit/verify/verify-launcher.ts --launcher "$NRK_LAUNCHER" --repo "$NRK_TEST_REPO" --work-root "$NRK_WORK_ROOT" --git "$NRK_GIT" --worker-user "$NRK_WORKER" --items 10 --copilot-model "$NRK_COPILOT_MODEL"
 ```
 
+#### 作業の根の残りの片付け
+
+実機10 の後に、作業の根の残りを片付ける。作業の根には、Issue 3 の実機01〜11 と、いま流した実機10 の残りがある。`clones/` の下はハブが `clones/<6桁の作業番号>/…`、確認スクリプトが `clones/verify-…` を使うので名前はぶつからない。`checks/` の下は、確認スクリプトが検査の操作を使わないので残りはない見込みである。`launches/` の下は、確認スクリプトの起動 ID とハブの起動 ID（新しい台帳では1から）が同じ番号になりうる。残ったファイルがあるとハブの書出しが止まるため、通しの前に監督が残りを確かめて片付ける。`launches/` と `checks/` は 0700 なので、中を見るのも受注者として行う（パスワードを求められる）。
+
+```sh
+sudo -u "$NRK_WORKER" ls -la "${NRK_WORK_ROOT}/launches" "${NRK_WORK_ROOT}/checks"
+```
+```sh
+ls -la "${NRK_WORK_ROOT}/clones"
+```
+```sh
+sudo -u "$NRK_WORKER" find "${NRK_WORK_ROOT}/launches" -mindepth 1 -depth -delete
+```
+```sh
+sudo -u "$NRK_WORKER" find "${NRK_WORK_ROOT}/checks" -mindepth 1 -depth -delete
+```
+```sh
+find "${NRK_WORK_ROOT}/clones" -maxdepth 1 -name 'verify-*' -exec sudo rm -rf {} +
+```
+
+ハブが止まっていること（4.2 の `lsof` で待受けが無いこと）を確かめてから行う。最初のコマンドの表示が、確認スクリプトの残り（数字の名前のフォルダーと、その中の接続設定）だけであることを確かめてから、続く3行を実行する。ほかに見覚えのないものがあれば、消さずに統括へ知らせる。通しをやり直すときに新しいハブ領域（新しい台帳）を使う場合は、作業番号が `000001` から振り直されるので、前回の通しが残した `clones/<6桁の作業番号>` も、4.2 の5.で終了を確かめたうえで片付けてから始める。
+
 ### 2.4 設定ファイルと統括 MCP 設定の作成
 
 `$NORANEKO_HOME_DIR/hub-config.json`（権限 `0600`）を作成する。個人パスを含めず、環境変数から物理 1 行のコマンドで生成する。`worker_runtime.work_root` には起動係と同じ `"$NRK_WORK_ROOT"` を、検査 `argv[0]` には起動係の `check_executables` と完全一致する `"$NRK_NODE_REAL"` を指定する。検査コマンドには対象コミットの成果物を実際に検証する必須項目を 1 つ以上登録する（下の例は題材 `src/hello.js` を確認する設定。題材を変える場合はこの検査も合わせる）。
 
 ```sh
-NRK_WORKER_HOME="$(sudo -u "$NRK_WORKER" /bin/zsh -lc 'printf "%s" "$HOME"')" && export NRK_WORKER_HOME
+NRK_WORKER_HOME="$(sudo -H -u "$NRK_WORKER" /bin/zsh -lc 'printf "%s" "$HOME"')" && export NRK_WORKER_HOME
+printf '%s\n' "$NRK_WORKER_HOME"
+```
+
+表示が受注者のホーム（監督のホームではないこと）を確かめてから、次の行を実行する。
+
+```sh
 "$NRK_NODE" -e 'const fs=require("node:fs"),path=require("node:path");const cfg={mcp_port:47100,ui_port:47101,launcher_command:process.env.NRK_LAUNCHER,worker_user:process.env.NRK_WORKER,launch_timeout_ms:300000,return_limit:3,model_table:[{cli:"codex",model:"default",model_vendor:"openai"},{cli:"agy",model:"default",model_vendor:"google"},{cli:"copilot",model:process.env.NRK_COPILOT_MODEL,model_vendor:"anthropic"}],projects:[{name:"e2e-demo",repo_path:process.env.NRK_TEST_REPO,default_base_branch:"main",supervisor_git:{name:process.env.NRK_SUPERVISOR,email:"supervisor@example.invalid"},checks:[{name:"verify-deliverable",argv:[process.env.NRK_NODE_REAL,"-e","if(!require(\"node:fs\").existsSync(\"src/hello.js\"))process.exit(1);"],required:true,timeout_ms:10000}]}],worker_runtime:{work_root:process.env.NRK_WORK_ROOT,git_path:process.env.NRK_GIT,worker_home:process.env.NRK_WORKER_HOME,path:Array.from(new Set([path.dirname(process.env.NRK_NODE_REAL),path.dirname(process.env.NRK_GIT),"/usr/local/bin","/opt/homebrew/bin","/usr/bin","/bin"])),claude_allowed_tools:["Read","Edit","Write","Bash"],agy_skip_permissions:true}};fs.writeFileSync(path.join(process.env.NORANEKO_HOME_DIR,"hub-config.json"),JSON.stringify(cfg,null,2)+"\n",{mode:0o600});'
 chmod 0600 "${NORANEKO_HOME_DIR}/hub-config.json"
 ```
@@ -150,7 +176,23 @@ NRK_ORCHESTRATOR_TOKEN="$(cat "${NORANEKO_HOME_DIR}/orchestrator-token")" claude
 
 ### 3.2 通常ルートの進行
 
-統括セッションへプロジェクト名（`e2e-demo`）、題材、受け入れ条件を伝え、以下の順に進める。題材は 2.4 節の検査とそろえる（例：`src/hello.js` を作成して挨拶関数をエクスポートする。別の題材にする場合は 2.4 節の `checks` も題材に合わせて設定する）。
+統括セッションへ、次の指示文をそのまま貼って始める（秘密は含まない。モデル名は 1.1 の `NRK_COPILOT_MODEL` と同じ値）。
+
+```text
+あなたは「のらねこ建設」の統括担当です。MCP サーバー hub（のらねこハブ）の道具だけを使って、プロジェクト e2e-demo のチケットを1件、通常ルートで完了まで進めます。日本語で書きます。
+
+題材：試験用本線に src/hello.js を作り、引数の名前に「こんにちは、<名前>さん」と返す関数 greet をエクスポートする。受け入れ条件は (1) src/hello.js があり greet を名前つきでエクスポートする、(2) greet("のら") が「こんにちは、のらさん」を返す、(3) ほかのファイルを変えない。
+
+進め方：
+1. post_contract で起票する（上の題材と受け入れ条件を本文にする）。
+2. propose_roster で編成表を出す。設計は cli=codex・model=default・vendor=openai、製造は cli=agy・model=default・vendor=google、検収は cli=copilot・model=NRKCopilotWorkers/claude-opus-5-5・vendor=anthropic。
+3. 設計担当の納品を待ち、get_board で確かめてから submit_approval_request で設計承認を依頼する。判子は監督が画面で押すので、押されるまで待つ。
+4. 製造担当の納品と検査、検収担当の判定を get_board で見守る。検収が不合格なら、内容を確かめて decide_return で製造へ戻す。
+5. 検収が合格したら declare_mergeable を出し、監督にマージを頼んで止まる。マージは監督が手で行う。
+各段階で、何をしたか・次に何を待つかを短く報告し、監督の指示を待つ場面では止まること。チケットの作業番号は、起票の結果から必ず報告すること。
+```
+
+続けて、以下の順に進める。題材は 2.4 節の検査とそろえる（例：`src/hello.js` を作成して挨拶関数をエクスポートする。別の題材にする場合は 2.4 節の `checks` も題材に合わせて設定する）。
 
 1. **起票と編成**：統括が `post_contract` と `propose_roster`（設計：`codex` / `default` / `openai`、製造：`agy` / `default` / `google`、検収：`copilot` / `$NRK_COPILOT_MODEL` / `anthropic`）を実行する。
 2. **設計と承認依頼**：設計担当（Codex）が自動起動して `register`・`claim_contract`・コミット・`submit_deliverable` を実行し、統括が `submit_approval_request` を実行する。
