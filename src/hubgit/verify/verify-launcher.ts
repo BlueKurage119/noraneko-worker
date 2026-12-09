@@ -697,10 +697,26 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
           const script = `#!/bin/sh\ntouch "${markerPath}"\n`;
           const hRes = await execCommand(
             '/usr/bin/sudo',
-            ['-u', args.workerUser, '/bin/sh', '-c', 'cat > "$1" && chmod 0755 "$1"', '_', hookPath],
+            [
+              '-u',
+              args.workerUser,
+              '/bin/sh',
+              '-c',
+              'mkdir -p "$(dirname "$1")" && cat > "$1" && chmod 0755 "$1"',
+              '_',
+              hookPath,
+            ],
             { stdin: script },
           );
-          if (hRes.code !== 0) {
+          // 起動係は --template= で clone するため .git/hooks が無い。作ったうえで、実行可能な通常ファイルとして置けたかを確かめる
+          let placed = false;
+          try {
+            const st = statSync(hookPath);
+            placed = st.isFile() && (st.mode & 0o111) !== 0;
+          } catch {
+            placed = false;
+          }
+          if (hRes.code !== 0 || !placed) {
             hooksReady = false;
           }
         }
@@ -776,7 +792,7 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
             '実機06',
             passed ? '合格' : '不合格',
             t0,
-            `開始=${baseHead}, 申告=${baseHead}, 納品=${dRes.result.delivery_commit}, 取込み=${fRes.ok ? fRes.fetched_commit : fRes.reason}, 親数=${String(parentCount)}, ツリー一致=${String(treeMatched)}, main不変=${String(mainAfter === baseHead)}, 所有者一致=${String(allOwnedByWorker)}, inode非共有=${String(allUnsharedNlink && noSharedInode && noAlternates)}, フック印なし=${String(hooksReady && !hookFired)}, global設定不変=${String(globalUnchanged)}`,
+            `開始=${baseHead}, 申告=${baseHead}, 納品=${dRes.result.delivery_commit}, 取込み=${fRes.ok ? fRes.fetched_commit : fRes.reason}, 親数=${String(parentCount)}, ツリー一致=${String(treeMatched)}, main不変=${String(mainAfter === baseHead)}, 所有者一致=${String(allOwnedByWorker)}, inode非共有=${String(allUnsharedNlink && noSharedInode && noAlternates)}, フック仕込み成功=${String(hooksReady)}, フック発火なし=${String(!hookFired)}, global設定不変=${String(globalUnchanged)}`,
           );
         }
       }

@@ -10,6 +10,8 @@
 
 まず、このブランチを取り出したディレクトリへ移動し、以下の環境変数をまとめて設定する。以降の手順はすべてこの環境変数を使う。環境に合わせて値を変える場合も、この節だけを書き換える。
 
+複数行のコマンドをまとめて貼ると、途中の1行が失敗しても後続が流れて気づきにくい。各ブロックを貼った後、エラーが出ていないことを確かめてから次へ進む。
+
 ```bash
 export NRK_SUPERVISOR="$(id -un)"
 export NRK_WORKER="noraneko-worker"
@@ -209,7 +211,7 @@ sudo visudo -c
 
 ```bash
 sudo mkdir -p "$NRK_TEST_REPO"
-sudo chown "$NRK_SUPERVISOR:staff" "$NRK_TEST_REPO"
+sudo chown "${NRK_SUPERVISOR}:staff" "$NRK_TEST_REPO"
 "$NRK_GIT" -C "$NRK_TEST_REPO" init -b main
 cp "$NRK_BRANCH_CHECKOUT/AGENTS.md" "$NRK_TEST_REPO/AGENTS.md"
 "$NRK_GIT" -C "$NRK_TEST_REPO" add AGENTS.md
@@ -227,7 +229,7 @@ chmod -R u+rwX,go+rX,go-w "$NRK_TEST_REPO"
 
 ```bash
 sudo mkdir -p "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
-sudo chown "$NRK_WORKER:staff" "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
+sudo chown "${NRK_WORKER}:staff" "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
 sudo chmod 0755 "$NRK_WORK_ROOT" "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
 sudo chmod +a "$NRK_SUPERVISOR allow list,search,read,readattr,readextattr,readsecurity,file_inherit,directory_inherit" "$NRK_WORK_ROOT/clones"
 ```
