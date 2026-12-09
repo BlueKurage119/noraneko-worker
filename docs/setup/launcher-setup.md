@@ -91,9 +91,12 @@ ls -ld "$NRK_INSTALL_DIR"
 設置先に `src/launcher/`、`src/contracts/`、`node_modules/` を配置し、管理者が所有権と読取り・実行権限を設定する（`"$NRK_WORKER"` には読取り・実行のみ許可し、書込みは拒否する）。
 
 ```bash
-sudo cp -R "$NRK_BRANCH_CHECKOUT/src/launcher" "$NRK_BRANCH_CHECKOUT/src/contracts" "$NRK_BRANCH_CHECKOUT/node_modules" "$NRK_INSTALL_DIR/"
+sudo mkdir -p "$NRK_INSTALL_DIR/src"
+sudo cp -R "$NRK_BRANCH_CHECKOUT/src/launcher" "$NRK_BRANCH_CHECKOUT/src/contracts" "$NRK_INSTALL_DIR/src/"
+sudo cp -R "$NRK_BRANCH_CHECKOUT/node_modules" "$NRK_INSTALL_DIR/"
 sudo chown -R root:wheel "$NRK_INSTALL_DIR/src" "$NRK_INSTALL_DIR/node_modules"
 sudo chmod -R a+rX,go-w "$NRK_INSTALL_DIR/src" "$NRK_INSTALL_DIR/node_modules"
+ls "$NRK_INSTALL_DIR/src"   # launcher と contracts の2つが出ること
 ```
 
 ### 2.3 設定ファイル（`launcher-config.json`）の作成
@@ -183,11 +186,14 @@ sudo chmod 0755 "$NRK_LAUNCHER"
 
 所要の目安: 約 1 分
 
-監督が `/etc/sudoers.d/noraneko-launcher` に 1 行のみを追加して構文確認する。汎用 Node、シェル、Git をこの規則で許可してはならない。起動係の入口が操作名1つだけを受け付けることをもって最小権限を保つ。
+一時ファイルに1行を書き、`visudo -cf` で構文が通ったものだけを `/etc/sudoers.d/noraneko-launcher` に置く（書式の誤りで sudo そのものが使えなくなるのを防ぐため）。`visudo -cf` が `parsed OK` を出さなければ、置かずに止めて、その出力を貼る。汎用 Node、シェル、Git をこの規則で許可してはならない。起動係の入口が操作名1つだけを受け付けることをもって最小権限を保つ。
 
 ```bash
-printf '%s ALL=(%s) NOPASSWD: %s\n' "$NRK_SUPERVISOR" "$NRK_WORKER" "$NRK_LAUNCHER" | sudo tee /etc/sudoers.d/noraneko-launcher >/dev/null
-sudo chmod 0440 /etc/sudoers.d/noraneko-launcher
+NRK_SUDOERS_TMP="$(mktemp)"
+printf '%s ALL=(%s) NOPASSWD: %s\n' "$NRK_SUPERVISOR" "$NRK_WORKER" "$NRK_LAUNCHER" > "$NRK_SUDOERS_TMP"
+cat "$NRK_SUDOERS_TMP"
+sudo visudo -cf "$NRK_SUDOERS_TMP" && sudo install -m 0440 -o root -g wheel "$NRK_SUDOERS_TMP" /etc/sudoers.d/noraneko-launcher
+rm -f "$NRK_SUDOERS_TMP"
 sudo visudo -c
 ```
 
@@ -215,13 +221,15 @@ chmod -R u+rwX,go+rX,go-w "$NRK_TEST_REPO"
 
 作業の根に `clones/`、`launches/`、`checks/` を作成する。`clones/` は `"$NRK_WORKER"` 所有とし、監督がクローンまでたどって `.git` を読み取れるように ACL（継承含む）を設定する。
 
+起動係はクローンのディレクトリを 0755 で作り、Git が作るファイルは sudo の既定の umask（022）で他者に読める。ACL の `read` は、umask が狭い環境でも監督がハッシュ指定の fetch でクローンの `.git` の中を読めるようにするための保険である。
+
 `launches/` および `checks/` 配下の実行 ID ディレクトリは `0700` で作られ、接続設定ファイル（`0600`）に共有の読取り権限が及ばないことを前提とする。
 
 ```bash
 sudo mkdir -p "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
 sudo chown "$NRK_WORKER:staff" "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
 sudo chmod 0755 "$NRK_WORK_ROOT" "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
-sudo chmod +a "$NRK_SUPERVISOR allow list,search,readattr,readextattr,readsecurity,file_inherit,directory_inherit" "$NRK_WORK_ROOT/clones"
+sudo chmod +a "$NRK_SUPERVISOR allow list,search,read,readattr,readextattr,readsecurity,file_inherit,directory_inherit" "$NRK_WORK_ROOT/clones"
 ```
 
 ---
@@ -277,7 +285,9 @@ cd "$NRK_BRANCH_CHECKOUT"
 
 ```bash
 sudo rm -rf "$NRK_INSTALL_DIR/src" "$NRK_INSTALL_DIR/node_modules"
-sudo cp -R "$NRK_BRANCH_CHECKOUT/src/launcher" "$NRK_BRANCH_CHECKOUT/src/contracts" "$NRK_BRANCH_CHECKOUT/node_modules" "$NRK_INSTALL_DIR/"
+sudo mkdir -p "$NRK_INSTALL_DIR/src"
+sudo cp -R "$NRK_BRANCH_CHECKOUT/src/launcher" "$NRK_BRANCH_CHECKOUT/src/contracts" "$NRK_INSTALL_DIR/src/"
+sudo cp -R "$NRK_BRANCH_CHECKOUT/node_modules" "$NRK_INSTALL_DIR/"
 sudo chown -R root:wheel "$NRK_INSTALL_DIR/src" "$NRK_INSTALL_DIR/node_modules"
 sudo chmod -R a+rX,go-w "$NRK_INSTALL_DIR/src" "$NRK_INSTALL_DIR/node_modules"
 
