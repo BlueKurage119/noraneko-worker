@@ -22,6 +22,12 @@ export NRK_GIT="$(command -v git)"
 export NRK_BRANCH_CHECKOUT="$(pwd)"
 ```
 
+`NRK_NODE` と `NRK_GIT` は、監督の通常の権限で書き換えられない場所（例：`/usr/local/bin`、`/opt/homebrew/bin` のうち管理者所有のもの）を指すこと。ホームディレクトリの下（バージョン管理ツールの入れ先など）を指す場合は、管理者所有の場所に入れた Node を指定し直す。次のコマンドで所有者が `root` 又は管理者であることを確かめる。
+
+```bash
+ls -lL "$NRK_NODE" "$NRK_GIT"
+```
+
 ---
 
 ## 1. 前提を確認
@@ -302,7 +308,7 @@ printf '{}' | sudo -n -u "$NRK_WORKER" "$NRK_LAUNCHER" unknown-op; printf 'exit=
 ```bash
 sudo rm -rf "$NRK_WORK_ROOT"/clones/verify-*
 
-for ref in $("$NRK_GIT" -C "$NRK_TEST_REPO" for-each-ref --format='%(refname)' refs/heads/verify- refs/noraneko/); do
+for ref in $("$NRK_GIT" -C "$NRK_TEST_REPO" for-each-ref --format='%(refname)' 'refs/heads/verify-*' refs/noraneko/); do
   "$NRK_GIT" -C "$NRK_TEST_REPO" update-ref -d "$ref"
 done
 ```
