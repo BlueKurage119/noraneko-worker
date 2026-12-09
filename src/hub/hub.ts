@@ -1,0 +1,237 @@
+import { randomBytes } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import { type HubConfig, HubConfig as HubConfigSchema, type IsoTime, type Sha256Hex } from '../contracts/common.ts';
+import type { HubGitPort, LauncherPort, StampService } from '../contracts/ports.ts';
+import type { AuthenticatedCaller, RandomBytesFn } from './auth.ts';
+import { type ChainCorruptionError, verifyApprovalChain } from './chain.ts';
+import { type McpHttpServer, startMcpHttpServer } from './http.ts';
+import { JobCoordinator, type WorkerRuntime } from './jobs.ts';
+import { openLedger, recordOperationLog, syncProjects, withImmediateTransaction } from './ledger.ts';
+import { createHubMcpServer } from './mcp.ts';
+import { makeRejectedEnvelope, type OperationContext } from './operations.ts';
+import { HubStampService } from './stamps.ts';
+
+export function validateHubConfig(rawConfig: unknown): HubConfig {
+  const config = HubConfigSchema.parse(rawConfig);
+  if (config.mcp_port === config.ui_port) {
+    throw new Error(`mcp_port と ui_port が重複しています（${config.mcp_port}）`);
+  }
+  const projectNames = new Set<string>();
+  for (const p of config.projects) {
+    if (projectNames.has(p.name)) {
+      throw new Error(`設定のプロジェクト名が重複しています: ${p.name}`);
+    }
+    projectNames.add(p.name);
+  }
+  const modelKeys = new Set<string>();
+  for (const m of config.model_table) {
+    const key = `${m.cli}\n${m.model}`;
+    if (modelKeys.has(key)) {
+      throw new Error(`設定のモデル表の組が重複しています: (${m.cli}, ${m.model})`);
+    }
+    modelKeys.add(key);
+  }
+  return config;
+}
+
+export interface CreateHubOptions {
+  dbPath: string;
+  config: HubConfig;
+  orchestratorTokenHash: Sha256Hex;
+  hubHomeDir: string;
+  mcpUrl?: string;
+  launcher: LauncherPort;
+  git: HubGitPort;
+  workerRuntime: WorkerRuntime;
+  now?: () => IsoTime;
+  rng?: RandomBytesFn;
+  startPeriodicMergeCheck?: boolean;
+}
+
+export interface HubInstance {
+  readonly db: DatabaseSync;
+  readonly config: HubConfig;
+  readonly jobs: JobCoordinator;
+  readonly stamps: StampService;
+  readonly ctx: OperationContext;
+  readonly minAcceptTicketWorkSeq: number;
+  isAccepting(): boolean;
+  stopAccepting(): void;
+  startPeriodicTasks(): void;
+  stopPeriodicTasks(): void;
+  createMcpServer(resolveCaller: () => AuthenticatedCaller): ReturnType<typeof createHubMcpServer>;
+  startHttp(port?: number): Promise<McpHttpServer>;
+  close(): Promise<void>;
+}
+
+export function createHub(options: CreateHubOptions): HubInstance {
+  const config = validateHubConfig(options.config);
+  const now: () => IsoTime = options.now ?? (() => new Date().toISOString() as IsoTime);
+  const rng: RandomBytesFn = options.rng ?? randomBytes;
+
+  const db = openLedger(options.dbPath);
+
+  let accepting = true;
+  let closed = false;
+  let httpServer: McpHttpServer | null = null;
+  let mergeTimer: ReturnType<typeof setInterval> | null = null;
+
+  try {
+    // 1. 連鎖検証（空台帳は成功、不整合時は起動停止）
+    const chainCheck = verifyApprovalChain(db);
+    if (!chainCheck.ok) {
+      throw new Error(`承認記録の連鎖検証に失敗しました（seq=${chainCheck.seq}, ${chainCheck.condition}）`);
+    }
+
+    // 2. 設定プロジェクト同期
+    const bootAt = now();
+    syncProjects(db, config.projects, bootAt);
+
+    // 3. 起動時最大作業通番の保持 & 旧起動失効 & 旧 in_progress の確定
+    const minAcceptTicketWorkSeq = withImmediateTransaction(db, () => {
+      const seqRow = db.prepare('SELECT COALESCE(MAX(work_seq), 0) AS max_seq FROM tickets').get() as {
+        max_seq: number;
+      };
+
+      // 未失効の旧起動を hub_restart で失効させる
+      db.prepare(
+        `UPDATE launches
+         SET revoked_at = COALESCE(revoked_at, ?),
+             revoke_reason = COALESCE(revoke_reason, 'hub_restart'),
+             ended_at = COALESCE(ended_at, ?),
+             end_reason = COALESCE(end_reason, 'killed')
+         WHERE revoked_at IS NULL OR ended_at IS NULL`,
+      ).run(bootAt, bootAt);
+
+      // 旧プロセスの in_progress を元の主体・操作・キー・要約値を維持して rejected (not_accepting) で確定する
+      const interruptedEnv = makeRejectedEnvelope('not_accepting', 'hub_restarted', 'ハブの再起動により中断されました');
+      db.prepare(
+        `UPDATE idempotency
+         SET status = 'rejected', response_json = ?, finished_at = ?
+         WHERE status = 'in_progress'`,
+      ).run(JSON.stringify(interruptedEnv), bootAt);
+
+      return seqRow.max_seq;
+    });
+
+    const onChainCorruption = (err: ChainCorruptionError) => {
+      accepting = false;
+      try {
+        withImmediateTransaction(db, () => {
+          recordOperationLog(db, {
+            at: now(),
+            callerKind: 'hub',
+            callerRef: 'hub',
+            operation: 'chain_verify',
+            target: `approval_record:${err.seq}`,
+            result: 'rejected',
+            rejectCategory: 'not_accepting',
+            detail: { condition: err.condition, seq: err.seq },
+          });
+        });
+      } catch {
+        // 記録失敗時も受付停止は維持する
+      }
+    };
+
+    let currentMcpUrl = options.mcpUrl ?? `http://127.0.0.1:${config.mcp_port}/mcp`;
+
+    const jobs = new JobCoordinator({
+      db,
+      config,
+      now,
+      rng,
+      launcher: options.launcher,
+      git: options.git,
+      workerRuntime: options.workerRuntime,
+      get mcpUrl() {
+        return currentMcpUrl;
+      },
+      hubHomeDir: options.hubHomeDir,
+      minAcceptTicketWorkSeq,
+      isAccepting: () => accepting,
+    });
+
+    const ctx: OperationContext = {
+      db,
+      config,
+      now,
+      git: options.git,
+      launcher: options.launcher,
+      jobs,
+      minAcceptTicketWorkSeq,
+      isAccepting: () => accepting,
+      onChainCorruption,
+    };
+
+    const stamps = new HubStampService({
+      db,
+      config,
+      now,
+      git: options.git,
+      jobs,
+      minAcceptTicketWorkSeq,
+      isAccepting: () => accepting,
+      onChainCorruption,
+    });
+
+    const startPeriodicTasks = () => {
+      if (closed || mergeTimer !== null) return;
+      mergeTimer = setInterval(() => {
+        void jobs.runMergeCheckOnce().catch(() => undefined);
+      }, 5000);
+      mergeTimer.unref();
+    };
+
+    const stopPeriodicTasks = () => {
+      if (mergeTimer !== null) {
+        clearInterval(mergeTimer);
+        mergeTimer = null;
+      }
+    };
+
+    if (options.startPeriodicMergeCheck) {
+      startPeriodicTasks();
+    }
+
+    return {
+      db,
+      config,
+      jobs,
+      stamps,
+      ctx,
+      minAcceptTicketWorkSeq,
+      isAccepting: () => accepting,
+      stopAccepting: () => {
+        accepting = false;
+      },
+      startPeriodicTasks,
+      stopPeriodicTasks,
+      createMcpServer: (resolveCaller) => createHubMcpServer(ctx, resolveCaller),
+      async startHttp(port = config.mcp_port): Promise<McpHttpServer> {
+        httpServer = await startMcpHttpServer({
+          port,
+          ctx,
+          orchestratorTokenHash: options.orchestratorTokenHash,
+        });
+        currentMcpUrl = httpServer.url;
+        return httpServer;
+      },
+      async close(): Promise<void> {
+        if (closed) return;
+        closed = true;
+        accepting = false;
+        stopPeriodicTasks();
+        await jobs.shutdown();
+        if (httpServer !== null) {
+          await httpServer.close();
+          httpServer = null;
+        }
+        db.close();
+      },
+    };
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+}
