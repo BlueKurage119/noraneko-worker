@@ -3,7 +3,6 @@ import { describe, it } from 'node:test';
 import {
   ApprovalScope,
   approvalScopeLabel,
-  CliKind,
   FirstScopeApprovalScope,
   Phase,
   PostKind,
@@ -50,8 +49,18 @@ describe('列挙と日本語対応表の検証（A-12）', () => {
     assert.equal(FirstScopeApprovalScope.parse('until_merge_declaration'), 'until_merge_declaration');
     assert.throws(() => FirstScopeApprovalScope.parse('until_build'));
 
-    assert.deepEqual(Object.keys(postKindsByRole).sort(), [...Role.options].sort());
-    assert.deepEqual(Object.keys(vendorByCli).sort(), [...CliKind.options].sort());
+    assert.deepEqual(postKindsByRole, {
+      orchestrator: ['order', 'question', 'answer'],
+      design: ['question', 'answer', 'delivery'],
+      build: ['question', 'answer', 'delivery'],
+      accept: ['question', 'answer', 'verdict'],
+    });
+    assert.deepEqual(vendorByCli, {
+      claude: 'anthropic',
+      codex: 'openai',
+      agy: 'google',
+      copilot: 'github',
+    });
     assert.deepEqual([...retryableWithSameKey], ['not_accepting', 'transient']);
   });
 });

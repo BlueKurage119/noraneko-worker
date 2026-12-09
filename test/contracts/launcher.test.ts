@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  CheckCommandInput,
   LauncherErr,
   LauncherOk,
   LauncherOperationName,
   LauncherRequest,
   LauncherResultSchema,
   LaunchFrame,
+  StartedFrame,
+  type WriteFileRequestInput,
 } from '../../src/contracts/launcher.ts';
+import type { LauncherPort } from '../../src/contracts/ports.ts';
 
 const VALID_COMMIT = '0123456789abcdef0123456789abcdef01234567';
 const VALID_HASH = 'a'.repeat(64);
@@ -111,12 +115,16 @@ describe('起動係 8操作の入出力（A-18）', () => {
       error: { code: 'path_not_allowed', message: '作業の根の外のパスは指定できません' },
     });
 
-    // write-file の mode を省略した場合は既定値 0o600 が入る（6.4）
-    const writeDefaultMode = LauncherRequest['write-file'].parse({
+    // write-file の mode を省略した入力が LauncherPort.writeFile の引数型に適合し、既定値 0o600 が入る（6.4・6.5）
+    const writeReqInput: WriteFileRequestInput = {
       target: { kind: 'launch_dir', launch_id: 1, rel_path: 'env.json' },
       content: '{}',
       git_exclude: false,
-    });
+    };
+    const _callWriteFile = (port: LauncherPort) => port.writeFile(writeReqInput);
+    assert.equal(typeof _callWriteFile, 'function');
+
+    const writeDefaultMode = LauncherRequest['write-file'].parse(writeReqInput);
     assert.equal(writeDefaultMode.mode, 0o600);
     const writeMode644 = LauncherRequest['write-file'].parse({
       target: { kind: 'launch_dir', launch_id: 1, rel_path: 'env.json' },
@@ -154,7 +162,7 @@ describe('起動係 8操作の入出力（A-18）', () => {
     );
   });
 
-  it('A-18: LaunchFrame の5種類すべてが通る', () => {
+  it('A-18: LaunchFrame の5種類すべてが通り、不正なフレームや argv を拒む', () => {
     const frames = [
       { type: 'started', pgid: 42, pg_started_at: 'Wed Dec 09 03:04:05 2026' },
       { type: 'stdout', data_b64: 'aGVsbG8=' },
@@ -165,5 +173,13 @@ describe('起動係 8操作の入出力（A-18）', () => {
     for (const frame of frames) {
       LaunchFrame.parse(frame);
     }
+
+    // StartedFrame.pg_started_at は空文字を拒む
+    assert.throws(() => StartedFrame.parse({ type: 'started', pgid: 42, pg_started_at: '' }));
+
+    // CheckCommandInput.argv は argv[0] のみ非空を要求し、引数の空文字は許す
+    CheckCommandInput.parse({ name: 'cmd', argv: ['node', '-e', ''], required: true, timeout_ms: 1000 });
+    assert.throws(() => CheckCommandInput.parse({ name: 'cmd', argv: [], required: true, timeout_ms: 1000 }));
+    assert.throws(() => CheckCommandInput.parse({ name: 'cmd', argv: ['', '-v'], required: true, timeout_ms: 1000 }));
   });
 });

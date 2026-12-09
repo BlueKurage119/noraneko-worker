@@ -5,6 +5,7 @@ import {
   AssigneeRow,
   CheckItemRow,
   CheckRunRow,
+  LaunchRow,
   LEDGER_DDL,
   OpenQuestionRow,
   RosterRow,
@@ -139,6 +140,22 @@ describe('台帳スキーマの検証（A-9・A-10・A-11）', () => {
            VALUES ('not_integer', NULL, NULL, 'design_approval', '{}', '{}', 'ui-session:0011223344556677', ?, ?, ?);`,
         ).run(now, '0'.repeat(64), 'a'.repeat(64));
       });
+
+      // operation_log.reject_category に定義外の値を入れると CHECK 制約で例外になり、NULL と正当な値は通る
+      assert.throws(() => {
+        db.prepare(
+          `INSERT INTO operation_log (at, caller_kind, caller_ref, operation, result, reject_category)
+           VALUES (?, 'hub', 'hub', 'launch', 'rejected', 'unknown_category');`,
+        ).run(now);
+      });
+      db.prepare(
+        `INSERT INTO operation_log (at, caller_kind, caller_ref, operation, result, reject_category)
+         VALUES (?, 'hub', 'hub', 'launch', 'accepted', NULL);`,
+      ).run(now);
+      db.prepare(
+        `INSERT INTO operation_log (at, caller_kind, caller_ref, operation, result, reject_category)
+         VALUES (?, 'hub', 'hub', 'launch', 'rejected', 'precondition');`,
+      ).run(now);
     } finally {
       db.close();
     }
@@ -308,6 +325,51 @@ describe('台帳スキーマの検証（A-9・A-10・A-11）', () => {
       };
       AssigneeRow.parse(validAssignee);
       assert.throws(() => AssigneeRow.parse({ ...validAssignee, available: 2 }));
+      assert.throws(() => AssigneeRow.parse({ ...validAssignee, vendor: 'unknown_vendor' }));
+
+      // assignees.vendor・launches.cli の CHECK 制約も不正な値を拒む
+      assert.throws(() => {
+        db.prepare(
+          `INSERT INTO assignees (slot_id, vendor, model, available, git_author_name, git_author_email, assigned_at)
+           VALUES (1, 'unknown_vendor', 'claude-opus', 1, 'Worker', 'worker@example.invalid', ?);`,
+        ).run(now);
+      });
+      db.prepare(
+        `INSERT INTO clones (id, slot_id, path, owner_user, base_commit, created_at)
+         VALUES (1, 1, 'work/clones/1', 'noraneko-worker', ?, ?);`,
+      ).run(commit, now);
+      assert.throws(() => {
+        db.prepare(
+          `INSERT INTO launches (assignee_id, ticket_id, slot_id, generation, token_hash, os_user, cli, args_json, home, path_env, clone_id, deadline_at, started_at)
+           VALUES (1, 1, 1, 1, ?, 'noraneko-worker', 'unknown_cli', '[]', 'work/worker-dir', '/usr/bin', 1, ?, ?);`,
+        ).run('b'.repeat(64), now, now);
+      });
+      const validLaunch = {
+        id: 1,
+        assignee_id: 1,
+        ticket_id: 1,
+        slot_id: 1,
+        generation: 1,
+        token_hash: 'b'.repeat(64),
+        os_user: 'noraneko-worker',
+        cli: 'claude',
+        args_json: '[]',
+        home: 'work/worker-dir',
+        path_env: '/usr/bin',
+        clone_id: 1,
+        start_commit: null,
+        pgid: null,
+        pg_started_at: null,
+        deadline_at: now,
+        started_at: now,
+        ended_at: null,
+        end_reason: null,
+        exit_code: null,
+        revoked_at: null,
+        revoke_reason: null,
+      };
+      LaunchRow.parse(validLaunch);
+      assert.throws(() => LaunchRow.parse({ ...validLaunch, cli: 'unknown_cli' }));
 
       const validQuestion = {
         id: 1,

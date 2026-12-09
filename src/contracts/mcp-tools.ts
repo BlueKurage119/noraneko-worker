@@ -51,6 +51,8 @@ export const RegisterShape = {
 };
 export const RegisterInput = z.object(RegisterShape).strict();
 export type RegisterInput = z.infer<typeof RegisterInput>;
+// .default(...) 適用前の入力型（available 省略を受け付ける呼び出し側用）
+export type RegisterInputRaw = z.input<typeof RegisterInput>;
 
 export const RegisterHubOutput = z
   .object({
@@ -284,6 +286,8 @@ export const GetBoardOrchestratorInput = z.discriminatedUnion('scope', [
     .strict(),
 ]);
 export type GetBoardOrchestratorInput = z.infer<typeof GetBoardOrchestratorInput>;
+// .default(...) 適用前の入力型（limit 省略を受け付ける呼び出し側用）
+export type GetBoardOrchestratorInputRaw = z.input<typeof GetBoardOrchestratorInput>;
 
 export const GetBoardAssigneeInput = z.discriminatedUnion('scope', [
   z
@@ -302,9 +306,8 @@ export const GetBoardAssigneeInput = z.discriminatedUnion('scope', [
     .strict(),
 ]);
 export type GetBoardAssigneeInput = z.infer<typeof GetBoardAssigneeInput>;
-
-export const GetBoardInput = z.union([GetBoardOrchestratorInput, GetBoardAssigneeInput]);
-export type GetBoardInput = z.infer<typeof GetBoardInput>;
+// .default(...) 適用前の入力型（limit 省略を受け付ける呼び出し側用）
+export type GetBoardAssigneeInputRaw = z.input<typeof GetBoardAssigneeInput>;
 
 // SDK への一覧登録用（平たい形。5.6）
 export const GetBoardShape = {
@@ -401,20 +404,41 @@ export const DeclareMergeableHubOutput = z
   .strict();
 export type DeclareMergeableHubOutput = z.infer<typeof DeclareMergeableHubOutput>;
 
+// Issue 2 が tools/list 用の JSON Schema を z.toJSONSchema(z.object(tool.shape).strict(), MCP_JSON_SCHEMA_OPTIONS) で生成する際は、
+// .default(...) が付いた項目（register.available・get_board.limit）が required に入らないよう、必ずこのオプションを使うこと。
+export const MCP_JSON_SCHEMA_OPTIONS = { io: 'input' } as const;
+
 // MCP ツール定義の一覧（Issue 2 はここから低水準の Server に登録する）
-export interface McpToolDefinition {
-  readonly name: ToolName;
+export interface CommonMcpToolDefinition {
+  readonly name: Exclude<ToolName, 'get_board'>;
   readonly roles: readonly Role[];
   readonly shape: z.ZodRawShape;
+  readonly inputKind: 'common';
   readonly input: z.ZodTypeAny;
   readonly hubOutput: z.ZodTypeAny;
 }
+
+// get_board は呼出し元の役割で検証スキーマを切り替える（5.5）
+export interface GetBoardMcpToolDefinition {
+  readonly name: 'get_board';
+  readonly roles: readonly Role[];
+  readonly shape: z.ZodRawShape;
+  readonly inputKind: 'by_role';
+  readonly inputsByRole: {
+    readonly orchestrator: typeof GetBoardOrchestratorInput;
+    readonly assignee: typeof GetBoardAssigneeInput;
+  };
+  readonly hubOutput: z.ZodTypeAny;
+}
+
+export type McpToolDefinition = CommonMcpToolDefinition | GetBoardMcpToolDefinition;
 
 export const mcpTools: readonly McpToolDefinition[] = [
   {
     name: 'register',
     roles: toolRoles.register,
     shape: RegisterShape,
+    inputKind: 'common',
     input: RegisterInput,
     hubOutput: RegisterHubOutput,
   },
@@ -422,6 +446,7 @@ export const mcpTools: readonly McpToolDefinition[] = [
     name: 'post_contract',
     roles: toolRoles.post_contract,
     shape: PostContractShape,
+    inputKind: 'common',
     input: PostContractInput,
     hubOutput: PostContractHubOutput,
   },
@@ -429,6 +454,7 @@ export const mcpTools: readonly McpToolDefinition[] = [
     name: 'propose_roster',
     roles: toolRoles.propose_roster,
     shape: ProposeRosterShape,
+    inputKind: 'common',
     input: ProposeRosterInput,
     hubOutput: ProposeRosterHubOutput,
   },
@@ -436,6 +462,7 @@ export const mcpTools: readonly McpToolDefinition[] = [
     name: 'claim_contract',
     roles: toolRoles.claim_contract,
     shape: ClaimContractShape,
+    inputKind: 'common',
     input: ClaimContractInput,
     hubOutput: ClaimContractHubOutput,
   },
@@ -443,6 +470,7 @@ export const mcpTools: readonly McpToolDefinition[] = [
     name: 'submit_deliverable',
     roles: toolRoles.submit_deliverable,
     shape: SubmitDeliverableShape,
+    inputKind: 'common',
     input: SubmitDeliverableInput,
     hubOutput: SubmitDeliverableHubOutput,
   },
@@ -450,6 +478,7 @@ export const mcpTools: readonly McpToolDefinition[] = [
     name: 'submit_verdict',
     roles: toolRoles.submit_verdict,
     shape: SubmitVerdictShape,
+    inputKind: 'common',
     input: SubmitVerdictInput,
     hubOutput: SubmitVerdictHubOutput,
   },
@@ -457,6 +486,7 @@ export const mcpTools: readonly McpToolDefinition[] = [
     name: 'decide_return',
     roles: toolRoles.decide_return,
     shape: DecideReturnShape,
+    inputKind: 'common',
     input: DecideReturnInput,
     hubOutput: DecideReturnHubOutput,
   },
@@ -464,6 +494,7 @@ export const mcpTools: readonly McpToolDefinition[] = [
     name: 'post_message',
     roles: toolRoles.post_message,
     shape: PostMessageShape,
+    inputKind: 'common',
     input: PostMessageInput,
     hubOutput: PostMessageHubOutput,
   },
@@ -471,13 +502,18 @@ export const mcpTools: readonly McpToolDefinition[] = [
     name: 'get_board',
     roles: toolRoles.get_board,
     shape: GetBoardShape,
-    input: GetBoardInput,
+    inputKind: 'by_role',
+    inputsByRole: {
+      orchestrator: GetBoardOrchestratorInput,
+      assignee: GetBoardAssigneeInput,
+    },
     hubOutput: GetBoardHubOutput,
   },
   {
     name: 'submit_approval_request',
     roles: toolRoles.submit_approval_request,
     shape: SubmitApprovalRequestShape,
+    inputKind: 'common',
     input: SubmitApprovalRequestInput,
     hubOutput: SubmitApprovalRequestHubOutput,
   },
@@ -485,6 +521,7 @@ export const mcpTools: readonly McpToolDefinition[] = [
     name: 'declare_mergeable',
     roles: toolRoles.declare_mergeable,
     shape: DeclareMergeableShape,
+    inputKind: 'common',
     input: DeclareMergeableInput,
     hubOutput: DeclareMergeableHubOutput,
   },

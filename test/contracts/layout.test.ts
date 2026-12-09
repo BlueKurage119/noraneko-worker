@@ -61,19 +61,29 @@ describe('フォルダの構成と依存の向き（A-7・A-8）', () => {
 
   it('A-8: src/contracts/*.ts は zod と同一フォルダの .ts だけを import/export する', () => {
     const contractFiles = EXPECTED_SRC_FILES.filter((f) => f.startsWith('src/contracts/'));
-    // 複数行の import / export ... from を含めて指定子を抽出する
-    const specifierPattern = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+    // 複数行の import / export ... from と動的 import(...) を含めて指定子を抽出する
+    const staticSpecifierPattern = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+    const dynamicImportPattern = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+    const extractSpecifiers = (source: string): string[] => {
+      const specs: string[] = [];
+      for (const pattern of [staticSpecifierPattern, dynamicImportPattern]) {
+        for (const match of source.matchAll(pattern)) {
+          const spec = match[1];
+          if (spec !== undefined) {
+            specs.push(spec);
+          }
+        }
+      }
+      return specs;
+    };
     const isAllowedSpecifier = (spec: string): boolean => spec === 'zod' || /^\.\/[^/]+\.ts$/.test(spec);
+
+    // 動的 import(...) も検出できることを確かめる
+    assert.deepEqual(extractSpecifiers("const fs = await import('node:fs');"), ['node:fs']);
 
     for (const file of contractFiles) {
       const content = readFileSync(path.resolve(file), 'utf8');
-      const specifiers: string[] = [];
-      for (const match of content.matchAll(specifierPattern)) {
-        const spec = match[1];
-        if (spec !== undefined) {
-          specifiers.push(spec);
-        }
-      }
+      const specifiers = extractSpecifiers(content);
       const disallowed = specifiers.filter((spec) => !isAllowedSpecifier(spec));
       assert.deepEqual(
         disallowed,

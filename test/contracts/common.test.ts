@@ -4,6 +4,8 @@ import {
   Commit,
   DAMM_TABLE,
   HubConfig,
+  HubConfigCheckCommand,
+  type HubConfigInput,
   IdempotencyKey,
   IsoTime,
   Sha256Hex,
@@ -61,11 +63,23 @@ describe('作業番号の形と Damm の表（A-20）', () => {
 
     IsoTime.parse('2026-12-09T03:04:05.678Z');
     assert.throws(() => IsoTime.parse('2026-12-09T03:04:05Z'));
+    // 存在しない日付（繰り上げ）を拒む
+    assert.throws(() => IsoTime.parse('2026-02-31T00:00:00.000Z'));
+    assert.throws(() => IsoTime.parse('2026-04-31T00:00:00.000Z'));
 
     Sha256Hex.parse('a'.repeat(64));
     assert.throws(() => Sha256Hex.parse('a'.repeat(63)));
 
-    const config = HubConfig.parse({
+    // argv は先頭要素のみ非空を要求し、引数への空文字は許す
+    HubConfigCheckCommand.parse({ name: 'empty-arg', argv: ['node', '-e', ''], required: true, timeout_ms: 1000 });
+    assert.throws(() =>
+      HubConfigCheckCommand.parse({ name: 'empty-argv', argv: [], required: true, timeout_ms: 1000 }),
+    );
+    assert.throws(() =>
+      HubConfigCheckCommand.parse({ name: 'empty-cmd', argv: ['', '-v'], required: true, timeout_ms: 1000 }),
+    );
+
+    const configInput: HubConfigInput = {
       launcher_command: '/usr/local/bin/noraneko-launcher',
       launch_timeout_ms: 600000,
       model_table: [{ cli: 'claude', model: 'claude-opus', model_vendor: 'anthropic' }],
@@ -78,7 +92,8 @@ describe('作業番号の形と Damm の表（A-20）', () => {
           checks: [{ name: 'check', argv: ['npm', 'run', 'check'], required: true, timeout_ms: 60000 }],
         },
       ],
-    });
+    };
+    const config = HubConfig.parse(configInput);
     assert.equal(config.mcp_port, 47100);
     assert.equal(config.ui_port, 47101);
     assert.equal(config.worker_user, 'noraneko-worker');

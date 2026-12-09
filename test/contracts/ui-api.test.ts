@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { RejectCategory } from '../../src/contracts/rejection.ts';
+import type { StampService } from '../../src/contracts/ports.ts';
 import {
   BoardOutput,
+  BoardQuery,
   DesignApprovalInput,
   DesignApprovalOutput,
   LoginInput,
@@ -10,6 +11,7 @@ import {
   rejectCategoryHttpStatus,
   TicketDetailOutput,
   TicketListOutput,
+  TicketListQuery,
   uiApiEndpoints,
 } from '../../src/contracts/ui-api.ts';
 
@@ -38,7 +40,22 @@ describe('判子の API（A-19）', () => {
         'GET /api/tickets/:work_no/board',
       ],
     );
-    assert.deepEqual(Object.keys(rejectCategoryHttpStatus).sort(), [...RejectCategory.options].sort());
+    assert.deepEqual(rejectCategoryHttpStatus, {
+      unauthenticated: 401,
+      revoked: 403,
+      pin_mismatch: 401,
+      idempotency_conflict: 409,
+      forbidden: 403,
+      state_mismatch: 409,
+      target_mismatch: 409,
+      precondition: 409,
+      independence: 409,
+      limit: 429,
+      invalid_input: 400,
+      secret_detected: 409,
+      not_accepting: 503,
+      transient: 503,
+    });
   });
 
   it('A-19: DesignApprovalInput の承認・差し戻しと拒否条件を検証する', () => {
@@ -72,6 +89,19 @@ describe('判子の API（A-19）', () => {
         answers: [],
         post_build_review: false,
         approval_scope: 'until_build',
+      }),
+    );
+
+    // 最初の範囲の固定条件に反する post_build_review: true は拒む
+    assert.throws(() =>
+      DesignApprovalInput.parse({
+        decision: 'approve',
+        idempotency_key: VALID_IDEM,
+        work_no: VALID_WORK_NO,
+        shown_target: SHOWN_TARGET,
+        answers: [],
+        post_build_review: true,
+        approval_scope: 'until_merge_declaration',
       }),
     );
 
@@ -181,5 +211,19 @@ describe('判子の API（A-19）', () => {
       ],
       next_after_post_id: null,
     });
+
+    // クエリスキーマと exactOptionalPropertyTypes 下での StampService 呼び出し互換性
+    TicketListQuery.parse({});
+    TicketListQuery.parse({ project: 'noraneko' });
+    assert.throws(() => TicketListQuery.parse({ project: '' }));
+    BoardQuery.parse({});
+    BoardQuery.parse({ after_post_id: 0, limit: 100 });
+    assert.throws(() => BoardQuery.parse({ limit: 0 }));
+
+    const _callStampService = (svc: StampService, project: string | undefined, limit: number | undefined) => {
+      void svc.listTickets({ project });
+      void svc.getBoard(VALID_WORK_NO, { after_post_id: undefined, limit });
+    };
+    assert.equal(typeof _callStampService, 'function');
   });
 });

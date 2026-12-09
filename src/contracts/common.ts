@@ -21,7 +21,10 @@ export type Summary = z.infer<typeof Summary>;
 export const IsoTime = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
-  .refine((s) => !Number.isNaN(Date.parse(s)), '有効な時刻ではありません');
+  .refine((s) => {
+    const ms = Date.parse(s);
+    return !Number.isNaN(ms) && new Date(ms).toISOString() === s;
+  }, '有効な時刻ではありません');
 export type IsoTime = z.infer<typeof IsoTime>;
 
 // SHA-256 の16進文字列（小文字64文字。DD-27）
@@ -65,7 +68,7 @@ export type HubConfigModelEntry = z.infer<typeof HubConfigModelEntry>;
 export const HubConfigCheckCommand = z
   .object({
     name: z.string().min(1),
-    argv: z.array(z.string().min(1)).min(1),
+    argv: z.tuple([z.string().min(1)]).rest(z.string()),
     required: z.boolean(),
     timeout_ms: z.number().int().positive(),
   })
@@ -101,6 +104,8 @@ export const HubConfig = z
   })
   .strict();
 export type HubConfig = z.infer<typeof HubConfig>;
+// .default(...) 適用前の入力型（設定構築・テストフィクスチャ用）
+export type HubConfigInput = z.input<typeof HubConfig>;
 
 // Git の作成者・コミッター情報
 export const GitAuthor = z

@@ -22,6 +22,21 @@ export const LogoutOutput = z.object({}).strict();
 export type LogoutOutput = z.infer<typeof LogoutOutput>;
 
 // チケット一覧と詳細（7.3）
+export const TicketListQuery = z
+  .object({
+    project: z.string().min(1).optional(),
+  })
+  .strict();
+export type TicketListQuery = z.infer<typeof TicketListQuery>;
+
+export const BoardQuery = z
+  .object({
+    after_post_id: z.number().int().nonnegative().optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+  })
+  .strict();
+export type BoardQuery = z.infer<typeof BoardQuery>;
+
 export const TicketSummaryView = z
   .object({
     work_no: WorkNo,

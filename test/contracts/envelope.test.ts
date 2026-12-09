@@ -6,17 +6,25 @@ import { type Envelope, makeEnvelope } from '../../src/contracts/envelope.ts';
 const DummyHub = z.object({ ok: z.boolean() }).strict();
 const DummyEnvelope = makeEnvelope(DummyHub);
 
-// 型レベルの検証: makeEnvelope の推論型が Envelope<T> と互換であること
+// 型レベルの検証: makeEnvelope の推論型が Envelope<T> と双方向に互換であり、outcome で絞り込めること
 type InferredDummy = z.infer<typeof DummyEnvelope>;
-const _typeCheck: InferredDummy = {
-  outcome: 'accepted',
-  hub: { ok: true },
-  external: [],
-} satisfies Envelope<{ ok: boolean }>;
+const _toEnvelope = (v: InferredDummy): Envelope<{ ok: boolean }> => v;
+const _fromEnvelope = (v: Envelope<{ ok: boolean }>): InferredDummy => v;
+const _narrowHub = (v: Envelope<{ ok: boolean }>): boolean | undefined => {
+  if (v.outcome === 'accepted' || v.outcome === 'unchanged') {
+    return v.hub.ok;
+  }
+  return undefined;
+};
 
 describe('応答の3部分の形（A-17）', () => {
   it('A-17: 成立・変化なし・処理中・拒否の整合性を検証する', () => {
-    assert.ok(_typeCheck);
+    const sample: Envelope<{ ok: boolean }> = {
+      outcome: 'accepted',
+      hub: { ok: true },
+      external: [],
+    };
+    assert.equal(_narrowHub(_toEnvelope(_fromEnvelope(sample))), true);
 
     // accepted 正常系（external 省略時は [] になる）
     const accepted = DummyEnvelope.parse({
@@ -63,6 +71,19 @@ describe('応答の3部分の形（A-17）', () => {
       }),
     );
 
+    // rejected で hub が混入している
+    assert.throws(() =>
+      DummyEnvelope.parse({
+        outcome: 'rejected',
+        hub: { ok: true },
+        rejection: {
+          category: 'forbidden',
+          condition: 'PR-C03',
+          message: '権限がありません',
+        },
+      }),
+    );
+
     // accepted で rejection がある
     assert.throws(() =>
       DummyEnvelope.parse({
@@ -80,6 +101,24 @@ describe('応答の3部分の形（A-17）', () => {
     assert.throws(() =>
       DummyEnvelope.parse({
         outcome: 'accepted',
+      }),
+    );
+
+    // unchanged で hub がない・rejection が混入している
+    assert.throws(() =>
+      DummyEnvelope.parse({
+        outcome: 'unchanged',
+      }),
+    );
+    assert.throws(() =>
+      DummyEnvelope.parse({
+        outcome: 'unchanged',
+        hub: { ok: true },
+        rejection: {
+          category: 'forbidden',
+          condition: 'PR-C03',
+          message: '権限がありません',
+        },
       }),
     );
 

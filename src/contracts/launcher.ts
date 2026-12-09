@@ -69,7 +69,7 @@ export const StartedFrame = z
   .object({
     type: z.literal('started'),
     pgid: z.number().int().positive(),
-    pg_started_at: z.string(),
+    pg_started_at: z.string().min(1),
   })
   .strict();
 export type StartedFrame = z.infer<typeof StartedFrame>;
@@ -163,6 +163,8 @@ export const WriteFileRequest = z
   })
   .strict();
 export type WriteFileRequest = z.infer<typeof WriteFileRequest>;
+// .default(...) 適用前の入力型（mode 省略を受け付ける呼び出し側用）
+export type WriteFileRequestInput = z.input<typeof WriteFileRequest>;
 
 export const WriteFileResult = z
   .object({
@@ -242,7 +244,7 @@ export type MakeDeliveryCommitResult = z.infer<typeof MakeDeliveryCommitResult>;
 export const CheckCommandInput = z
   .object({
     name: z.string().min(1),
-    argv: z.array(z.string().min(1)).min(1),
+    argv: z.tuple([z.string().min(1)]).rest(z.string()),
     required: z.boolean(),
     timeout_ms: z.number().int().positive(),
   })

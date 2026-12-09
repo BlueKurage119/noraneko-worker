@@ -17,16 +17,18 @@ import type {
   RunChecksResult,
   VerifyInstructionsRequest,
   VerifyInstructionsResult,
-  WriteFileRequest,
+  WriteFileRequestInput,
   WriteFileResult,
 } from './launcher.ts';
 import type {
   BoardOutput,
+  BoardQuery,
   DesignApprovalInput,
   DesignApprovalOutput,
   PendingStampsOutput,
   TicketDetailOutput,
   TicketListOutput,
+  TicketListQuery,
 } from './ui-api.ts';
 
 // 起動係の操作結果（6.5）
@@ -35,7 +37,7 @@ export type LauncherResult<R> = { ok: true; result: R } | { ok: false; error: La
 // ハブ側の起動係呼び出し口（Issue 3 が src/hubgit/ に実装する）
 export interface LauncherPort {
   createClone(req: CreateCloneRequest): Promise<LauncherResult<CreateCloneResult>>;
-  writeFile(req: WriteFileRequest): Promise<LauncherResult<WriteFileResult>>;
+  writeFile(req: WriteFileRequestInput): Promise<LauncherResult<WriteFileResult>>;
   launchCli(req: LaunchCliRequest, onFrame: (f: LaunchFrame) => void): Promise<LauncherResult<{ exit: ExitFrame }>>;
   cloneStatus(req: CloneStatusRequest): Promise<LauncherResult<CloneStatusResult>>;
   makeDeliveryCommit(req: MakeDeliveryCommitRequest): Promise<LauncherResult<MakeDeliveryCommitResult>>;
@@ -101,12 +103,12 @@ export interface HubGitPort {
 
 // 判子の画面からハブを呼ぶ接ぎ口（7.5。Issue 2 が実装する）
 export interface StampService {
-  listTickets(q: { project?: string }): Promise<Envelope<TicketListOutput>>;
+  listTickets(q: TicketListQuery): Promise<Envelope<TicketListOutput>>;
   getTicket(workNo: WorkNo): Promise<Envelope<TicketDetailOutput>>;
   listPendingStamps(): Promise<Envelope<PendingStampsOutput>>;
   submitDesignApproval(
     input: DesignApprovalInput,
     session: { session_ref: string },
   ): Promise<Envelope<DesignApprovalOutput>>;
-  getBoard(workNo: WorkNo, q: { after_post_id?: number; limit?: number }): Promise<Envelope<BoardOutput>>;
+  getBoard(workNo: WorkNo, q: BoardQuery): Promise<Envelope<BoardOutput>>;
 }
