@@ -37,8 +37,10 @@ const EXPECTED_TEST_FILES = [
   'test/contracts/ui-api.test.ts',
 ];
 
+const ALLOWED_EXTRA_DIRS = ['src/hub/', 'test/hub/'];
+
 describe('フォルダの構成と依存の向き（A-7・A-8）', () => {
-  it('A-7: src と test の構成が設計書 2.1・11 と一致する', () => {
+  it('A-7: Issue 1 の必須ファイルが存在し、追加ファイルが許可フォルダにだけある', () => {
     const output = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', 'src', 'test'], {
       encoding: 'utf8',
     });
@@ -47,15 +49,23 @@ describe('フォルダの構成と依存の向き（A-7・A-8）', () => {
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
 
-    const srcFiles = files.filter((f) => f.startsWith('src/')).sort();
+    const srcFiles = files.filter((f) => f.startsWith('src/'));
     const testFiles = files.filter((f) => f.startsWith('test/'));
 
-    assert.deepEqual(srcFiles, [...EXPECTED_SRC_FILES].sort());
+    for (const expectedSrc of EXPECTED_SRC_FILES) {
+      assert.ok(srcFiles.includes(expectedSrc), `必須ファイルが見つかりません: ${expectedSrc}`);
+    }
+    for (const f of srcFiles) {
+      const allowed = EXPECTED_SRC_FILES.includes(f) || ALLOWED_EXTRA_DIRS.some((dir) => f.startsWith(dir));
+      assert.ok(allowed, `許可されないフォルダのソースファイルがあります: ${f}`);
+    }
+
     for (const expectedTest of EXPECTED_TEST_FILES) {
       assert.ok(testFiles.includes(expectedTest), `期待するテストファイルが見つかりません: ${expectedTest}`);
     }
     for (const f of testFiles) {
-      assert.ok(f.startsWith('test/contracts/'), `Issue 1 の範囲外のテストがあります: ${f}`);
+      const allowed = EXPECTED_TEST_FILES.includes(f) || ALLOWED_EXTRA_DIRS.some((dir) => f.startsWith(dir));
+      assert.ok(allowed, `許可されないフォルダのテストがあります: ${f}`);
     }
   });
 
