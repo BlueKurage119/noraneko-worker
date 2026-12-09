@@ -34,6 +34,7 @@ export type StartUiFn = (params: {
 
 export interface StartMainOptions {
   launcher?: LauncherPort;
+  createLauncherPort?: typeof createLauncherPort;
   git?: HubGitPort;
   workerRuntime?: WorkerRuntime;
   startUi?: StartUiFn;
@@ -46,7 +47,9 @@ export interface StartMainOptions {
 export interface MainHandle {
   readonly hub: HubInstance;
   readonly mcpUrl: string;
+  readonly mcpHost: string;
   readonly mcpPort: number;
+  readonly uiHost: string | undefined;
   readonly hubHomeDir: string;
   close(): Promise<void>;
 }
@@ -233,11 +236,14 @@ export function buildWorkerArgs(params: {
   return agyArgs;
 }
 
-function createDefaultLauncher(config: HubConfig): LauncherPort {
+function createDefaultLauncher(
+  config: HubConfig,
+  buildLauncherPort: typeof createLauncherPort = createLauncherPort,
+): LauncherPort {
   if (!path.isAbsolute(config.launcher_command) || config.launcher_command.includes('\0')) {
     throw new Error('launcher_command は NUL を含まない絶対パスで指定してください');
   }
-  return createLauncherPort({
+  return buildLauncherPort({
     executable: SYSTEM_SUDO_PATH,
     fixedArgs: ['-n', '-u', config.worker_user, '--', config.launcher_command],
   });
@@ -381,7 +387,7 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
       workRootReal = resolveWorkRootReal(workerRuntimeCfg.work_root);
     }
 
-    const launcher = options.launcher ?? createDefaultLauncher(parsedConfig);
+    const launcher = options.launcher ?? createDefaultLauncher(parsedConfig, options.createLauncherPort);
 
     let git: HubGitPort;
     let resolvedProjects: HubConfig['projects'];
@@ -472,6 +478,7 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
       }
 
       const httpServer = await hub.startHttp(resolvedConfig.mcp_port);
+      let uiHost: string | undefined;
 
       const startUiFn: StartUiFn =
         options.startUi ??
@@ -481,6 +488,7 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
             passphrase: uiPassphrase,
             stampService: stamps,
           });
+          uiHost = uiHandle.host;
           return async () => {
             await uiHandle.close();
           };
@@ -499,7 +507,9 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
       return {
         hub,
         mcpUrl: httpServer.url,
+        mcpHost: httpServer.host,
         mcpPort: httpServer.port,
+        uiHost,
         hubHomeDir,
         close: closeAll,
       };

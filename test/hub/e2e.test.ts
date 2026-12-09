@@ -409,6 +409,88 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       } finally {
         await handle.close();
       }
+
+      // 5. 注入しない経路（options.launcher 未指定）で既定の起動係ポート配線を実プロセスの代役で観測する
+      const hubHomeDefault = path.join(tmpRoot, 'hub-home-default');
+      mkdirSync(hubHomeDefault, { mode: 0o700 });
+      chmodSync(hubHomeDefault, 0o700);
+      const fakeSudoPath = path.join(tmpRoot, 'fake-sudo.mjs');
+      const fakeSudoRecordPath = path.join(tmpRoot, 'fake-sudo-record.json');
+      writeFileSync(
+        fakeSudoPath,
+        [
+          '#!/' + 'usr/bin/env node',
+          'import { readFileSync, writeFileSync } from "node:fs";',
+          `const recordPath = ${JSON.stringify(fakeSudoRecordPath)};`,
+          'const stdinText = readFileSync(0, "utf8");',
+          'writeFileSync(recordPath, JSON.stringify({ argv: process.argv.slice(2), stdin: stdinText }), "utf8");',
+          'process.stdout.write(JSON.stringify({ ok: true, result: { head: "0000000000000000000000000000000000000000", branch: "main", dirty_tracked: false } }) + "\\n");',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+      chmodSync(fakeSudoPath, 0o755);
+
+      const mcpPort3 = await allocateFreePort();
+      const uiPort3 = await allocateFreePort();
+      const defaultLauncherCfg: HubConfigInput = {
+        ...makeTestConfig({
+          mcp_port: mcpPort3,
+          ui_port: uiPort3,
+          worker_user: 'noraneko-worker',
+          launcher_command: '/opt/noraneko-launcher/launcher-wrapper',
+          projects: [
+            {
+              name: 'proj-a',
+              repo_path: repoA,
+              default_base_branch: 'main',
+              supervisor_git: { name: 'Supervisor A', email: 'sup-a@example.invalid' },
+              checks: [],
+            },
+          ],
+        }),
+        worker_runtime: wr,
+      };
+      const defaultConfigPath = path.join(hubHomeDefault, 'hub-config.json');
+      writeFileSync(defaultConfigPath, JSON.stringify(defaultLauncherCfg), { mode: 0o600 });
+      chmodSync(defaultConfigPath, 0o600);
+
+      const observedLauncherPortOpts: Array<{ executable: string; fixedArgs: readonly string[] }> = [];
+      const defaultHandle = await startMain({
+        env: { ...process.env, NORANEKO_HOME_DIR: hubHomeDefault },
+        createLauncherPort: (opts) => {
+          observedLauncherPortOpts.push(opts);
+          return createLauncherPort({ executable: fakeSudoPath, fixedArgs: opts.fixedArgs });
+        },
+        startUi: async () => async () => undefined,
+        startPeriodicMergeCheck: false,
+      });
+      try {
+        const cloneReq = { clone_path: path.join(workRoot, 'clones', 'NRK-0000014', '1') };
+        const statusRes = await defaultHandle.hub.ctx.launcher.cloneStatus(cloneReq);
+        assert.equal(statusRes.ok, true);
+        assert.equal(observedLauncherPortOpts.length, 1);
+        assert.equal(observedLauncherPortOpts[0]?.executable, '/usr/bin/sudo');
+        assert.deepEqual(observedLauncherPortOpts[0]?.fixedArgs, [
+          '-n',
+          '-u',
+          'noraneko-worker',
+          '--',
+          '/opt/noraneko-launcher/launcher-wrapper',
+        ]);
+
+        const recorded = JSON.parse(readFileSync(fakeSudoRecordPath, 'utf8')) as { argv: string[]; stdin: string };
+        assert.deepEqual(recorded.argv, [
+          '-n',
+          '-u',
+          'noraneko-worker',
+          '--',
+          '/opt/noraneko-launcher/launcher-wrapper',
+          'clone-status',
+        ]);
+        assert.deepEqual(JSON.parse(recorded.stdin), cloneReq);
+      } finally {
+        await defaultHandle.close();
+      }
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -585,10 +667,15 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       const baseLauncher = new FakeLauncherPort(baseGit);
       const events: Array<{ op: string; data: unknown }> = [];
       let failMcpWrite = false;
+      let failLaunchCli = false;
+      let throwOnWrite = false;
 
       const spyLauncher = wrapLauncher(baseLauncher, {
         async writeFile(req) {
           events.push({ op: 'writeFile', data: req });
+          if (throwOnWrite && req.target.rel_path !== 'brief.json') {
+            throw new Error(`writeFile 例外テスト (${req.target.rel_path})`);
+          }
           if (failMcpWrite && req.target.rel_path !== 'brief.json') {
             return { ok: false, error: { code: 'path_not_allowed', message: '書き込み拒否テスト' } };
           }
@@ -596,11 +683,21 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
         },
         async launchCli(req, onFrame) {
           events.push({ op: 'launchCli', data: req });
+          if (failLaunchCli) {
+            return { ok: false, error: { code: 'internal', message: `launchCli 失敗テスト (${req.cli})` } };
+          }
           return await baseLauncher.launchCli(req, onFrame);
         },
       });
 
-      const fixedRng = (size: number) => Buffer.from(fixedSecret.padEnd(size, '0').slice(0, size), 'utf8');
+      let rngCounter = 0;
+      const issuedTokens: string[] = [];
+      const fixedRng = (size: number) => {
+        const suffix = `-${++rngCounter}-`;
+        const buf = Buffer.from((fixedSecret + suffix).padEnd(size, '0').slice(0, size), 'utf8');
+        issuedTokens.push(buf.toString('base64url'));
+        return buf;
+      };
       const clock = new FakeClock();
       const orchToken = 'orch-a03';
       const config = makeTestConfig({
@@ -663,8 +760,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
         assert.equal(codexReq.cli, 'codex');
         assert.equal(codexReq.args.includes('--model'), false);
         assert.equal(codexReq.env.NORANEKO_MCP_URL, 'http://127.0.0.1:47100/mcp');
-        const expectedTokenHex = fixedRng(32).toString('base64url');
-        assert.equal(codexReq.env.NORANEKO_MCP_TOKEN, expectedTokenHex);
+        assert.ok(codexReq.env.NORANEKO_MCP_TOKEN.length > 0);
 
         // 設計の register / claim / submit_deliverable で承認待ちへ進める
         const designLaunchRec = baseLauncher.launched.find((l) => l.cli === 'codex');
@@ -771,15 +867,197 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
         const agyMcpJson = JSON.parse(agyMcpWrite.content) as {
           mcpServers: { hub: { serverUrl: string; headers: { Authorization: string } } };
         };
+        const agyLaunchEv = events.find((e) => e.op === 'launchCli');
+        assert.ok(agyLaunchEv !== undefined);
+        const agyReq = agyLaunchEv.data as Parameters<LauncherPort['launchCli']>[0];
         assert.equal(agyMcpJson.mcpServers.hub.serverUrl, 'http://127.0.0.1:47100/mcp');
-        assert.equal(agyMcpJson.mcpServers.hub.headers.Authorization, `Bearer ${expectedTokenHex}`);
+        assert.equal(agyMcpJson.mcpServers.hub.headers.Authorization, `Bearer ${agyReq.env.NORANEKO_MCP_TOKEN}`);
 
         // トークンが args_json・brief・operation_log に含まれないこと
         const allArgsText = JSON.stringify(hub.db.prepare('SELECT args_json FROM launches').all());
         const allOpLogsText = JSON.stringify(hub.db.prepare('SELECT detail FROM operation_log').all());
-        assert.equal(allArgsText.includes(expectedTokenHex), false);
-        assert.equal(agyBriefWrite.content.includes(expectedTokenHex), false);
-        assert.equal(allOpLogsText.includes(expectedTokenHex), false);
+        for (const tok of issuedTokens) {
+          assert.equal(allArgsText.includes(tok), false);
+          assert.equal(agyBriefWrite.content.includes(tok), false);
+          assert.equal(allOpLogsText.includes(tok), false);
+        }
+
+        // AGY（製造）を納品まで進めて Copilot（検収）を起動し、copilot-mcp.json の内容・0600・書出し順を検証
+        const buildLaunchRec = baseLauncher.launched.find((l) => l.cli === 'agy');
+        assert.ok(buildLaunchRec !== undefined);
+        const buildConn = await connectInMemoryMcp(hub, buildLaunchRec.token, 'build');
+        assert.equal(
+          (await callMcpTool(buildConn.client, 'register', { display_name: '製造', tags: [] })).outcome,
+          'accepted',
+        );
+        assert.equal(
+          (await callMcpTool(buildConn.client, 'claim_contract', { idempotency_key: 'a03_clm_b' })).outcome,
+          'accepted',
+        );
+        const buildStartCommit = (
+          hub.db.prepare('SELECT start_commit FROM launches WHERE id = ?').get(buildLaunchRec.launchId) as {
+            start_commit: string;
+          }
+        ).start_commit;
+        baseGit.files.set(`${buildStartCommit.slice(0, 39)}a:src/app.ts`, 'export const v = 1;\n');
+        events.length = 0;
+        const delivBuildA03 = await callMcpTool<{ delivery_commit: string }>(buildConn.client, 'submit_deliverable', {
+          idempotency_key: 'a03_deliv_b',
+          target_commit: buildStartCommit,
+          report: {
+            summary: '製造完了',
+            refs: [],
+            verification_done: ['確認'],
+            not_verified: [],
+            subagents_used: false,
+          },
+        });
+        assert.equal(delivBuildA03.outcome, 'accepted', JSON.stringify(delivBuildA03));
+        await buildConn.close();
+        await hub.jobs.drainJobs();
+
+        const copilotWriteIdxs = events.map((e, i) => (e.op === 'writeFile' ? i : -1)).filter((i) => i >= 0);
+        const copilotLaunchIdx = events.findIndex((e) => e.op === 'launchCli');
+        assert.equal(copilotWriteIdxs.length, 2);
+        const copilotWrite0 = copilotWriteIdxs[0] ?? -1;
+        const copilotWrite1 = copilotWriteIdxs[1] ?? -1;
+        assert.ok(copilotLaunchIdx > copilotWrite1 && copilotWrite0 >= 0);
+        const copilotBriefWrite = events[copilotWrite0]?.data as Parameters<LauncherPort['writeFile']>[0];
+        const copilotMcpWrite = events[copilotWrite1]?.data as Parameters<LauncherPort['writeFile']>[0];
+        assert.equal(copilotBriefWrite.target.kind, 'launch_dir');
+        assert.equal(copilotBriefWrite.target.rel_path, 'brief.json');
+        assert.equal(copilotMcpWrite.target.kind, 'launch_dir');
+        assert.equal(copilotMcpWrite.target.rel_path, 'copilot-mcp.json');
+        assert.equal(copilotMcpWrite.mode, 0o600);
+        assert.equal(copilotMcpWrite.git_exclude, false);
+        const copilotMcpJson = JSON.parse(copilotMcpWrite.content) as {
+          mcpServers: { hub: { type: string; url: string; headers: { Authorization: string }; tools: string[] } };
+        };
+        const copilotLaunchEv = events[copilotLaunchIdx]?.data as Parameters<LauncherPort['launchCli']>[0];
+        assert.equal(copilotMcpJson.mcpServers.hub.type, 'http');
+        assert.equal(copilotMcpJson.mcpServers.hub.url, 'http://127.0.0.1:47100/mcp');
+        assert.equal(
+          copilotMcpJson.mcpServers.hub.headers.Authorization,
+          `Bearer ${copilotLaunchEv.env.NORANEKO_MCP_TOKEN}`,
+        );
+        assert.deepEqual(copilotMcpJson.mcpServers.hub.tools, ['*']);
+
+        // Claude Code の起動で claude-mcp.json の内容・0600・起動前書出し・トークン非漏洩を検証
+        events.length = 0;
+        const postClaude = await callMcpTool<{ work_no: string }>(orchConn.client, 'post_contract', {
+          idempotency_key: 'a03_post_claude',
+          project: 'demo',
+          requirement: 'Claude 接続設定試験',
+          acceptance: ['条件'],
+        });
+        if (postClaude.outcome !== 'accepted') throw new Error('unexpected');
+        await callMcpTool(orchConn.client, 'propose_roster', {
+          idempotency_key: 'a03_roster_claude',
+          work_no: postClaude.hub.work_no,
+          slots: [
+            { phase: 'design', cli: 'claude', model: 'default' },
+            { phase: 'build', cli: 'codex', model: 'default' },
+            { phase: 'accept', cli: 'agy', model: 'default' },
+          ],
+        });
+        await hub.jobs.drainJobs();
+
+        const claudeWriteIdxs = events.map((e, i) => (e.op === 'writeFile' ? i : -1)).filter((i) => i >= 0);
+        const claudeLaunchIdx = events.findIndex((e) => e.op === 'launchCli');
+        assert.equal(claudeWriteIdxs.length, 2);
+        const claudeWrite1 = claudeWriteIdxs[1] ?? -1;
+        assert.ok(claudeLaunchIdx > claudeWrite1 && claudeWrite1 >= 0);
+        const claudeMcpWrite = events[claudeWrite1]?.data as Parameters<LauncherPort['writeFile']>[0];
+        assert.equal(claudeMcpWrite.target.kind, 'launch_dir');
+        assert.equal(claudeMcpWrite.target.rel_path, 'claude-mcp.json');
+        assert.equal(claudeMcpWrite.mode, 0o600);
+        assert.equal(claudeMcpWrite.git_exclude, false);
+        const claudeMcpJson = JSON.parse(claudeMcpWrite.content) as {
+          mcpServers: { hub: { type: string; url: string; headers: { Authorization: string }; tools?: unknown } };
+        };
+        const claudeLaunchEv = events[claudeLaunchIdx]?.data as Parameters<LauncherPort['launchCli']>[0];
+        assert.equal(claudeMcpJson.mcpServers.hub.type, 'http');
+        assert.equal(claudeMcpJson.mcpServers.hub.url, 'http://127.0.0.1:47100/mcp');
+        assert.equal(
+          claudeMcpJson.mcpServers.hub.headers.Authorization,
+          `Bearer ${claudeLaunchEv.env.NORANEKO_MCP_TOKEN}`,
+        );
+        assert.equal(claudeMcpJson.mcpServers.hub.tools, undefined);
+
+        // 例外発生時・起動失敗時およびコンソール出力にもトークンが漏洩しないこと
+        const consoleErrors: string[] = [];
+        const caughtErrors: string[] = [];
+        const origConsoleError = console.error;
+        console.error = (...args: unknown[]) => {
+          consoleErrors.push(args.map((a) => (a instanceof Error ? a.message : String(a))).join(' '));
+        };
+        failLaunchCli = true;
+        try {
+          const postFail = await callMcpTool<{ work_no: string }>(orchConn.client, 'post_contract', {
+            idempotency_key: 'a03_post_fail',
+            project: 'demo',
+            requirement: '起動失敗非漏洩試験',
+            acceptance: ['条件'],
+          });
+          if (postFail.outcome !== 'accepted') throw new Error('unexpected');
+          const rFail = await callMcpTool(orchConn.client, 'propose_roster', {
+            idempotency_key: 'a03_roster_fail',
+            work_no: postFail.hub.work_no,
+            slots: [
+              { phase: 'design', cli: 'codex', model: 'default' },
+              { phase: 'build', cli: 'agy', model: 'default' },
+              { phase: 'accept', cli: 'copilot', model: 'NRKCopilotWorkers/claude-opus-5-5' },
+            ],
+          });
+          assert.equal(rFail.outcome, 'accepted', JSON.stringify(rFail));
+          await hub.jobs.drainJobs();
+
+          failLaunchCli = false;
+          throwOnWrite = true;
+          const postErr = await callMcpTool<{ work_no: string }>(orchConn.client, 'post_contract', {
+            idempotency_key: 'a03_post_err',
+            project: 'demo',
+            requirement: '例外非漏洩試験',
+            acceptance: ['条件'],
+          });
+          if (postErr.outcome !== 'accepted') throw new Error('unexpected');
+          const rErr = await callMcpTool(orchConn.client, 'propose_roster', {
+            idempotency_key: 'a03_roster_err',
+            work_no: postErr.hub.work_no,
+            slots: [
+              { phase: 'design', cli: 'claude', model: 'default' },
+              { phase: 'build', cli: 'codex', model: 'default' },
+              { phase: 'accept', cli: 'copilot', model: 'NRKCopilotWorkers/claude-opus-5-5' },
+            ],
+          });
+          assert.equal(rErr.outcome, 'accepted', JSON.stringify(rErr));
+          try {
+            await hub.jobs.drainJobs();
+          } catch (err) {
+            caughtErrors.push(err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err));
+          }
+          const ticketErr = hub.db.prepare('SELECT id FROM tickets WHERE work_no = ?').get(postErr.hub.work_no) as {
+            id: number;
+          };
+          const launchCntErr = (
+            hub.db.prepare('SELECT COUNT(*) AS cnt FROM launches WHERE ticket_id = ?').get(ticketErr.id) as {
+              cnt: number;
+            }
+          ).cnt;
+          assert.equal(launchCntErr, 0);
+        } finally {
+          failLaunchCli = false;
+          throwOnWrite = false;
+          console.error = origConsoleError;
+        }
+        const opLogsAfterErr = JSON.stringify(hub.db.prepare('SELECT detail FROM operation_log').all());
+        const postsAfterErr = JSON.stringify(hub.db.prepare('SELECT summary FROM posts').all());
+        for (const tok of issuedTokens) {
+          assert.equal(caughtErrors.join('\n').includes(tok), false);
+          assert.equal(consoleErrors.join('\n').includes(tok), false);
+          assert.equal(opLogsAfterErr.includes(tok), false);
+          assert.equal(postsAfterErr.includes(tok), false);
+        }
 
         // 3. 接続設定書出し失敗時は launchCli が呼ばれず、launches にも行が入らないこと
         failMcpWrite = true;
@@ -850,6 +1128,8 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       });
 
       try {
+        assert.equal(handle.mcpHost, '127.0.0.1');
+        assert.equal(handle.uiHost, '127.0.0.1');
         const uiOrigin = `http://127.0.0.1:${uiPort}`;
         const { cookieHeader, cookieValue } = await loginStampUi(uiOrigin, 'passphrase-with-single-lf');
         const expectedSessionRef = createHash('sha256').update(cookieValue, 'utf8').digest('hex').slice(0, 16);
@@ -1074,6 +1354,9 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
         assert.equal(firstRes.status, 200);
         const firstJson = (await firstRes.json()) as { outcome: string; hub?: { approval_record_seq: number } };
         assert.equal(firstJson.outcome, 'accepted');
+        const firstApprovalSeq = firstJson.hub?.approval_record_seq;
+        assert.equal(typeof firstApprovalSeq, 'number');
+        assert.ok(firstApprovalSeq !== undefined && firstApprovalSeq > 0);
         await handle.hub.jobs.drainJobs();
 
         const afterFirstState = (
@@ -1089,13 +1372,15 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
         });
         assert.equal(secondRes.status, 200);
         const secondJson = (await secondRes.json()) as { outcome: string; hub?: { approval_record_seq: number } };
-        assert.equal(secondJson.hub?.approval_record_seq, firstJson.hub?.approval_record_seq);
+        assert.equal(secondJson.outcome, 'accepted');
+        assert.equal(secondJson.hub?.approval_record_seq, firstApprovalSeq);
 
-        const recCount = (
-          handle.hub.db
-            .prepare("SELECT COUNT(*) AS cnt FROM approval_records WHERE ticket_id = ? AND kind = 'design_approval'")
-            .get(ticketRow.id) as { cnt: number }
-        ).cnt;
+        const recRows = handle.hub.db
+          .prepare("SELECT seq FROM approval_records WHERE ticket_id = ? AND kind = 'design_approval'")
+          .all(ticketRow.id) as Array<{ seq: number }>;
+        assert.equal(recRows.length, 1);
+        assert.equal(recRows[0]?.seq, firstApprovalSeq);
+        const recCount = recRows.length;
         const transCount = (
           handle.hub.db
             .prepare("SELECT COUNT(*) AS cnt FROM transitions WHERE ticket_id = ? AND to_state = 'building'")
