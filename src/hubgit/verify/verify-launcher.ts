@@ -63,7 +63,7 @@ function sanitizeOutputText(
   return out;
 }
 
-function parseCliArgs(argv: readonly string[]): CliArgs {
+export function parseCliArgs(argv: readonly string[]): CliArgs {
   let launcher = '';
   let repo = '';
   let workRoot = '';
@@ -98,7 +98,10 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
     } else if (key === '--agy-skip-permissions') {
       // 起動係の設定 clis.agy.skip_permissions が true のときに付ける
       agySkipPermissions = true;
-    } else if (key === '--copilot-model' && val) {
+    } else if (key === '--copilot-model') {
+      if (val === undefined || val === '' || val.startsWith('-')) {
+        throw new Error('--copilot-model には有効なモデル名を指定してください');
+      }
       copilotModel = val;
       i += 1;
     } else if (key === '--items' && val) {
@@ -348,7 +351,19 @@ function summarizeStderrTail(frames: readonly LaunchFrame[], secrets: readonly s
   return `, 標準エラー末尾=${tail}`;
 }
 
-function buildCliVerifyArgs(
+export function formatCliVerifySummary(
+  cli: CliKind,
+  exitCode: number | null,
+  headChanged: boolean,
+  dirty: boolean,
+  failure: string,
+  stderrTail: string,
+  modelSuffix: string,
+): string {
+  return `CLI=${cli}${modelSuffix}, 終了コード=${String(exitCode)}, コミット変化=${String(headChanged)}, 追跡差分=${String(dirty)}${failure}${stderrTail}`;
+}
+
+export function buildCliVerifyArgs(
   cli: CliKind,
   clonePath: string,
   mcpPath: string | null,
@@ -1046,11 +1061,12 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
       const failure = cliRes.ok ? '' : `, 失敗区分=${cliRes.error.code}`;
       const stderrTail = passed ? '' : summarizeStderrTail(frames, [mcp.token]);
 
+      const modelSuffix = entry.cli === 'copilot' && args.copilotModel !== null ? `, モデル=${args.copilotModel}` : '';
       record(
         `実機${entry.id}`,
         passed ? '合格' : '不合格',
         t0,
-        `CLI=${entry.cli}, 終了コード=${String(exitCode)}, コミット変化=${String(headChanged)}, 追跡差分=${String(dirty)}${failure}${stderrTail}`,
+        formatCliVerifySummary(entry.cli, exitCode, headChanged, dirty, failure, stderrTail, modelSuffix),
       );
     } finally {
       await mcp.close();

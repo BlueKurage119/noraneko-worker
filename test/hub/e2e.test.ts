@@ -306,75 +306,53 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       });
 
       try {
-        // 既定の HubGitPort が各リポジトリの本線先頭を読めること
+        // 既定の HubGitPort が各リポジトリの本線先頭を読めること（シンボリックリンク経由も実パス正規化で読めること）
         const headA = await handle.hub.ctx.git.branchHead({ repo_path: repoA, branch: 'main' });
         const headB = await handle.hub.ctx.git.branchHead({ repo_path: repoB, branch: 'main' });
         assert.ok(headA !== null && headB !== null);
+        const repoALink = path.join(tmpRoot, 'repo-a-head-link');
+        symlinkSync(repoA, repoALink);
+        const headAByLink = await handle.hub.ctx.git.branchHead({ repo_path: repoALink, branch: 'main' });
+        assert.equal(headAByLink, headA);
 
-        // 本線ごとの supervisor_git 名義で mergeEvidence が動作すること（異なるコミットを作れば別名義が記録される）
+        // 本線ごとの supervisor_git 名義で advanceWorkBranch が動作し、reflog に各本線の名義が記録されること
         writeFileSync(path.join(repoA, 'a.txt'), 'a\n', 'utf8');
         execFileSync(GIT_PATH, ['add', 'a.txt'], { cwd: repoA, stdio: 'ignore' });
         execFileSync(GIT_PATH, ['commit', '-m', 'branch-a'], { cwd: repoA, stdio: 'ignore' });
         const delivA = execFileSync(GIT_PATH, ['rev-parse', 'HEAD'], { cwd: repoA, encoding: 'utf8' }).trim();
-        execFileSync(GIT_PATH, ['checkout', '-B', 'noraneko/NRK-0000014', delivA], { cwd: repoA, stdio: 'ignore' });
         execFileSync(GIT_PATH, ['checkout', '-B', 'main', headA], { cwd: repoA, stdio: 'ignore' });
-        execFileSync(GIT_PATH, ['merge', '--no-ff', '-m', 'merge A', delivA], {
-          cwd: repoA,
-          env: {
-            ...process.env,
-            GIT_AUTHOR_NAME: 'Supervisor A',
-            GIT_AUTHOR_EMAIL: 'sup-a@example.invalid',
-            GIT_COMMITTER_NAME: 'Supervisor A',
-            GIT_COMMITTER_EMAIL: 'sup-a@example.invalid',
-          },
-          stdio: 'ignore',
-        });
-        const evA = await handle.hub.ctx.git.mergeEvidence({
+        const advA = await handle.hub.ctx.git.advanceWorkBranch({
           repo_path: repoA,
-          base_branch: 'main',
           work_branch: 'noraneko/NRK-0000014',
-          accepted_commit: delivA,
-          supervisor: { name: 'Supervisor A', email: 'sup-a@example.invalid' },
+          expected_old: null,
+          new_commit: delivA,
         });
-        assert.equal(evA.merged, true);
-        assert.equal(evA.by_supervisor, true);
+        assert.equal(advA.ok, true);
+        const reflogA = execFileSync(
+          GIT_PATH,
+          ['reflog', 'show', '-n', '1', '--format=%gn <%ge>', 'refs/heads/noraneko/NRK-0000014'],
+          { cwd: repoA, encoding: 'utf8' },
+        ).trim();
+        assert.equal(reflogA, 'Supervisor A <sup-a@example.invalid>');
 
-        // 異なる名義のプロジェクト B でも Supervisor B 名義でマージし、Supervisor A では未確認・Supervisor B では確認済みとなること
         writeFileSync(path.join(repoB, 'b.txt'), 'b\n', 'utf8');
         execFileSync(GIT_PATH, ['add', 'b.txt'], { cwd: repoB, stdio: 'ignore' });
         execFileSync(GIT_PATH, ['commit', '-m', 'branch-b'], { cwd: repoB, stdio: 'ignore' });
         const delivB = execFileSync(GIT_PATH, ['rev-parse', 'HEAD'], { cwd: repoB, encoding: 'utf8' }).trim();
-        execFileSync(GIT_PATH, ['checkout', '-B', 'noraneko/NRK-0000020', delivB], { cwd: repoB, stdio: 'ignore' });
         execFileSync(GIT_PATH, ['checkout', '-B', 'main', headB], { cwd: repoB, stdio: 'ignore' });
-        execFileSync(GIT_PATH, ['merge', '--no-ff', '-m', 'merge B', delivB], {
-          cwd: repoB,
-          env: {
-            ...process.env,
-            GIT_AUTHOR_NAME: 'Supervisor B',
-            GIT_AUTHOR_EMAIL: 'sup-b@example.invalid',
-            GIT_COMMITTER_NAME: 'Supervisor B',
-            GIT_COMMITTER_EMAIL: 'sup-b@example.invalid',
-          },
-          stdio: 'ignore',
-        });
-        const evBMismatch = await handle.hub.ctx.git.mergeEvidence({
+        const advB = await handle.hub.ctx.git.advanceWorkBranch({
           repo_path: repoB,
-          base_branch: 'main',
           work_branch: 'noraneko/NRK-0000020',
-          accepted_commit: delivB,
-          supervisor: { name: 'Supervisor A', email: 'sup-a@example.invalid' },
+          expected_old: null,
+          new_commit: delivB,
         });
-        assert.equal(evBMismatch.merged, true);
-        assert.equal(evBMismatch.by_supervisor, false);
-        const evBMatch = await handle.hub.ctx.git.mergeEvidence({
-          repo_path: repoB,
-          base_branch: 'main',
-          work_branch: 'noraneko/NRK-0000020',
-          accepted_commit: delivB,
-          supervisor: { name: 'Supervisor B', email: 'sup-b@example.invalid' },
-        });
-        assert.equal(evBMatch.merged, true);
-        assert.equal(evBMatch.by_supervisor, true);
+        assert.equal(advB.ok, true);
+        const reflogB = execFileSync(
+          GIT_PATH,
+          ['reflog', 'show', '-n', '1', '--format=%gn <%ge>', 'refs/heads/noraneko/NRK-0000020'],
+          { cwd: repoB, encoding: 'utf8' },
+        ).trim();
+        assert.equal(reflogB, 'Supervisor B <sup-b@example.invalid>');
 
         // runChecksForDelivery で runChecksAndSaveLogs 経由の 0600 ログ保存が行われること
         const orchToken = readFileSync(path.join(hubHome, 'orchestrator-token'), 'utf8').trim();
@@ -848,18 +826,19 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
         assert.equal(stampRes.outcome, 'accepted');
         await hub.jobs.drainJobs();
 
-        // AGY は brief.json → .agents/mcp_config.json (0600, git_exclude: true) → launchCli
-        const agyWrites = events
-          .filter((e) => e.op === 'writeFile')
-          .map((e) => e.data as Parameters<LauncherPort['writeFile']>[0]);
-        assert.equal(agyWrites.length, 2);
-        assert.equal(agyWrites[0]?.target.kind, 'launch_dir');
-        assert.equal(agyWrites[0]?.target.rel_path, 'brief.json');
-        assert.equal(agyWrites[0]?.mode, 0o600);
-        assert.equal(agyWrites[0]?.git_exclude, false);
-        const agyBriefWrite = agyWrites[0];
-        const agyMcpWrite = agyWrites[1];
-        assert.ok(agyBriefWrite !== undefined && agyMcpWrite !== undefined);
+        // AGY は brief.json → .agents/mcp_config.json (0600, git_exclude: true) → launchCli の順であること
+        const agyWriteIdxs = events.map((e, i) => (e.op === 'writeFile' ? i : -1)).filter((i) => i >= 0);
+        const agyLaunchIdx = events.findIndex((e) => e.op === 'launchCli');
+        assert.equal(agyWriteIdxs.length, 2);
+        const agyWrite0 = agyWriteIdxs[0] ?? -1;
+        const agyWrite1 = agyWriteIdxs[1] ?? -1;
+        assert.ok(agyWrite0 >= 0 && agyWrite1 > agyWrite0 && agyLaunchIdx > agyWrite1);
+        const agyBriefWrite = events[agyWrite0]?.data as Parameters<LauncherPort['writeFile']>[0];
+        const agyMcpWrite = events[agyWrite1]?.data as Parameters<LauncherPort['writeFile']>[0];
+        assert.equal(agyBriefWrite.target.kind, 'launch_dir');
+        assert.equal(agyBriefWrite.target.rel_path, 'brief.json');
+        assert.equal(agyBriefWrite.mode, 0o600);
+        assert.equal(agyBriefWrite.git_exclude, false);
         assert.equal(agyMcpWrite.target.kind, 'clone');
         assert.equal(agyMcpWrite.target.rel_path, '.agents/mcp_config.json');
         assert.equal(agyMcpWrite.mode, 0o600);
@@ -867,18 +846,18 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
         const agyMcpJson = JSON.parse(agyMcpWrite.content) as {
           mcpServers: { hub: { serverUrl: string; headers: { Authorization: string } } };
         };
-        const agyLaunchEv = events.find((e) => e.op === 'launchCli');
-        assert.ok(agyLaunchEv !== undefined);
-        const agyReq = agyLaunchEv.data as Parameters<LauncherPort['launchCli']>[0];
+        const agyReq = events[agyLaunchIdx]?.data as Parameters<LauncherPort['launchCli']>[0];
         assert.equal(agyMcpJson.mcpServers.hub.serverUrl, 'http://127.0.0.1:47100/mcp');
         assert.equal(agyMcpJson.mcpServers.hub.headers.Authorization, `Bearer ${agyReq.env.NORANEKO_MCP_TOKEN}`);
 
-        // トークンが args_json・brief・operation_log に含まれないこと
+        // トークンが args_json・brief・AGY の argv・operation_log に含まれないこと
         const allArgsText = JSON.stringify(hub.db.prepare('SELECT args_json FROM launches').all());
         const allOpLogsText = JSON.stringify(hub.db.prepare('SELECT detail FROM operation_log').all());
+        const agyArgvText = JSON.stringify(agyReq.args);
         for (const tok of issuedTokens) {
           assert.equal(allArgsText.includes(tok), false);
           assert.equal(agyBriefWrite.content.includes(tok), false);
+          assert.equal(agyArgvText.includes(tok), false);
           assert.equal(allOpLogsText.includes(tok), false);
         }
 
@@ -941,6 +920,11 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
           `Bearer ${copilotLaunchEv.env.NORANEKO_MCP_TOKEN}`,
         );
         assert.deepEqual(copilotMcpJson.mcpServers.hub.tools, ['*']);
+        const copilotArgvText = JSON.stringify(copilotLaunchEv.args);
+        for (const tok of issuedTokens) {
+          assert.equal(copilotArgvText.includes(tok), false);
+          assert.equal(copilotBriefWrite.content.includes(tok), false);
+        }
 
         // Claude Code の起動で claude-mcp.json の内容・0600・起動前書出し・トークン非漏洩を検証
         events.length = 0;
@@ -965,9 +949,13 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
         const claudeWriteIdxs = events.map((e, i) => (e.op === 'writeFile' ? i : -1)).filter((i) => i >= 0);
         const claudeLaunchIdx = events.findIndex((e) => e.op === 'launchCli');
         assert.equal(claudeWriteIdxs.length, 2);
+        const claudeWrite0 = claudeWriteIdxs[0] ?? -1;
         const claudeWrite1 = claudeWriteIdxs[1] ?? -1;
-        assert.ok(claudeLaunchIdx > claudeWrite1 && claudeWrite1 >= 0);
+        assert.ok(claudeLaunchIdx > claudeWrite1 && claudeWrite1 > claudeWrite0 && claudeWrite0 >= 0);
+        const claudeBriefWrite = events[claudeWrite0]?.data as Parameters<LauncherPort['writeFile']>[0];
         const claudeMcpWrite = events[claudeWrite1]?.data as Parameters<LauncherPort['writeFile']>[0];
+        assert.equal(claudeBriefWrite.target.kind, 'launch_dir');
+        assert.equal(claudeBriefWrite.target.rel_path, 'brief.json');
         assert.equal(claudeMcpWrite.target.kind, 'launch_dir');
         assert.equal(claudeMcpWrite.target.rel_path, 'claude-mcp.json');
         assert.equal(claudeMcpWrite.mode, 0o600);
@@ -983,6 +971,11 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
           `Bearer ${claudeLaunchEv.env.NORANEKO_MCP_TOKEN}`,
         );
         assert.equal(claudeMcpJson.mcpServers.hub.tools, undefined);
+        const claudeArgvText = JSON.stringify(claudeLaunchEv.args);
+        for (const tok of issuedTokens) {
+          assert.equal(claudeArgvText.includes(tok), false);
+          assert.equal(claudeBriefWrite.content.includes(tok), false);
+        }
 
         // 例外発生時・起動失敗時およびコンソール出力にもトークンが漏洩しないこと
         const consoleErrors: string[] = [];

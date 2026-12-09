@@ -19,6 +19,7 @@ import { after, before, describe, it } from 'node:test';
 import type { LaunchFrame } from '../../src/contracts/launcher.ts';
 import type { LauncherPort } from '../../src/contracts/ports.ts';
 import { createHubGitPort, createLauncherPort, runChecksAndSaveLogs } from '../../src/hubgit/index.ts';
+import { buildCliVerifyArgs, formatCliVerifySummary, parseCliArgs } from '../../src/hubgit/verify/verify-launcher.ts';
 
 const MAIN_TS = path.resolve('src/launcher/main.ts');
 const FAKE_CLI = path.resolve('test/launcher/fixtures/fake-cli.mjs');
@@ -183,7 +184,7 @@ import { appendFileSync } from 'node:fs';
 appendFileSync(${JSON.stringify(argvDumpPath)}, JSON.stringify(process.argv.slice(2)) + '\\n');
 const op = process.argv[process.argv.length - 1];
 if (op === 'kill-process-group') {
-  process.stdout.write(JSON.stringify({ ok: true, result: { killed: true, already_exited: false } }) + '\\n');
+  process.stdout.write(JSON.stringify({ ok: true, result: { status: 'killed', remaining: 0 } }) + '\\n');
 } else {
   // started の後 exit 無しで終了（終端欠落）
   process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at: 'Mon Dec 9 00:00:00 2026' }) + '\\n');
@@ -839,7 +840,7 @@ if (op === 'launch-cli') {
 }
 if (op === 'kill-process-group') {
   writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify(input), 'utf8');
-  process.stdout.write(JSON.stringify({ ok: true, result: { killed: true, already_exited: false } }) + '\\n');
+  process.stdout.write(JSON.stringify({ ok: true, result: { status: 'killed', remaining: 0 } }) + '\\n');
   process.exit(0);
 }
 process.exit(3);
@@ -889,5 +890,43 @@ process.exit(3);
       pgid: 424242,
       pg_started_at: '2026-01-01T00:00:00.000Z',
     });
+  });
+
+  it('verify-launcher の --copilot-model 検証・引数組立て・結果行表示を確認する', () => {
+    const repoDir = path.join(tmpRoot, 'verify-repo');
+    mkdirSync(repoDir, { recursive: true });
+    const baseArgs = ['--launcher', '/opt/launcher', '--repo', repoDir, '--work-root', workRoot, '--items', '10'];
+
+    // 値欠落・空文字・- 始まりは例外で止める
+    assert.throws(() => parseCliArgs([...baseArgs, '--copilot-model']), /--copilot-model/);
+    assert.throws(() => parseCliArgs([...baseArgs, '--copilot-model', '']), /--copilot-model/);
+    assert.throws(() => parseCliArgs([...baseArgs, '--copilot-model', '--items']), /--copilot-model/);
+    assert.throws(() => parseCliArgs([...baseArgs, '--copilot-model', '-bad']), /--copilot-model/);
+
+    // 正常指定
+    const parsed = parseCliArgs([...baseArgs, '--copilot-model', 'NRKCopilotWorkers/claude-opus-5-5']);
+    assert.equal(parsed.copilotModel, 'NRKCopilotWorkers/claude-opus-5-5');
+
+    const copilotArgs = buildCliVerifyArgs(
+      'copilot',
+      path.join(workRoot, 'clone'),
+      '/tmp/copilot-mcp.json',
+      'http://127.0.0.1:47100/mcp',
+      false,
+      parsed.copilotModel,
+    );
+    assert.deepEqual(copilotArgs.slice(-2), ['--model', 'NRKCopilotWorkers/claude-opus-5-5']);
+
+    // 実機10の結果行に指定モデル名が出る
+    const summary = formatCliVerifySummary(
+      'copilot',
+      0,
+      true,
+      false,
+      '',
+      '',
+      parsed.copilotModel !== null ? `, モデル=${parsed.copilotModel}` : '',
+    );
+    assert.ok(summary.includes('モデル=NRKCopilotWorkers/claude-opus-5-5'));
   });
 });

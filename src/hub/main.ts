@@ -290,16 +290,16 @@ function createDefaultGitPort(
     });
   }
 
-  const pickPort = (repoPath: string): HubGitPort => {
+  const resolveRepoPort = (repoPath: string): { port: HubGitPort; repoPath: string } => {
     const direct = gitPorts.get(repoPath);
     if (direct !== undefined) {
-      return direct;
+      return { port: direct, repoPath };
     }
     try {
       const real = realpathSync(repoPath);
       const byReal = gitPorts.get(real);
       if (byReal !== undefined) {
-        return byReal;
+        return { port: byReal, repoPath: real };
       }
     } catch {
       // 存在しないパスは未登録エラーとして扱う
@@ -308,12 +308,30 @@ function createDefaultGitPort(
   };
 
   const git: HubGitPort = {
-    fetchDelivery: (req) => pickPort(req.repo_path).fetchDelivery(req),
-    advanceWorkBranch: (req) => pickPort(req.repo_path).advanceWorkBranch(req),
-    isAncestor: (req) => pickPort(req.repo_path).isAncestor(req),
-    branchHead: (req) => pickPort(req.repo_path).branchHead(req),
-    mergeEvidence: (req) => pickPort(req.repo_path).mergeEvidence(req),
-    readFileAt: (req) => pickPort(req.repo_path).readFileAt(req),
+    fetchDelivery: (req) => {
+      const resolved = resolveRepoPort(req.repo_path);
+      return resolved.port.fetchDelivery({ ...req, repo_path: resolved.repoPath });
+    },
+    advanceWorkBranch: (req) => {
+      const resolved = resolveRepoPort(req.repo_path);
+      return resolved.port.advanceWorkBranch({ ...req, repo_path: resolved.repoPath });
+    },
+    isAncestor: (req) => {
+      const resolved = resolveRepoPort(req.repo_path);
+      return resolved.port.isAncestor({ ...req, repo_path: resolved.repoPath });
+    },
+    branchHead: (req) => {
+      const resolved = resolveRepoPort(req.repo_path);
+      return resolved.port.branchHead({ ...req, repo_path: resolved.repoPath });
+    },
+    mergeEvidence: (req) => {
+      const resolved = resolveRepoPort(req.repo_path);
+      return resolved.port.mergeEvidence({ ...req, repo_path: resolved.repoPath });
+    },
+    readFileAt: (req) => {
+      const resolved = resolveRepoPort(req.repo_path);
+      return resolved.port.readFileAt({ ...req, repo_path: resolved.repoPath });
+    },
   };
 
   return { git, resolvedProjects };
