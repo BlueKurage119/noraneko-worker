@@ -15,11 +15,11 @@
 | 実機01〜05・07 | 合格 | — | 7054e03 | 1回目の一括実行（`--items 01-07`） |
 | 実機06 | 合格 | 6066ms | 45da562 | 下記。1回目（7054e03）はスクリプトの欠陥で不合格、edce852 で修正 |
 | 実機08（claude） | 合格 | 12378ms | 7054e03 | 終了コード=0, コミット変化=true, 追跡差分=false |
-| 実機09（codex） | 不合格 | 25798ms | 7054e03 | 終了コード=0, コミット変化=false, 追跡差分=false。下記「既知の問題」 |
+| 実機09（codex） | 合格 | 19308ms | 87127d4 | 終了コード=0, コミット変化=true, 追跡差分=false。1回目（7054e03、25798ms）は `workspace-write` でコミットできず不合格。下記 |
 | 実機10（copilot） | 合格 | 22801ms | 7054e03 | 終了コード=0, コミット変化=true, 追跡差分=false |
 | 実機11（agy） | 合格 | 34993ms | 45da562 | `--items 11 --agy-skip-permissions`。1回目はスクリプトが権限引数を渡さず不合格、45da562 で修正 |
 
-edce852 と 45da562 で直したのは確認スクリプトの実機06と08〜11の部分、および手順書だけである。起動係（`src/launcher/`）は変えていないため、7054e03 で合格した項目はやり直していない。
+edce852 と 45da562 で直したのは確認スクリプトの実機06と08〜11の部分、および手順書だけである。起動係（`src/launcher/`）の変更は 87127d4 の1行（Codex の sandbox 引数）だけで、6節で置き直した後に実機09だけをやり直した。ほかの CLI の引数検証と他の操作には触れていないため、7054e03 で合格した項目はやり直していない。
 
 ### 実機06 の出力（45da562）
 
@@ -39,8 +39,15 @@ edce852 と 45da562 で直したのは確認スクリプトの実機06と08〜11
 - 実機11（1回目不合格）：起動係の設定が `clis.agy.skip_permissions: true` なのに、スクリプトが `--dangerously-skip-permissions` を渡さず、起動係が `invalid_input` で拒否した。引数を足し、CLI 試験の不合格時に失敗区分と標準エラーの末尾を出すようにした（45da562）。
 - 手順書：4.1節と4.2節の `chown` が zsh で `bad substitution` になったため、`${...}` で囲んだ（edce852）。
 
-## 既知の問題：実機09（codex）
+### 実機09 の出力（87127d4、6節で置き直した後）
 
-Codex はファイルを作ったが、コミットしなかった（未追跡の `verify-note.txt` が残り、HEAD は開始のまま）。Codex の公式文書（https://learn.chatgpt.com/docs/agent-approvals-security の「Protected paths in writable roots」）によると、`workspace-write` では `.git` が再帰的に読み取り専用で守られる。`writable_roots` を足してもこの守りは外れない。
+```
+実機09  合格    19308ms CLI=codex, 終了コード=0, コミット変化=true, 追跡差分=false
+合格 1／不合格 0／未実行 0
+```
 
-対応方針は監督が検討中である（a案：Codex の固定引数を sandbox なしに替える、b案：起動係が作業ツリーをコミットする）。決まるまで実装しない。
+## 実機09（codex）の経緯
+
+1回目（7054e03）は、Codex がファイルを作ったがコミットしなかった（未追跡の `verify-note.txt` が残り、HEAD は開始のまま）。Codex の公式文書（https://learn.chatgpt.com/docs/agent-approvals-security の「Protected paths in writable roots」）によると、`workspace-write` では `.git` が再帰的に読み取り専用で守られ、`writable_roots` を足しても外れない。
+
+監督の判断（「(a) にする」）で、Codex の固定引数を `--sandbox danger-full-access` に替えた（87127d4）。Codex 自身の sandbox とネットワーク遮断を失い、守りは OS ユーザーの分離と作業の根の権限に頼る。
