@@ -295,7 +295,16 @@ async function inspectCommitObject(
     .replace(/\r\n/g, '\n')
     .replace(/\n+$/, '');
   const bodyLines = body.length > 0 ? body.split('\n') : [];
-  const trailerLine = bodyLines.length > 0 ? (bodyLines[bodyLines.length - 1] ?? null) : null;
+  const lastLine = bodyLines.length > 0 ? (bodyLines[bodyLines.length - 1] ?? '') : '';
+  const ticketMatch = /^Noraneko-Ticket: (.+)$/.exec(lastLine);
+  const ticketLineCount = bodyLines.filter((line) => line.startsWith('Noraneko-Ticket:')).length;
+  const trailerLine =
+    ticketMatch !== null &&
+    ticketMatch[1] !== undefined &&
+    WorkNo.safeParse(ticketMatch[1]).success &&
+    ticketLineCount === 1
+      ? lastLine
+      : null;
 
   let tree = '';
   const parents: Commit[] = [];
@@ -490,6 +499,17 @@ export function createHubGitPort(options: {
       }
 
       const finalRef = `refs/noraneko/delivery/${req.work_no}/${req.delivery_id}`;
+      const toSuccessResult = (shape: {
+        readonly parents: readonly Commit[];
+        readonly trailerLine: string | null;
+      }): FetchDeliveryResult => ({
+        ok: true,
+        ref: finalRef,
+        fetched_commit: req.commit,
+        parents: [...shape.parents],
+        ticket_trailer: shape.trailerLine,
+      });
+
       const existing = await readExactDirectRefCommit(gitPath, repoReal, finalRef);
       if (existing !== null) {
         if (existing !== req.commit) {
@@ -507,12 +527,7 @@ export function createHubGitPort(options: {
             message: '納品コミットの親またはツリーが一致しません',
           };
         }
-        // Issue 2 の取決め変更（D-3）の後に足す
-        return {
-          ok: true,
-          ref: finalRef,
-          fetched_commit: req.commit,
-        };
+        return toSuccessResult(shape);
       }
 
       const tmpRef = `refs/noraneko/incoming/${req.work_no}-${req.delivery_id}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
@@ -574,11 +589,7 @@ export function createHubGitPort(options: {
         if (updateRes.code !== 0) {
           const reread = await readExactDirectRefCommit(gitPath, repoReal, finalRef);
           if (reread === req.commit) {
-            return {
-              ok: true,
-              ref: finalRef,
-              fetched_commit: req.commit,
-            };
+            return toSuccessResult(shape);
           }
           return {
             ok: false,
@@ -587,11 +598,7 @@ export function createHubGitPort(options: {
           };
         }
 
-        return {
-          ok: true,
-          ref: finalRef,
-          fetched_commit: req.commit,
-        };
+        return toSuccessResult(shape);
       } finally {
         await runHubGit(gitPath, repoReal, ['update-ref', '-d', tmpRef]).catch(() => undefined);
       }

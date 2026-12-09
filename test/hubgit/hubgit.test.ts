@@ -282,11 +282,13 @@ process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at:
     if (fetch1.ok) {
       assert.equal(fetch1.ref, 'refs/noraneko/delivery/NRK-0000021/1');
       assert.equal(fetch1.fetched_commit, deliveryCommit);
+      assert.deepEqual(fetch1.parents, [workCommit]);
+      assert.equal(fetch1.ticket_trailer, 'Noraneko-Ticket: NRK-0000021');
     }
     assert.equal(existsSync(hookMarker), false);
     assert.equal(await gitPort.branchHead({ repo_path: repoPath, branch: 'main' }), baseCommit);
 
-    // 同じハッシュで再試行しても成功
+    // 同じハッシュで再試行しても同じ成功応答
     const fetchRetry = await gitPort.fetchDelivery({
       repo_path: repoPath,
       clone_path: clonePath,
@@ -295,6 +297,56 @@ process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at:
       delivery_id: 1,
     });
     assert.equal(fetchRetry.ok, true);
+    assert.deepEqual(fetchRetry, fetch1);
+
+    // 末尾行が欠けた納品コミットと、Noraneko-Ticket 行が2件ある納品コミットでは ticket_trailer が null
+    const workTree = execFileSync(GIT_PATH, ['-C', clonePath, 'rev-parse', `${workCommit}^{tree}`], {
+      encoding: 'utf8',
+    }).trim();
+    const missingTrailerCommit = execFileSync(
+      GIT_PATH,
+      ['-C', clonePath, 'commit-tree', workTree, '-p', workCommit, '-m', '製造完了'],
+      { encoding: 'utf8' },
+    ).trim();
+    const fetchMissingTrailer = await gitPort.fetchDelivery({
+      repo_path: repoPath,
+      clone_path: clonePath,
+      commit: missingTrailerCommit,
+      work_no: 'NRK-0000021',
+      delivery_id: 10,
+    });
+    assert.equal(fetchMissingTrailer.ok, true);
+    if (fetchMissingTrailer.ok) {
+      assert.deepEqual(fetchMissingTrailer.parents, [workCommit]);
+      assert.equal(fetchMissingTrailer.ticket_trailer, null);
+    }
+
+    const dupTrailerCommit = execFileSync(
+      GIT_PATH,
+      [
+        '-C',
+        clonePath,
+        'commit-tree',
+        workTree,
+        '-p',
+        workCommit,
+        '-m',
+        '製造完了\n\nNoraneko-Ticket: NRK-0000021\nNoraneko-Ticket: NRK-0000021',
+      ],
+      { encoding: 'utf8' },
+    ).trim();
+    const fetchDupTrailer = await gitPort.fetchDelivery({
+      repo_path: repoPath,
+      clone_path: clonePath,
+      commit: dupTrailerCommit,
+      work_no: 'NRK-0000021',
+      delivery_id: 11,
+    });
+    assert.equal(fetchDupTrailer.ok, true);
+    if (fetchDupTrailer.ok) {
+      assert.deepEqual(fetchDupTrailer.parents, [workCommit]);
+      assert.equal(fetchDupTrailer.ticket_trailer, null);
+    }
 
     // 別ハッシュ衝突は ref_exists
     const fetchConflict = await gitPort.fetchDelivery({
