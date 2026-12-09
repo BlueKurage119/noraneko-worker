@@ -120,6 +120,8 @@ export class FakeHubGitPort implements HubGitPort {
   failNextFetchCount = 0;
   failAdvanceBranch = false;
   overrideFetchResult: ((req: FetchDeliveryRequest) => FetchDeliveryResult | null) | null = null;
+  // 設定すると、mergeEvidence の応答をこの Promise の解決まで遅らせる
+  mergeEvidenceGate: Promise<void> | null = null;
   mergeEvidenceValue: MergeEvidence = {
     base_head: COMMIT_BASE,
     merged: false,
@@ -219,6 +221,9 @@ export class FakeHubGitPort implements HubGitPort {
 
   async mergeEvidence(req: MergeEvidenceRequest): Promise<MergeEvidence> {
     this.calls.push({ port: 'git', op: 'mergeEvidence', commit: req.accepted_commit });
+    if (this.mergeEvidenceGate !== null) {
+      await this.mergeEvidenceGate;
+    }
     return this.mergeEvidenceValue;
   }
 
@@ -250,6 +255,10 @@ export class FakeLauncherPort implements LauncherPort {
   checkItemsFailMode = false;
   checkOutputB64 = Buffer.from('ok\n', 'utf8').toString('base64');
   verifyInstructionsMismatch = false;
+  // 設定すると、起動通知（started）の送出をこの Promise の解決まで遅らせる
+  startedGate: Promise<void> | null = null;
+  // 正の値の間、killProcessGroup を一時失敗として返す
+  killFailCount = 0;
   private pgidSeq = 1000;
   private autoExit = false;
 
@@ -317,15 +326,21 @@ export class FakeLauncherPort implements LauncherPort {
     };
     this.launched.push(rec);
 
+    if (this.startedGate !== null) {
+      await this.startedGate;
+    }
     onFrame({ type: 'started', pgid, pg_started_at: pgStartedAt });
     if (this.autoExit) {
       const exitFrame: ExitFrame = { type: 'exit', code: 0, signal: null };
       onFrame(exitFrame);
       return { ok: true, result: { exit: exitFrame } };
     }
-    const exitFrame = await new Promise<ExitFrame>((resolve) => {
-      rec.resolveExit = resolve;
-    });
+    // 起動通知の処理中に終了要求が届いた場合は、待たずに終了扱いにする
+    const exitFrame = rec.killed
+      ? ({ type: 'exit', code: null, signal: 'SIGKILL' } as ExitFrame)
+      : await new Promise<ExitFrame>((resolve) => {
+          rec.resolveExit = resolve;
+        });
     onFrame(exitFrame);
     return { ok: true, result: { exit: exitFrame } };
   }
@@ -409,6 +424,10 @@ export class FakeLauncherPort implements LauncherPort {
 
   async killProcessGroup(req: KillProcessGroupRequest): Promise<LauncherResult<KillProcessGroupResult>> {
     this.calls.push({ port: 'launcher', op: 'killProcessGroup', detail: { pgid: req.pgid } });
+    if (this.killFailCount > 0) {
+      this.killFailCount--;
+      return { ok: false, error: { code: 'internal', message: '一時失敗（試験用）' } };
+    }
     const rec = this.launched.find((l) => l.pgid === req.pgid);
     if (rec !== undefined) {
       rec.killed = true;

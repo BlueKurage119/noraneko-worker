@@ -178,7 +178,7 @@ export function createHub(options: CreateHubOptions): HubInstance {
     const startPeriodicTasks = () => {
       if (closed || mergeTimer !== null) return;
       mergeTimer = setInterval(() => {
-        void jobs.runMergeCheckOnce();
+        void jobs.runMergeCheckOnce().catch(() => undefined);
       }, 5000);
       mergeTimer.unref();
     };

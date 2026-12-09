@@ -169,7 +169,7 @@ export class JobCoordinator {
 
     // 自身が起動した未終了の起動行を終了させる
     const openLaunches = this.deps.db
-      .prepare('SELECT * FROM launches WHERE ended_at IS NULL AND pgid IS NOT NULL AND pg_started_at IS NOT NULL')
+      .prepare('SELECT * FROM launches WHERE ended_at IS NULL')
       .all()
       .map((r) => LaunchRow.parse(r));
 
@@ -178,10 +178,17 @@ export class JobCoordinator {
         await this.deps.launcher
           .killProcessGroup({ pgid: launch.pgid, pg_started_at: launch.pg_started_at })
           .catch(() => undefined);
+      } else if (this.runningLaunchPromises.has(launch.slot_id) && !this.pendingKillReasons.has(launch.id)) {
+        // 起動通知（started）待ちの起動には終了要求を予約し、通知の到着時に停止する
+        this.requestedEndReasons.set(launch.id, 'verdict');
+        this.pendingKillReasons.set(launch.id, 'verdict');
       }
     }
 
-    await Promise.allSettled([...this.activeTasks, ...this.runningLaunchPromises.values()]);
+    // 待機中に追加されたタスク（起動通知後の終了要求、実行中のマージ照合など）も含め、空になるまで待つ
+    while (this.activeTasks.size > 0 || this.runningLaunchPromises.size > 0) {
+      await Promise.allSettled([...this.activeTasks, ...this.runningLaunchPromises.values()]);
+    }
   }
 
   // 起動予約を積む（§7.1.1）
@@ -268,6 +275,9 @@ export class JobCoordinator {
       });
       return;
     }
+
+    // 終了を確認できたので、過去の終了確認失敗で止めていた同じ枠の後続起動を再開できるようにする
+    this.blockedSlots.delete(launch.slot_id);
 
     // killed または already_gone の場合、起動がまだ終了通知を返していなければ end_reason を記録する
     const now = this.deps.now();
@@ -1141,6 +1151,13 @@ export class JobCoordinator {
       return;
     }
     this.mergeCheckRunning = true;
+    // 終了処理が台帳を閉じる前に照合の完了を待てるよう、実行中のタスクとして登録する
+    const task = this.runMergeCheckBody();
+    this.trackTask(task);
+    await task;
+  }
+
+  private async runMergeCheckBody(): Promise<void> {
     try {
       const awaitingTickets = this.deps.db
         .prepare("SELECT * FROM tickets WHERE state = 'awaiting_merge' AND work_seq > ? ORDER BY work_seq ASC")
