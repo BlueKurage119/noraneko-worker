@@ -76,3 +76,25 @@ edce852 と 45da562 で直したのは確認スクリプトの実機06と08〜11
 実機04  合格    1437ms  本線への push 試行: code=1, 参照増加=false, 権限拒否=true, dubious除外=true
 合格 1／不合格 0／未実行 0
 ```
+
+## main（5ad20fc）の起動係での全項目やり直し（Issue 5 の最初）
+
+`3beb62a` と `9d19907`（追跡差分の調べ方、打切り時に CLI グループを先に終了、`launch-cli` の出力の背圧）で CLI の起動経路が変わったため、監督が main の最終の版（5ad20fc）で6節の置き直しを行い、実機01〜11をすべてやり直した。設置物が main と同じことは、首席が diff で確かめた。
+
+```
+環境: macOS 26.7 (25.6.0) / git version 2.50.1 (Apple Git-155)
+実機01  合格    442ms   sudo -n 経由で起動係が応答し、未知操作を終了コード2で拒否
+実機02  合格    69ms    本線作業ツリーへの書込み試行: code=1, 権限拒否=true, 作成有無=false
+実機03  合格    38ms    本線 .git/refs/heads への書込み試行: code=1, 権限拒否=true
+実機04  合格    1138ms  本線への push 試行: 事前に参照なし=true, code=1, 参照増加=false, 権限拒否=true, dubious除外=true
+実機05  合格    1199ms  本線先頭更新後の直接 fetch: 新コミット=a60e9959abbc34a4c43f202c2553f3613464455e, fetch_code=0, cat-file=commit
+実機06  合格    3140ms  開始=93ae4157e588ef3b07a93026ab584bfbb546682d, 申告=93ae4157e588ef3b07a93026ab584bfbb546682d, 納品=225955193beaaf2649d50e3f8b6a9b4830bfa383, 取込み=225955193beaaf2649d50e3f8b6a9b4830bfa383, 親数=1, ツリー一致=true, main不変=true, 所有者一致=true, inode非共有=true, フック仕込み成功=true, フック発火なし=true, global設定不変=true
+実機07  合格    4071ms  CLI=claude, PGID=65808, 開始時刻=Wed Dec  9 14:43:34 2026, 起動時PG数=2, kill=killed, 残数=0, exit受信=true
+合格 7／不合格 0／未実行 0（--items 01-07 --kill-cli claude）
+実機08  合格    10206ms CLI=claude, 終了コード=0, コミット変化=true, 追跡差分=false
+実機09  合格    17658ms CLI=codex, 終了コード=0, コミット変化=true, 追跡差分=false
+実機10  合格    25734ms CLI=copilot, 終了コード=0, コミット変化=true, 追跡差分=false
+実機11  合格    43125ms CLI=agy, 終了コード=0, コミット変化=true, 追跡差分=false（--items 11 --agy-skip-permissions）
+```
+
+置き直しのコマンドの出力は、ログに含まれていない。
