@@ -1,0 +1,677 @@
+import { z } from 'zod';
+import { Commit, DeliveryRef, DeliveryReport, IndependenceResult, IsoTime, Sha256Hex, WorkNo } from './common.ts';
+import {
+  ApprovalKind,
+  ApprovalScope,
+  AuthorKind,
+  CliKind,
+  ModelVendor,
+  PauseReason,
+  Phase,
+  PostKind,
+  Route,
+  TicketState,
+  Vendor,
+} from './domain.ts';
+import { RejectCategory } from './rejection.ts';
+import { TriggerOp } from './transitions.ts';
+
+// 台帳の版（3.1）
+export const USER_VERSION = 1;
+
+const sqlList = (values: readonly string[]): string => values.map((v) => `'${v}'`).join(',');
+
+// JSON 列の中身のスキーマ（3.2）
+export const AcceptanceJson = z.array(z.string());
+export type AcceptanceJson = z.infer<typeof AcceptanceJson>;
+
+export const PauseReasonsJson = z.array(PauseReason);
+export type PauseReasonsJson = z.infer<typeof PauseReasonsJson>;
+
+export const ScopeWaitJson = z
+  .object({
+    before: TicketState,
+    next: TicketState,
+  })
+  .strict();
+export type ScopeWaitJson = z.infer<typeof ScopeWaitJson>;
+
+export const PausedStateSnapshotJson = z
+  .object({
+    paused_from_state: TicketState.nullable(),
+    pause_reasons: z.array(PauseReason),
+  })
+  .strict();
+export type PausedStateSnapshotJson = z.infer<typeof PausedStateSnapshotJson>;
+
+export const IndependenceDetailJson = IndependenceResult;
+export type IndependenceDetailJson = z.infer<typeof IndependenceDetailJson>;
+
+export const TagsJson = z.array(z.string());
+export type TagsJson = z.infer<typeof TagsJson>;
+
+export const ArgsJson = z.array(z.string());
+export type ArgsJson = z.infer<typeof ArgsJson>;
+
+export const ToJson = z.array(z.enum(['orchestrator', 'design', 'build', 'accept', 'supervisor']));
+export type ToJson = z.infer<typeof ToJson>;
+
+export const RefsJson = z.array(DeliveryRef);
+export type RefsJson = z.infer<typeof RefsJson>;
+
+export const OpenQuestionOptionsJson = z.array(
+  z
+    .object({
+      id: z.string(),
+      label: z.string(),
+    })
+    .strict(),
+);
+export type OpenQuestionOptionsJson = z.infer<typeof OpenQuestionOptionsJson>;
+
+export const DeliveryReportJson = DeliveryReport;
+export type DeliveryReportJson = z.infer<typeof DeliveryReportJson>;
+
+export const FindingsJson = z.array(
+  z
+    .object({
+      title: z.string(),
+      detail: z.string(),
+    })
+    .strict(),
+);
+export type FindingsJson = z.infer<typeof FindingsJson>;
+
+// 台帳の CREATE 文（17表とインデックス）
+export const LEDGER_DDL: readonly string[] = [
+  // DT-01 projects
+  `CREATE TABLE projects (
+  id                   INTEGER PRIMARY KEY,
+  name                 TEXT NOT NULL UNIQUE,
+  repo_path            TEXT NOT NULL,
+  default_base_branch  TEXT NOT NULL,
+  operation_mode       TEXT NOT NULL CHECK (operation_mode IN ('trial')),
+  supervisor_git_name  TEXT NOT NULL,
+  supervisor_git_email TEXT NOT NULL,
+  created_at           TEXT NOT NULL
+) STRICT;`,
+
+  // DT-03 tickets
+  `CREATE TABLE tickets (
+  id                     INTEGER PRIMARY KEY,
+  project_id             INTEGER NOT NULL REFERENCES projects(id),
+  work_seq               INTEGER NOT NULL UNIQUE,
+  work_no                TEXT NOT NULL UNIQUE,
+  requirement            TEXT NOT NULL,
+  acceptance_json        TEXT NOT NULL,
+  base_branch            TEXT NOT NULL,
+  work_branch            TEXT NOT NULL,
+  created_by             TEXT NOT NULL,
+  state                  TEXT NOT NULL CHECK (state IN (${sqlList(TicketState.options)})),
+  paused_from_state      TEXT CHECK (paused_from_state IN (${sqlList(TicketState.options)})),
+  pause_reasons_json     TEXT NOT NULL DEFAULT '[]',
+  scope_wait_json        TEXT,
+  route                  TEXT NOT NULL CHECK (route IN (${sqlList(Route.options)})),
+  approval_scope         TEXT CHECK (approval_scope IN (${sqlList(ApprovalScope.options)})),
+  return_count           INTEGER NOT NULL DEFAULT 0,
+  approved_design_commit TEXT,
+  accepted_commit        TEXT,
+  merge_check            TEXT CHECK (merge_check IN ('unchecked','unconfirmed')),
+  last_transition_seq    INTEGER NOT NULL,
+  created_at             TEXT NOT NULL,
+  updated_at             TEXT NOT NULL
+) STRICT;`,
+  `CREATE INDEX tickets_project_state ON tickets(project_id, state);`,
+
+  // DT-11 approval_records（他表から参照されるため先に作成）
+  `CREATE TABLE approval_records (
+  seq                INTEGER PRIMARY KEY,
+  ticket_id          INTEGER REFERENCES tickets(id),
+  project_id         INTEGER REFERENCES projects(id),
+  kind               TEXT NOT NULL CHECK (kind IN (${sqlList(ApprovalKind.options)})),
+  input_json         TEXT NOT NULL,
+  shown_target_json  TEXT NOT NULL,
+  config_version     TEXT,
+  device             TEXT NOT NULL,
+  at                 TEXT NOT NULL,
+  prev_hash          TEXT NOT NULL,
+  hash               TEXT NOT NULL UNIQUE,
+  invalidated_at     TEXT,
+  invalidated_reason TEXT
+) STRICT;`,
+  `CREATE INDEX approval_records_ticket ON approval_records(ticket_id, kind);`,
+
+  // DT-04 transitions
+  `CREATE TABLE transitions (
+  seq               INTEGER PRIMARY KEY,
+  ticket_id         INTEGER NOT NULL REFERENCES tickets(id),
+  ticket_seq        INTEGER NOT NULL,
+  transition_no     INTEGER NOT NULL CHECK (transition_no BETWEEN 1 AND 31),
+  operation         TEXT NOT NULL CHECK (operation IN (${sqlList(TriggerOp.options)})),
+  from_state        TEXT CHECK (from_state IN (${sqlList(TicketState.options)})),
+  to_state          TEXT NOT NULL CHECK (to_state IN (${sqlList(TicketState.options)})),
+  from_route        TEXT CHECK (from_route IN (${sqlList(Route.options)})),
+  to_route          TEXT NOT NULL CHECK (to_route IN (${sqlList(Route.options)})),
+  from_scope        TEXT CHECK (from_scope IN (${sqlList(ApprovalScope.options)})),
+  to_scope          TEXT CHECK (to_scope IN (${sqlList(ApprovalScope.options)})),
+  from_return_count INTEGER,
+  to_return_count   INTEGER NOT NULL,
+  from_paused_json  TEXT,
+  to_paused_json    TEXT,
+  actor_kind        TEXT NOT NULL CHECK (actor_kind IN (${sqlList(AuthorKind.options)})),
+  actor_ref         TEXT NOT NULL,
+  evidence_kind     TEXT CHECK (evidence_kind IN ('approval_record','delivery','verdict','approval_request','check_run','merge_evidence')),
+  evidence_ref      TEXT,
+  at                TEXT NOT NULL,
+  UNIQUE (ticket_id, ticket_seq)
+) STRICT;`,
+
+  // DT-05 rosters・roster_slots
+  `CREATE TABLE rosters (
+  id                       INTEGER PRIMARY KEY,
+  ticket_id                INTEGER NOT NULL REFERENCES tickets(id),
+  version                  INTEGER NOT NULL,
+  proposed_by              TEXT NOT NULL,
+  independence_ok          INTEGER NOT NULL,
+  independence_detail_json TEXT NOT NULL,
+  approved_record_seq      INTEGER REFERENCES approval_records(seq),
+  created_at               TEXT NOT NULL,
+  UNIQUE (ticket_id, version)
+) STRICT;`,
+
+  `CREATE TABLE roster_slots (
+  id                    INTEGER PRIMARY KEY,
+  roster_id             INTEGER NOT NULL REFERENCES rosters(id),
+  phase                 TEXT NOT NULL CHECK (phase IN (${sqlList(Phase.options)})),
+  is_lead               INTEGER NOT NULL CHECK (is_lead = 1),
+  vendor                TEXT NOT NULL CHECK (vendor IN (${sqlList(Vendor.options)})),
+  cli                   TEXT NOT NULL CHECK (cli IN (${sqlList(CliKind.options)})),
+  model                 TEXT NOT NULL,
+  model_vendor          TEXT NOT NULL CHECK (model_vendor IN (${sqlList(ModelVendor.options)})),
+  in_table              INTEGER NOT NULL,
+  same_vendor_exception INTEGER NOT NULL DEFAULT 0 CHECK (same_vendor_exception = 0),
+  UNIQUE (roster_id, phase)
+) STRICT;`,
+
+  // DT-08 clones
+  `CREATE TABLE clones (
+  id           INTEGER PRIMARY KEY,
+  slot_id      INTEGER NOT NULL UNIQUE REFERENCES roster_slots(id),
+  path         TEXT NOT NULL UNIQUE,
+  owner_user   TEXT NOT NULL,
+  base_commit  TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  discarded_at TEXT
+) STRICT;`,
+
+  // DT-06 assignees（launches と相互参照）
+  `CREATE TABLE assignees (
+  id                INTEGER PRIMARY KEY,
+  slot_id           INTEGER NOT NULL REFERENCES roster_slots(id),
+  vendor            TEXT NOT NULL,
+  model             TEXT NOT NULL,
+  display_name      TEXT,
+  tags_json         TEXT NOT NULL DEFAULT '[]',
+  available         INTEGER NOT NULL DEFAULT 1,
+  git_author_name   TEXT NOT NULL,
+  git_author_email  TEXT NOT NULL,
+  assigned_at       TEXT NOT NULL,
+  released_at       TEXT,
+  release_reason    TEXT,
+  claimed_at        TEXT,
+  claimed_launch_id INTEGER REFERENCES launches(id)
+) STRICT;`,
+  `CREATE UNIQUE INDEX assignees_one_active ON assignees(slot_id) WHERE released_at IS NULL;`,
+  `CREATE UNIQUE INDEX assignees_one_claim  ON assignees(slot_id) WHERE claimed_at IS NOT NULL;`,
+
+  // DT-07 launches
+  `CREATE TABLE launches (
+  id            INTEGER PRIMARY KEY,
+  assignee_id   INTEGER NOT NULL REFERENCES assignees(id),
+  ticket_id     INTEGER NOT NULL REFERENCES tickets(id),
+  slot_id       INTEGER NOT NULL REFERENCES roster_slots(id),
+  generation    INTEGER NOT NULL,
+  token_hash    TEXT NOT NULL UNIQUE,
+  os_user       TEXT NOT NULL,
+  cli           TEXT NOT NULL,
+  args_json     TEXT NOT NULL,
+  home          TEXT NOT NULL,
+  path_env      TEXT NOT NULL,
+  clone_id      INTEGER NOT NULL REFERENCES clones(id),
+  start_commit  TEXT,
+  pgid          INTEGER,
+  pg_started_at TEXT,
+  deadline_at   TEXT NOT NULL,
+  started_at    TEXT NOT NULL,
+  ended_at      TEXT,
+  end_reason    TEXT CHECK (end_reason IN ('exited','waiting','timeout','killed','launch_failed')),
+  exit_code     INTEGER,
+  revoked_at    TEXT,
+  revoke_reason TEXT CHECK (revoke_reason IN ('delivered','verdict','exited','hub_restart','killed')),
+  UNIQUE (assignee_id, generation)
+) STRICT;`,
+  `CREATE INDEX launches_open ON launches(ended_at) WHERE ended_at IS NULL;`,
+
+  // DT-09 posts
+  `CREATE TABLE posts (
+  id          INTEGER PRIMARY KEY,
+  ticket_id   INTEGER NOT NULL REFERENCES tickets(id),
+  thread_seq  INTEGER NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN (${sqlList(PostKind.options)})),
+  author_kind TEXT NOT NULL CHECK (author_kind IN (${sqlList(AuthorKind.options)})),
+  author_ref  TEXT NOT NULL,
+  to_json     TEXT NOT NULL DEFAULT '[]',
+  summary     TEXT NOT NULL,
+  refs_json   TEXT NOT NULL DEFAULT '[]',
+  at          TEXT NOT NULL,
+  UNIQUE (ticket_id, thread_seq)
+) STRICT;`,
+
+  // DT-10 approval_requests・open_questions
+  `CREATE TABLE approval_requests (
+  id              INTEGER PRIMARY KEY,
+  ticket_id       INTEGER NOT NULL REFERENCES tickets(id),
+  design_commit   TEXT NOT NULL,
+  design_doc_path TEXT NOT NULL,
+  key_points      TEXT NOT NULL,
+  deferred_points TEXT NOT NULL,
+  created_by      TEXT NOT NULL,
+  created_at      TEXT NOT NULL
+) STRICT;`,
+
+  `CREATE TABLE open_questions (
+  id                    INTEGER PRIMARY KEY,
+  request_id            INTEGER NOT NULL REFERENCES approval_requests(id),
+  question_no           TEXT NOT NULL,
+  question              TEXT NOT NULL,
+  options_json          TEXT NOT NULL,
+  recommended_option    TEXT,
+  recommendation_reason TEXT,
+  free_text_allowed     INTEGER NOT NULL,
+  answer_option         TEXT,
+  answer_text           TEXT,
+  answered_record_seq   INTEGER REFERENCES approval_records(seq),
+  UNIQUE (request_id, question_no)
+) STRICT;`,
+
+  // DT-12 deliveries
+  `CREATE TABLE deliveries (
+  id                  INTEGER PRIMARY KEY,
+  ticket_id           INTEGER NOT NULL REFERENCES tickets(id),
+  assignee_id         INTEGER NOT NULL REFERENCES assignees(id),
+  launch_id           INTEGER NOT NULL REFERENCES launches(id),
+  kind                TEXT NOT NULL CHECK (kind IN ('deliverable','verdict')),
+  phase               TEXT NOT NULL CHECK (phase IN (${sqlList(Phase.options)})),
+  declared_commit     TEXT,
+  delivery_commit     TEXT,
+  report_json         TEXT,
+  verdict             TEXT CHECK (verdict IN ('pass','fail')),
+  findings_json       TEXT,
+  proposed_return     TEXT CHECK (proposed_return IN ('building','designing')),
+  decided_return      TEXT CHECK (decided_return IN ('building','designing')),
+  decided_at          TEXT,
+  approval_record_seq INTEGER REFERENCES approval_records(seq),
+  at                  TEXT NOT NULL
+) STRICT;`,
+  `CREATE INDEX deliveries_ticket ON deliveries(ticket_id, kind);`,
+
+  // DT-13 check_runs・check_items
+  `CREATE TABLE check_runs (
+  id              INTEGER PRIMARY KEY,
+  ticket_id       INTEGER NOT NULL REFERENCES tickets(id),
+  target_commit   TEXT NOT NULL,
+  os_user         TEXT NOT NULL,
+  all_required_ok INTEGER,
+  started_at      TEXT NOT NULL,
+  ended_at        TEXT
+) STRICT;`,
+
+  `CREATE TABLE check_items (
+  run_id           INTEGER NOT NULL REFERENCES check_runs(id),
+  idx              INTEGER NOT NULL,
+  name             TEXT NOT NULL,
+  required         INTEGER NOT NULL,
+  ok               INTEGER NOT NULL,
+  exit_code        INTEGER,
+  duration_ms      INTEGER NOT NULL,
+  log_path         TEXT NOT NULL,
+  output_truncated INTEGER NOT NULL,
+  PRIMARY KEY (run_id, idx)
+) STRICT;`,
+
+  // DT-20 idempotency
+  `CREATE TABLE idempotency (
+  caller_kind    TEXT NOT NULL CHECK (caller_kind IN ('orchestrator','launch','ui')),
+  caller_ref     TEXT NOT NULL,
+  idem_key       TEXT NOT NULL,
+  operation      TEXT NOT NULL,
+  content_digest TEXT NOT NULL,
+  status         TEXT NOT NULL CHECK (status IN ('in_progress','accepted','rejected','unchanged','retryable')),
+  response_json  TEXT,
+  created_at     TEXT NOT NULL,
+  finished_at    TEXT,
+  PRIMARY KEY (caller_kind, caller_ref, idem_key)
+) STRICT;`,
+
+  // DT-22 operation_log
+  `CREATE TABLE operation_log (
+  id              INTEGER PRIMARY KEY,
+  at              TEXT NOT NULL,
+  caller_kind     TEXT NOT NULL CHECK (caller_kind IN ('orchestrator','launch','ui','hub','unknown')),
+  caller_ref      TEXT NOT NULL,
+  operation       TEXT NOT NULL,
+  target          TEXT,
+  result          TEXT NOT NULL CHECK (result IN ('accepted','rejected','unchanged','in_progress')),
+  reject_category TEXT,
+  detail          TEXT
+) STRICT;`,
+  `CREATE INDEX operation_log_at ON operation_log(at);`,
+];
+
+// 各表の行の型（zod スキーマから導く）
+export const ProjectRow = z
+  .object({
+    id: z.number().int(),
+    name: z.string(),
+    repo_path: z.string(),
+    default_base_branch: z.string(),
+    operation_mode: z.literal('trial'),
+    supervisor_git_name: z.string(),
+    supervisor_git_email: z.string(),
+    created_at: IsoTime,
+  })
+  .strict();
+export type ProjectRow = z.infer<typeof ProjectRow>;
+
+export const TicketRow = z
+  .object({
+    id: z.number().int(),
+    project_id: z.number().int(),
+    work_seq: z.number().int(),
+    work_no: WorkNo,
+    requirement: z.string(),
+    acceptance_json: z.string(),
+    base_branch: z.string(),
+    work_branch: z.string(),
+    created_by: z.string(),
+    state: TicketState,
+    paused_from_state: TicketState.nullable(),
+    pause_reasons_json: z.string(),
+    scope_wait_json: z.string().nullable(),
+    route: Route,
+    approval_scope: ApprovalScope.nullable(),
+    return_count: z.number().int(),
+    approved_design_commit: Commit.nullable(),
+    accepted_commit: Commit.nullable(),
+    merge_check: z.enum(['unchecked', 'unconfirmed']).nullable(),
+    last_transition_seq: z.number().int(),
+    created_at: IsoTime,
+    updated_at: IsoTime,
+  })
+  .strict();
+export type TicketRow = z.infer<typeof TicketRow>;
+
+export const LedgerTransitionRow = z
+  .object({
+    seq: z.number().int(),
+    ticket_id: z.number().int(),
+    ticket_seq: z.number().int(),
+    transition_no: z.number().int().min(1).max(31),
+    operation: TriggerOp,
+    from_state: TicketState.nullable(),
+    to_state: TicketState,
+    from_route: Route.nullable(),
+    to_route: Route,
+    from_scope: ApprovalScope.nullable(),
+    to_scope: ApprovalScope.nullable(),
+    from_return_count: z.number().int().nullable(),
+    to_return_count: z.number().int(),
+    from_paused_json: z.string().nullable(),
+    to_paused_json: z.string().nullable(),
+    actor_kind: AuthorKind,
+    actor_ref: z.string(),
+    evidence_kind: z
+      .enum(['approval_record', 'delivery', 'verdict', 'approval_request', 'check_run', 'merge_evidence'])
+      .nullable(),
+    evidence_ref: z.string().nullable(),
+    at: IsoTime,
+  })
+  .strict();
+export type LedgerTransitionRow = z.infer<typeof LedgerTransitionRow>;
+
+export const RosterRow = z
+  .object({
+    id: z.number().int(),
+    ticket_id: z.number().int(),
+    version: z.number().int(),
+    proposed_by: z.string(),
+    independence_ok: z.number().int(),
+    independence_detail_json: z.string(),
+    approved_record_seq: z.number().int().nullable(),
+    created_at: IsoTime,
+  })
+  .strict();
+export type RosterRow = z.infer<typeof RosterRow>;
+
+export const RosterSlotRow = z
+  .object({
+    id: z.number().int(),
+    roster_id: z.number().int(),
+    phase: Phase,
+    is_lead: z.literal(1),
+    vendor: Vendor,
+    cli: CliKind,
+    model: z.string(),
+    model_vendor: ModelVendor,
+    in_table: z.number().int(),
+    same_vendor_exception: z.literal(0),
+  })
+  .strict();
+export type RosterSlotRow = z.infer<typeof RosterSlotRow>;
+
+export const AssigneeRow = z
+  .object({
+    id: z.number().int(),
+    slot_id: z.number().int(),
+    vendor: z.string(),
+    model: z.string(),
+    display_name: z.string().nullable(),
+    tags_json: z.string(),
+    available: z.number().int(),
+    git_author_name: z.string(),
+    git_author_email: z.string(),
+    assigned_at: IsoTime,
+    released_at: IsoTime.nullable(),
+    release_reason: z.string().nullable(),
+    claimed_at: IsoTime.nullable(),
+    claimed_launch_id: z.number().int().nullable(),
+  })
+  .strict();
+export type AssigneeRow = z.infer<typeof AssigneeRow>;
+
+export const LaunchRow = z
+  .object({
+    id: z.number().int(),
+    assignee_id: z.number().int(),
+    ticket_id: z.number().int(),
+    slot_id: z.number().int(),
+    generation: z.number().int(),
+    token_hash: Sha256Hex,
+    os_user: z.string(),
+    cli: z.string(),
+    args_json: z.string(),
+    home: z.string(),
+    path_env: z.string(),
+    clone_id: z.number().int(),
+    start_commit: Commit.nullable(),
+    pgid: z.number().int().nullable(),
+    pg_started_at: z.string().nullable(),
+    deadline_at: IsoTime,
+    started_at: IsoTime,
+    ended_at: IsoTime.nullable(),
+    end_reason: z.enum(['exited', 'waiting', 'timeout', 'killed', 'launch_failed']).nullable(),
+    exit_code: z.number().int().nullable(),
+    revoked_at: IsoTime.nullable(),
+    revoke_reason: z.enum(['delivered', 'verdict', 'exited', 'hub_restart', 'killed']).nullable(),
+  })
+  .strict();
+export type LaunchRow = z.infer<typeof LaunchRow>;
+
+export const CloneRow = z
+  .object({
+    id: z.number().int(),
+    slot_id: z.number().int(),
+    path: z.string(),
+    owner_user: z.string(),
+    base_commit: Commit,
+    created_at: IsoTime,
+    discarded_at: IsoTime.nullable(),
+  })
+  .strict();
+export type CloneRow = z.infer<typeof CloneRow>;
+
+export const PostRow = z
+  .object({
+    id: z.number().int(),
+    ticket_id: z.number().int(),
+    thread_seq: z.number().int(),
+    kind: PostKind,
+    author_kind: AuthorKind,
+    author_ref: z.string(),
+    to_json: z.string(),
+    summary: z.string(),
+    refs_json: z.string(),
+    at: IsoTime,
+  })
+  .strict();
+export type PostRow = z.infer<typeof PostRow>;
+
+export const ApprovalRequestRow = z
+  .object({
+    id: z.number().int(),
+    ticket_id: z.number().int(),
+    design_commit: Commit,
+    design_doc_path: z.string(),
+    key_points: z.string(),
+    deferred_points: z.string(),
+    created_by: z.string(),
+    created_at: IsoTime,
+  })
+  .strict();
+export type ApprovalRequestRow = z.infer<typeof ApprovalRequestRow>;
+
+export const OpenQuestionRow = z
+  .object({
+    id: z.number().int(),
+    request_id: z.number().int(),
+    question_no: z.string(),
+    question: z.string(),
+    options_json: z.string(),
+    recommended_option: z.string().nullable(),
+    recommendation_reason: z.string().nullable(),
+    free_text_allowed: z.number().int(),
+    answer_option: z.string().nullable(),
+    answer_text: z.string().nullable(),
+    answered_record_seq: z.number().int().nullable(),
+  })
+  .strict();
+export type OpenQuestionRow = z.infer<typeof OpenQuestionRow>;
+
+export const ApprovalRecordRow = z
+  .object({
+    seq: z.number().int(),
+    ticket_id: z.number().int().nullable(),
+    project_id: z.number().int().nullable(),
+    kind: ApprovalKind,
+    input_json: z.string(),
+    shown_target_json: z.string(),
+    config_version: z.string().nullable(),
+    device: z.string(),
+    at: IsoTime,
+    prev_hash: Sha256Hex,
+    hash: Sha256Hex,
+    invalidated_at: IsoTime.nullable(),
+    invalidated_reason: z.string().nullable(),
+  })
+  .strict();
+export type ApprovalRecordRow = z.infer<typeof ApprovalRecordRow>;
+
+export const DeliveryRow = z
+  .object({
+    id: z.number().int(),
+    ticket_id: z.number().int(),
+    assignee_id: z.number().int(),
+    launch_id: z.number().int(),
+    kind: z.enum(['deliverable', 'verdict']),
+    phase: Phase,
+    declared_commit: Commit.nullable(),
+    delivery_commit: Commit.nullable(),
+    report_json: z.string().nullable(),
+    verdict: z.enum(['pass', 'fail']).nullable(),
+    findings_json: z.string().nullable(),
+    proposed_return: z.enum(['building', 'designing']).nullable(),
+    decided_return: z.enum(['building', 'designing']).nullable(),
+    decided_at: IsoTime.nullable(),
+    approval_record_seq: z.number().int().nullable(),
+    at: IsoTime,
+  })
+  .strict();
+export type DeliveryRow = z.infer<typeof DeliveryRow>;
+
+export const CheckRunRow = z
+  .object({
+    id: z.number().int(),
+    ticket_id: z.number().int(),
+    target_commit: Commit,
+    os_user: z.string(),
+    all_required_ok: z.number().int().nullable(),
+    started_at: IsoTime,
+    ended_at: IsoTime.nullable(),
+  })
+  .strict();
+export type CheckRunRow = z.infer<typeof CheckRunRow>;
+
+export const CheckItemRow = z
+  .object({
+    run_id: z.number().int(),
+    idx: z.number().int(),
+    name: z.string(),
+    required: z.number().int(),
+    ok: z.number().int(),
+    exit_code: z.number().int().nullable(),
+    duration_ms: z.number().int(),
+    log_path: z.string(),
+    output_truncated: z.number().int(),
+  })
+  .strict();
+export type CheckItemRow = z.infer<typeof CheckItemRow>;
+
+export const IdempotencyRow = z
+  .object({
+    caller_kind: z.enum(['orchestrator', 'launch', 'ui']),
+    caller_ref: z.string(),
+    idem_key: z.string(),
+    operation: z.string(),
+    content_digest: Sha256Hex,
+    status: z.enum(['in_progress', 'accepted', 'rejected', 'unchanged', 'retryable']),
+    response_json: z.string().nullable(),
+    created_at: IsoTime,
+    finished_at: IsoTime.nullable(),
+  })
+  .strict();
+export type IdempotencyRow = z.infer<typeof IdempotencyRow>;
+
+export const OperationLogRow = z
+  .object({
+    id: z.number().int(),
+    at: IsoTime,
+    caller_kind: z.enum(['orchestrator', 'launch', 'ui', 'hub', 'unknown']),
+    caller_ref: z.string(),
+    operation: z.string(),
+    target: z.string().nullable(),
+    result: z.enum(['accepted', 'rejected', 'unchanged', 'in_progress']),
+    reject_category: RejectCategory.nullable(),
+    detail: z.string().nullable(),
+  })
+  .strict();
+export type OperationLogRow = z.infer<typeof OperationLogRow>;

@@ -1,0 +1,112 @@
+import type { Commit, WorkNo } from './common.ts';
+import type { Envelope } from './envelope.ts';
+import type {
+  CloneStatusRequest,
+  CloneStatusResult,
+  CreateCloneRequest,
+  CreateCloneResult,
+  ExitFrame,
+  KillProcessGroupRequest,
+  KillProcessGroupResult,
+  LaunchCliRequest,
+  LauncherError,
+  LaunchFrame,
+  MakeDeliveryCommitRequest,
+  MakeDeliveryCommitResult,
+  RunChecksRequest,
+  RunChecksResult,
+  VerifyInstructionsRequest,
+  VerifyInstructionsResult,
+  WriteFileRequest,
+  WriteFileResult,
+} from './launcher.ts';
+import type {
+  BoardOutput,
+  DesignApprovalInput,
+  DesignApprovalOutput,
+  PendingStampsOutput,
+  TicketDetailOutput,
+  TicketListOutput,
+} from './ui-api.ts';
+
+// 起動係の操作結果（6.5）
+export type LauncherResult<R> = { ok: true; result: R } | { ok: false; error: LauncherError };
+
+// ハブ側の起動係呼び出し口（Issue 3 が src/hubgit/ に実装する）
+export interface LauncherPort {
+  createClone(req: CreateCloneRequest): Promise<LauncherResult<CreateCloneResult>>;
+  writeFile(req: WriteFileRequest): Promise<LauncherResult<WriteFileResult>>;
+  launchCli(req: LaunchCliRequest, onFrame: (f: LaunchFrame) => void): Promise<LauncherResult<{ exit: ExitFrame }>>;
+  cloneStatus(req: CloneStatusRequest): Promise<LauncherResult<CloneStatusResult>>;
+  makeDeliveryCommit(req: MakeDeliveryCommitRequest): Promise<LauncherResult<MakeDeliveryCommitResult>>;
+  runChecks(req: RunChecksRequest): Promise<LauncherResult<RunChecksResult>>;
+  killProcessGroup(req: KillProcessGroupRequest): Promise<LauncherResult<KillProcessGroupResult>>;
+  verifyInstructions(req: VerifyInstructionsRequest): Promise<LauncherResult<VerifyInstructionsResult>>;
+}
+
+// ハブ側の Git 操作（Issue 3 が src/hubgit/ に実装する）
+export interface FetchDeliveryRequest {
+  repo_path: string;
+  clone_path: string;
+  commit: Commit;
+  work_no: WorkNo;
+  delivery_id: number;
+}
+
+export type FetchDeliveryResult =
+  | { ok: true; ref: string; fetched_commit: Commit }
+  | { ok: false; reason: 'fetch_failed' | 'commit_mismatch' | 'ref_exists'; message: string };
+
+export interface AdvanceWorkBranchRequest {
+  repo_path: string;
+  work_branch: string;
+  new_commit: Commit;
+  expected_old: Commit | null;
+}
+
+export type AdvanceWorkBranchResult =
+  | { ok: true; ref: string; old: Commit | null; new: Commit }
+  | { ok: false; reason: 'old_mismatch' | 'not_descendant'; actual_old: Commit | null; message: string };
+
+export interface MergeEvidenceRequest {
+  repo_path: string;
+  base_branch: string;
+  work_branch: string;
+  accepted_commit: Commit;
+  supervisor: { name: string; email: string };
+}
+
+export interface MergeEvidence {
+  base_head: Commit;
+  merged: boolean;
+  how: 'merge_commit' | 'fast_forward' | 'squash_or_other' | 'not_merged';
+  merge_commit: Commit | null;
+  work_side_head: Commit | null;
+  committer: { name: string; email: string } | null;
+  by_supervisor: boolean | null;
+  commits_after_accept: Commit[];
+}
+
+export interface HubGitPort {
+  // ① 納品コミットをハッシュ指定で専用の参照へ取り込む。本線のブランチは動かさない
+  fetchDelivery(req: FetchDeliveryRequest): Promise<FetchDeliveryResult>;
+  // ② 本線リポジトリの作業ブランチを、取り込んだコミットへ進める（比較付きの更新）
+  advanceWorkBranch(req: AdvanceWorkBranchRequest): Promise<AdvanceWorkBranchResult>;
+  isAncestor(req: { repo_path: string; ancestor: Commit; descendant: Commit }): Promise<boolean>;
+  branchHead(req: { repo_path: string; branch: string }): Promise<Commit | null>;
+  // ③ 完了判定（PR-212、試行時）の材料
+  mergeEvidence(req: MergeEvidenceRequest): Promise<MergeEvidence>;
+  readFileAt(req: { repo_path: string; commit: Commit; path: string }): Promise<string | null>;
+}
+
+// 判子の画面からハブを呼ぶ接ぎ口（7.5。Issue 2 が実装する）
+export interface StampService {
+  listTickets(q: { project?: string }): Promise<Envelope<TicketListOutput>>;
+  getTicket(workNo: WorkNo): Promise<Envelope<TicketDetailOutput>>;
+  listPendingStamps(): Promise<Envelope<PendingStampsOutput>>;
+  submitDesignApproval(
+    input: DesignApprovalInput,
+    session: { session_ref: string },
+  ): Promise<Envelope<DesignApprovalOutput>>;
+  getBoard(workNo: WorkNo, q: { after_post_id?: number; limit?: number }): Promise<Envelope<BoardOutput>>;
+}
