@@ -77,6 +77,7 @@ export class JobCoordinator {
   private readonly failedBranchUpdates = new Set<number>();
   private readonly blockedSlots = new Set<number>();
   private readonly pendingKillReasons = new Map<number, 'delivered' | 'verdict' | 'timeout'>();
+  private readonly requestedEndReasons = new Map<number, 'delivered' | 'verdict' | 'timeout'>();
   private readonly runningLaunchPromises = new Map<number, Promise<void>>();
   private readonly launchTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private readonly deliveryIdReservations = new Map<string, number>();
@@ -133,9 +134,11 @@ export class JobCoordinator {
   // バックグラウンドタスクを追跡登録する（CLI プロセス自体の終了待ちには使わない）
   private trackTask(promise: Promise<void>): void {
     this.activeTasks.add(promise);
-    void promise.finally(() => {
-      this.activeTasks.delete(promise);
-    });
+    void promise
+      .catch(() => undefined)
+      .finally(() => {
+        this.activeTasks.delete(promise);
+      });
   }
 
   // テスト用：キューおよび実行中の全ジョブの完了を待つ
@@ -149,7 +152,7 @@ export class JobCoordinator {
         }
       }
       if (this.activeTasks.size > 0) {
-        await Promise.allSettled([...this.activeTasks, ...this.runningLaunchPromises.values()]);
+        await Promise.allSettled([...this.activeTasks]);
       }
     }
   }
@@ -214,6 +217,7 @@ export class JobCoordinator {
   }
 
   async killLaunch(launchId: number, reason: 'delivered' | 'verdict' | 'timeout'): Promise<void> {
+    this.requestedEndReasons.set(launchId, reason);
     const raw = this.deps.db.prepare('SELECT * FROM launches WHERE id = ?').get(launchId);
     if (raw === undefined) {
       return;
@@ -269,11 +273,13 @@ export class JobCoordinator {
     const now = this.deps.now();
     withImmediateTransaction(this.deps.db, () => {
       const current = LaunchRow.parse(this.deps.db.prepare('SELECT * FROM launches WHERE id = ?').get(launchId));
+      const endReason = reason === 'timeout' ? 'timeout' : 'killed';
       if (current.ended_at === null) {
-        const endReason = reason === 'timeout' ? 'timeout' : 'killed';
         this.deps.db
           .prepare('UPDATE launches SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL')
           .run(now, endReason, launchId);
+      } else if (reason === 'timeout' && current.end_reason !== 'timeout') {
+        this.deps.db.prepare('UPDATE launches SET end_reason = ? WHERE id = ?').run('timeout', launchId);
       }
     });
   }
@@ -297,16 +303,25 @@ export class JobCoordinator {
           if (this.stopped) return;
         }
         try {
-          await this.deps.git.advanceWorkBranch({
-            repo_path: params.repoPath,
-            work_branch: params.workBranch,
-            new_commit: params.newCommit,
-            expected_old: params.expectedOld,
-          });
-          const actualHead = await this.deps.git.branchHead({
-            repo_path: params.repoPath,
-            branch: params.workBranch,
-          });
+          try {
+            await this.deps.git.advanceWorkBranch({
+              repo_path: params.repoPath,
+              work_branch: params.workBranch,
+              new_commit: params.newCommit,
+              expected_old: params.expectedOld,
+            });
+          } catch {
+            // 更新結果にかかわらず branchHead で先頭を照合する（§7.2.3）
+          }
+          let actualHead: Commit | null = null;
+          try {
+            actualHead = await this.deps.git.branchHead({
+              repo_path: params.repoPath,
+              branch: params.workBranch,
+            });
+          } catch {
+            actualHead = null;
+          }
           if (actualHead !== params.newCommit) {
             this.failedBranchUpdates.add(params.ticketId);
             const now = this.deps.now();
@@ -383,12 +398,18 @@ export class JobCoordinator {
       return Number(res.lastInsertRowid);
     });
 
-    const portRes = await this.deps.launcher.runChecks({
-      repo_path: params.project.repo_path,
-      target_commit: params.targetCommit,
-      commands: params.project.checks,
-      run_id: runId,
-    });
+    let portRes: Awaited<ReturnType<LauncherPort['runChecks']>>;
+    try {
+      portRes = await this.deps.launcher.runChecks({
+        repo_path: params.project.repo_path,
+        target_commit: params.targetCommit,
+        commands: params.project.checks,
+        run_id: runId,
+      });
+    } catch {
+      this.recordCheckInfraFailure(runId, params.ticketId, 'run_checks_exception', this.deps.now());
+      return;
+    }
 
     const endAt = this.deps.now();
     if (!portRes.ok) {
@@ -564,8 +585,21 @@ export class JobCoordinator {
         .all(slot.id)
         .map((r) => LaunchRow.parse(r));
       for (const old of openPrev) {
-        await this.killLaunch(old.id, 'timeout');
+        const killReason: 'delivered' | 'verdict' | 'timeout' =
+          old.revoke_reason === 'delivered' || old.revoke_reason === 'verdict' ? old.revoke_reason : 'timeout';
+        await this.killLaunch(old.id, killReason);
         if (this.blockedSlots.has(slot.id)) {
+          return;
+        }
+        const stillOpen = LaunchRow.parse(this.deps.db.prepare('SELECT * FROM launches WHERE id = ?').get(old.id));
+        if (stillOpen.ended_at === null) {
+          const running = this.runningLaunchPromises.get(slot.id);
+          if (running !== undefined) {
+            await running.catch(() => undefined);
+          }
+        }
+        const afterWait = LaunchRow.parse(this.deps.db.prepare('SELECT * FROM launches WHERE id = ?').get(old.id));
+        if (afterWait.ended_at === null) {
           return;
         }
       }
@@ -581,7 +615,7 @@ export class JobCoordinator {
 
       // クローン作成・D-2 再起動時新クローン（§7.1.3）
       const nextGen = res.expectedMaxGen + 1;
-      const cloneResult = await this.ensureCloneForLaunch(ticket, project, slot.id, nextGen, startCommit);
+      const cloneResult = await this.ensureCloneForLaunch(ticket, project, slot.id, nextGen, startCommit, assignee);
       if (cloneResult === null) {
         return;
       }
@@ -758,7 +792,10 @@ export class JobCoordinator {
     return { ticket, project, slot, roster: latestRoster.roster };
   }
 
-  private ensureAssignee(slot: { id: number; vendor: string; model: string }, phase: Phase): AssigneeRow {
+  private ensureAssignee(
+    slot: { id: number; vendor: string; model_vendor: string; model: string },
+    phase: Phase,
+  ): AssigneeRow {
     const existing = this.deps.db
       .prepare('SELECT * FROM assignees WHERE slot_id = ? AND released_at IS NULL LIMIT 1')
       .get(slot.id);
@@ -775,7 +812,7 @@ export class JobCoordinator {
           git_author_name, git_author_email, assigned_at, released_at, release_reason, claimed_at, claimed_launch_id
         ) VALUES (?, ?, ?, NULL, '[]', 1, ?, ?, ?, NULL, NULL, NULL, NULL)`,
       )
-      .run(slot.id, slot.vendor, slot.model, authorName, authorEmail, now);
+      .run(slot.id, slot.model_vendor, slot.model, authorName, authorEmail, now);
     return AssigneeRow.parse(
       this.deps.db.prepare('SELECT * FROM assignees WHERE id = ?').get(Number(res.lastInsertRowid)),
     );
@@ -811,6 +848,7 @@ export class JobCoordinator {
     slotId: number,
     generation: number,
     startCommit: Commit,
+    assignee: AssigneeRow,
   ): Promise<{ cloneId: number; clonePath: string } | null> {
     const existingRaw = this.deps.db.prepare('SELECT * FROM clones WHERE slot_id = ?').get(slotId);
     const cloneSuffix = generation === 1 ? `${slotId}` : `${slotId}-g${generation}`;
@@ -823,8 +861,8 @@ export class JobCoordinator {
       work_branch: ticket.work_branch,
       clone_path: clonePath,
       author: {
-        name: `Noraneko slot ${slotId}`,
-        email: `noraneko-slot-${slotId}@example.invalid`,
+        name: assignee.git_author_name,
+        email: assignee.git_author_email,
       },
     });
     if (!createRes.ok || createRes.result.head !== startCommit) {
@@ -1019,18 +1057,20 @@ export class JobCoordinator {
           }
         } else if (frame.type === 'exit') {
           const now = this.deps.now();
+          const reqReason = this.requestedEndReasons.get(launchId);
+          const resolvedEndReason = reqReason === 'timeout' ? 'timeout' : reqReason !== undefined ? 'killed' : 'exited';
           withImmediateTransaction(this.deps.db, () => {
             this.deps.db
               .prepare(
                 `UPDATE launches
                  SET ended_at = COALESCE(ended_at, ?),
-                     end_reason = COALESCE(end_reason, 'exited'),
+                     end_reason = COALESCE(end_reason, ?),
                      exit_code = COALESCE(exit_code, ?),
                      revoked_at = COALESCE(revoked_at, ?),
                      revoke_reason = COALESCE(revoke_reason, 'exited')
                  WHERE id = ?`,
               )
-              .run(now, frame.code, now, launchId);
+              .run(now, resolvedEndReason, frame.code, now, launchId);
           });
         } else if (frame.type === 'error') {
           this.recordLaunchFailure(ticketId, launchId, `launch_frame_${frame.error.code}`);
@@ -1047,21 +1087,24 @@ export class JobCoordinator {
         this.recordLaunchFailure(ticketId, launchId, `launch_cli_${res.error.code}`);
       } else {
         const now = this.deps.now();
+        const reqReason = this.requestedEndReasons.get(launchId);
+        const resolvedEndReason = reqReason === 'timeout' ? 'timeout' : reqReason !== undefined ? 'killed' : 'exited';
         withImmediateTransaction(this.deps.db, () => {
           this.deps.db
             .prepare(
               `UPDATE launches
                SET ended_at = COALESCE(ended_at, ?),
-                   end_reason = COALESCE(end_reason, 'exited'),
+                   end_reason = COALESCE(end_reason, ?),
                    exit_code = COALESCE(exit_code, ?),
                    revoked_at = COALESCE(revoked_at, ?),
                    revoke_reason = COALESCE(revoke_reason, 'exited')
                WHERE id = ?`,
             )
-            .run(now, res.result.exit.code, now, launchId);
+            .run(now, resolvedEndReason, res.result.exit.code, now, launchId);
         });
       }
     } finally {
+      this.requestedEndReasons.delete(launchId);
       this.runningLaunchPromises.delete(slotId);
     }
   }
@@ -1087,6 +1130,7 @@ export class JobCoordinator {
       }
     });
     if (shouldKill) {
+      this.requestedEndReasons.set(launchId, 'timeout');
       await this.killLaunch(launchId, 'timeout');
     }
   }

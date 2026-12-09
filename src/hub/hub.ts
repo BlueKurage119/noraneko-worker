@@ -57,6 +57,8 @@ export interface HubInstance {
   readonly minAcceptTicketWorkSeq: number;
   isAccepting(): boolean;
   stopAccepting(): void;
+  startPeriodicTasks(): void;
+  stopPeriodicTasks(): void;
   createMcpServer(resolveCaller: () => AuthenticatedCaller): ReturnType<typeof createHubMcpServer>;
   startHttp(port?: number): Promise<McpHttpServer>;
   close(): Promise<void>;
@@ -173,11 +175,23 @@ export function createHub(options: CreateHubOptions): HubInstance {
       onChainCorruption,
     });
 
-    if (options.startPeriodicMergeCheck) {
+    const startPeriodicTasks = () => {
+      if (closed || mergeTimer !== null) return;
       mergeTimer = setInterval(() => {
         void jobs.runMergeCheckOnce();
       }, 5000);
       mergeTimer.unref();
+    };
+
+    const stopPeriodicTasks = () => {
+      if (mergeTimer !== null) {
+        clearInterval(mergeTimer);
+        mergeTimer = null;
+      }
+    };
+
+    if (options.startPeriodicMergeCheck) {
+      startPeriodicTasks();
     }
 
     return {
@@ -191,6 +205,8 @@ export function createHub(options: CreateHubOptions): HubInstance {
       stopAccepting: () => {
         accepting = false;
       },
+      startPeriodicTasks,
+      stopPeriodicTasks,
       createMcpServer: (resolveCaller) => createHubMcpServer(ctx, resolveCaller),
       async startHttp(port = config.mcp_port): Promise<McpHttpServer> {
         httpServer = await startMcpHttpServer({
@@ -205,10 +221,7 @@ export function createHub(options: CreateHubOptions): HubInstance {
         if (closed) return;
         closed = true;
         accepting = false;
-        if (mergeTimer !== null) {
-          clearInterval(mergeTimer);
-          mergeTimer = null;
-        }
+        stopPeriodicTasks();
         await jobs.shutdown();
         if (httpServer !== null) {
           await httpServer.close();

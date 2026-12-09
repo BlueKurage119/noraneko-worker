@@ -78,7 +78,6 @@ export function createHubMcpServer(ctx: OperationContext, resolveCaller: () => A
     if (caller.kind === 'launch' && caller.revoked) {
       throw new McpError(-32001, '起動識別子は失効しています', {
         category: 'revoked',
-        revoke_reason: caller.revokeReason,
       });
     }
 
@@ -174,9 +173,37 @@ export function createHubMcpServer(ctx: OperationContext, resolveCaller: () => A
 
       if (lookup.kind === 'cached') {
         const cachedEnv = JSON.parse(lookup.responseJson) as Envelope<unknown>;
+        try {
+          recordOperationLog(ctx.db, {
+            at: ctx.now(),
+            callerKind: caller.callerKind,
+            callerRef: caller.callerRef,
+            operation: toolName,
+            target: `launch:${caller.launch.id}`,
+            result: cachedEnv.outcome === 'rejected' ? 'rejected' : cachedEnv.outcome,
+            rejectCategory: cachedEnv.outcome === 'rejected' ? cachedEnv.rejection.category : null,
+            detail: { cached: true, revoked_lookup: true },
+          });
+        } catch {
+          // ログ記録失敗で元応答を壊さない
+        }
         return toMcpToolResult(cachedEnv, toolDef.hubOutput);
       }
       if (lookup.kind === 'in_progress') {
+        try {
+          recordOperationLog(ctx.db, {
+            at: ctx.now(),
+            callerKind: caller.callerKind,
+            callerRef: caller.callerRef,
+            operation: toolName,
+            target: `launch:${caller.launch.id}`,
+            result: 'in_progress',
+            rejectCategory: null,
+            detail: { revoked_lookup: true },
+          });
+        } catch {
+          // ログ記録失敗で元応答を壊さない
+        }
         return toMcpToolResult({ outcome: 'in_progress', external: [] }, toolDef.hubOutput);
       }
       const env = makeRejectedEnvelope('revoked', 'launch_revoked', '起動識別子は失効しています', {

@@ -3,7 +3,6 @@ import {
   chmodSync,
   closeSync,
   constants,
-  existsSync,
   fstatSync,
   lstatSync,
   mkdirSync,
@@ -77,13 +76,24 @@ function assertOwnedAndMode(st: Stats, targetPath: string, expectedMode: number,
   }
 }
 
+function lstatIfExists(targetPath: string): Stats | null {
+  try {
+    return lstatSync(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+}
+
 export function ensureSecureDir(dirPath: string): void {
-  if (!existsSync(dirPath)) {
+  const st = lstatIfExists(dirPath);
+  if (st === null) {
     mkdirSync(dirPath, { recursive: true, mode: 0o700 });
     chmodSync(dirPath, 0o700);
     return;
   }
-  const st = lstatSync(dirPath);
   assertOwnedAndMode(st, dirPath, 0o700, 'dir');
 }
 
@@ -91,7 +101,7 @@ export function readSecureFileStrict(filePath: string): string {
   const lst = lstatSync(filePath);
   assertOwnedAndMode(lst, filePath, 0o600, 'file');
 
-  const fd = openSync(filePath, constants.O_RDONLY);
+  const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const fst = fstatSync(fd);
     assertOwnedAndMode(fst, filePath, 0o600, 'file');
@@ -102,7 +112,9 @@ export function readSecureFileStrict(filePath: string): string {
 }
 
 export function loadOrCreateSecretLine(filePath: string, rng: RandomBytesFn = randomBytes): string {
-  if (existsSync(filePath)) {
+  const st = lstatIfExists(filePath);
+  if (st !== null) {
+    assertOwnedAndMode(st, filePath, 0o600, 'file');
     const raw = readSecureFileStrict(filePath);
     const trimmed = raw.endsWith('\n') ? raw.slice(0, -1) : raw;
     if (trimmed.length === 0 || trimmed.includes('\n') || trimmed.includes('\r')) {
@@ -177,104 +189,127 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
   const env = options.env ?? process.env;
   const rng = options.rng ?? randomBytes;
   const hubHomeDir = resolveHubHomeDir(env);
-
-  ensureSecureDir(hubHomeDir);
-  ensureSecureDir(path.join(hubHomeDir, 'logs'));
-  ensureSecureDir(path.join(hubHomeDir, 'logs', 'checks'));
-
-  const configPath = path.join(hubHomeDir, 'hub-config.json');
-  if (!existsSync(configPath)) {
-    throw new Error('hub-config.json が見つかりません');
-  }
-  const configRaw = JSON.parse(readSecureFileStrict(configPath)) as unknown;
-  const parsedConfig = validateHubConfig(configRaw);
-
-  // 設定内の相対 repo_path を設定ファイルのディレクトリ基準で解決する
-  const resolvedConfig: HubConfig = {
-    ...parsedConfig,
-    projects: parsedConfig.projects.map((p) => ({
-      ...p,
-      repo_path: path.isAbsolute(p.repo_path) ? p.repo_path : path.resolve(hubHomeDir, p.repo_path),
-    })),
-  };
-
-  const tokenPath = path.join(hubHomeDir, 'orchestrator-token');
-  const passphrasePath = path.join(hubHomeDir, 'passphrase');
-  const orchestratorToken = loadOrCreateSecretLine(tokenPath, rng);
-  const passphrase = loadOrCreateSecretLine(passphrasePath, rng);
-  const orchestratorTokenHash = hashToken(orchestratorToken);
-
-  const dbPath = path.join(hubHomeDir, 'ledger.db');
-  const dbFiles = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`];
-  for (const target of dbFiles) {
-    if (existsSync(target)) {
-      const st = lstatSync(target);
-      assertOwnedAndMode(st, target, 0o600, 'file');
-    }
-  }
-
-  const hub = createHub({
-    dbPath,
-    config: resolvedConfig,
-    orchestratorTokenHash,
-    hubHomeDir,
-    launcher: options.launcher ?? createUnavailableLauncher(),
-    git: options.git ?? createUnavailableGit(),
-    workerRuntime: options.workerRuntime ?? createDefaultWorkerRuntime(hubHomeDir),
-    rng,
-    startPeriodicMergeCheck: options.startPeriodicMergeCheck ?? true,
-  });
-
-  // 新規作成された ledger.db と付随ファイルの権限を 0600 に保つ
-  for (const target of dbFiles) {
-    if (existsSync(target)) {
-      chmodSync(target, 0o600);
-    }
-  }
-
-  let stopUi: (() => Promise<void>) | null = null;
-  let closed = false;
-
-  const closeAll = async () => {
-    if (closed) return;
-    closed = true;
-    let uiErr: unknown = null;
-    if (stopUi !== null) {
-      try {
-        await stopUi();
-      } catch (err) {
-        uiErr = err;
-      } finally {
-        stopUi = null;
-      }
-    }
-    await hub.close();
-    if (uiErr !== null) {
-      throw uiErr;
-    }
-  };
+  const prevUmask = process.umask(0o077);
 
   try {
-    const httpServer = await hub.startHttp(resolvedConfig.mcp_port);
+    ensureSecureDir(hubHomeDir);
+    ensureSecureDir(path.join(hubHomeDir, 'logs'));
+    ensureSecureDir(path.join(hubHomeDir, 'logs', 'checks'));
 
-    if (options.startUi !== undefined) {
-      stopUi = await options.startUi({
-        host: '127.0.0.1',
-        port: resolvedConfig.ui_port,
-        passphrase,
-        stamps: hub.stamps,
-      });
+    const configPath = path.join(hubHomeDir, 'hub-config.json');
+    if (lstatIfExists(configPath) === null) {
+      throw new Error('hub-config.json が見つかりません');
+    }
+    const configRaw = JSON.parse(readSecureFileStrict(configPath)) as unknown;
+    const parsedConfig = validateHubConfig(configRaw);
+
+    // 設定内の相対 repo_path を設定ファイルのディレクトリ基準で解決する
+    const resolvedConfig: HubConfig = {
+      ...parsedConfig,
+      projects: parsedConfig.projects.map((p) => ({
+        ...p,
+        repo_path: path.isAbsolute(p.repo_path) ? p.repo_path : path.resolve(hubHomeDir, p.repo_path),
+      })),
+    };
+
+    const tokenPath = path.join(hubHomeDir, 'orchestrator-token');
+    const passphrasePath = path.join(hubHomeDir, 'passphrase');
+    const orchestratorToken = loadOrCreateSecretLine(tokenPath, rng);
+    const passphrase = loadOrCreateSecretLine(passphrasePath, rng);
+    const orchestratorTokenHash = hashToken(orchestratorToken);
+
+    const dbPath = path.join(hubHomeDir, 'ledger.db');
+    const dbFiles = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`];
+    for (const target of dbFiles) {
+      const st = lstatIfExists(target);
+      if (st !== null) {
+        assertOwnedAndMode(st, target, 0o600, 'file');
+      }
+    }
+    if (lstatIfExists(dbPath) === null) {
+      const fd = openSync(dbPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+      closeSync(fd);
+      chmodSync(dbPath, 0o600);
     }
 
-    return {
-      hub,
-      mcpUrl: httpServer.url,
-      mcpPort: httpServer.port,
+    const hub = createHub({
+      dbPath,
+      config: resolvedConfig,
+      orchestratorTokenHash,
       hubHomeDir,
-      close: closeAll,
+      launcher: options.launcher ?? createUnavailableLauncher(),
+      git: options.git ?? createUnavailableGit(),
+      workerRuntime: options.workerRuntime ?? createDefaultWorkerRuntime(hubHomeDir),
+      rng,
+      startPeriodicMergeCheck: false,
+    });
+
+    // 付随ファイルの権限も 0600 に保つ
+    for (const target of dbFiles) {
+      const st = lstatIfExists(target);
+      if (st !== null) {
+        assertOwnedAndMode(st, target, 0o600, 'file');
+      }
+    }
+
+    let stopUi: (() => Promise<void>) | null = null;
+    let closed = false;
+
+    const closeAll = async () => {
+      if (closed) return;
+      closed = true;
+      // 設計書 §8: 受付停止 → タイマー解除 → 画面・グループ終了・外部処理待ち・待受けと台帳の閉鎖
+      hub.stopAccepting();
+      hub.stopPeriodicTasks();
+      let uiErr: unknown = null;
+      if (stopUi !== null) {
+        try {
+          await stopUi();
+        } catch (err) {
+          uiErr = err;
+        } finally {
+          stopUi = null;
+        }
+      }
+      try {
+        await hub.close();
+      } finally {
+        process.umask(prevUmask);
+      }
+      if (uiErr !== null) {
+        throw uiErr;
+      }
     };
+
+    try {
+      const httpServer = await hub.startHttp(resolvedConfig.mcp_port);
+
+      if (options.startUi !== undefined) {
+        stopUi = await options.startUi({
+          host: '127.0.0.1',
+          port: resolvedConfig.ui_port,
+          passphrase,
+          stamps: hub.stamps,
+        });
+      }
+
+      if (options.startPeriodicMergeCheck ?? true) {
+        hub.startPeriodicTasks();
+      }
+
+      return {
+        hub,
+        mcpUrl: httpServer.url,
+        mcpPort: httpServer.port,
+        hubHomeDir,
+        close: closeAll,
+      };
+    } catch (err) {
+      await closeAll().catch(() => undefined);
+      throw err;
+    }
   } catch (err) {
-    await closeAll().catch(() => undefined);
+    process.umask(prevUmask);
     throw err;
   }
 }

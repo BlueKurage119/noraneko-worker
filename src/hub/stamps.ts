@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Commit, HubConfig, IsoTime, WorkNo } from '../contracts/common.ts';
-import type { Envelope } from '../contracts/envelope.ts';
+import { type Envelope, makeEnvelope } from '../contracts/envelope.ts';
 import {
   ApprovalRequestRow,
   OpenQuestionOptionsJson,
@@ -11,13 +11,13 @@ import {
 import type { HubGitPort, StampService } from '../contracts/ports.ts';
 import type { RejectCategory } from '../contracts/rejection.ts';
 import {
-  type BoardOutput,
+  BoardOutput,
   BoardQuery,
   DesignApprovalInput,
-  type DesignApprovalOutput,
-  type PendingStampsOutput,
-  type TicketDetailOutput,
-  type TicketListOutput,
+  DesignApprovalOutput,
+  PendingStampsOutput,
+  TicketDetailOutput,
+  TicketListOutput,
   TicketListQuery,
 } from '../contracts/ui-api.ts';
 import { projectPendingStamps, projectUiBoard, projectUiTicketDetail, projectUiTicketList } from './board.ts';
@@ -55,9 +55,11 @@ export class HubStampService implements StampService {
   async listTickets(q: TicketListQuery): Promise<Envelope<TicketListOutput>> {
     const parsed = TicketListQuery.safeParse(q);
     if (!parsed.success) {
-      return makeRejectedEnvelope('invalid_input', 'invalid_query', '一覧の絞り込み条件が不正です');
+      return makeEnvelope(TicketListOutput).parse(
+        makeRejectedEnvelope('invalid_input', 'invalid_query', '一覧の絞り込み条件が不正です'),
+      );
     }
-    return withImmediateTransaction(this.deps.db, () => {
+    const env = withImmediateTransaction(this.deps.db, () => {
       const proj = projectUiTicketList(this.deps.db, parsed.data.project);
       recordOperationLog(this.deps.db, {
         at: this.deps.now(),
@@ -69,18 +71,36 @@ export class HubStampService implements StampService {
         rejectCategory: null,
         detail: null,
       });
-      return { outcome: 'unchanged', hub: proj.hub, external: proj.external };
+      return { outcome: 'unchanged' as const, hub: proj.hub, external: proj.external };
     });
+    return makeEnvelope(TicketListOutput).parse(env);
   }
 
   async getTicket(workNo: WorkNo): Promise<Envelope<TicketDetailOutput>> {
     if (!verifyWorkNo(workNo)) {
-      return makeRejectedEnvelope('invalid_input', 'invalid_work_no', '作業番号の検査数字が正しくありません');
+      return makeEnvelope(TicketDetailOutput).parse(
+        makeRejectedEnvelope('invalid_input', 'invalid_work_no', '作業番号の検査数字が正しくありません'),
+      );
     }
-    return withImmediateTransaction(this.deps.db, () => {
+    const env = withImmediateTransaction(this.deps.db, () => {
       const raw = this.deps.db.prepare('SELECT * FROM tickets WHERE work_no = ?').get(workNo);
       if (raw === undefined) {
-        return makeRejectedEnvelope('precondition', 'ticket_not_found', `チケット ${workNo} が見つかりません`);
+        const rej = makeRejectedEnvelope<TicketDetailOutput>(
+          'precondition',
+          'ticket_not_found',
+          `チケット ${workNo} が見つかりません`,
+        );
+        recordOperationLog(this.deps.db, {
+          at: this.deps.now(),
+          callerKind: 'ui',
+          callerRef: 'supervisor',
+          operation: 'ui_get_ticket',
+          target: workNo,
+          result: 'rejected',
+          rejectCategory: 'precondition',
+          detail: { condition: 'ticket_not_found' },
+        });
+        return rej;
       }
       const ticket = TicketRow.parse(raw);
       const proj = projectUiTicketDetail(this.deps.db, ticket);
@@ -94,12 +114,13 @@ export class HubStampService implements StampService {
         rejectCategory: null,
         detail: null,
       });
-      return { outcome: 'unchanged', hub: proj.hub, external: proj.external };
+      return { outcome: 'unchanged' as const, hub: proj.hub, external: proj.external };
     });
+    return makeEnvelope(TicketDetailOutput).parse(env);
   }
 
   async listPendingStamps(): Promise<Envelope<PendingStampsOutput>> {
-    return withImmediateTransaction(this.deps.db, () => {
+    const env = withImmediateTransaction(this.deps.db, () => {
       const proj = projectPendingStamps(this.deps.db);
       recordOperationLog(this.deps.db, {
         at: this.deps.now(),
@@ -111,22 +132,42 @@ export class HubStampService implements StampService {
         rejectCategory: null,
         detail: null,
       });
-      return { outcome: 'unchanged', hub: proj.hub, external: proj.external };
+      return { outcome: 'unchanged' as const, hub: proj.hub, external: proj.external };
     });
+    return makeEnvelope(PendingStampsOutput).parse(env);
   }
 
   async getBoard(workNo: WorkNo, q: BoardQuery): Promise<Envelope<BoardOutput>> {
     if (!verifyWorkNo(workNo)) {
-      return makeRejectedEnvelope('invalid_input', 'invalid_work_no', '作業番号の検査数字が正しくありません');
+      return makeEnvelope(BoardOutput).parse(
+        makeRejectedEnvelope('invalid_input', 'invalid_work_no', '作業番号の検査数字が正しくありません'),
+      );
     }
     const parsedQ = BoardQuery.safeParse(q);
     if (!parsedQ.success) {
-      return makeRejectedEnvelope('invalid_input', 'invalid_query', '掲示板の取得条件が不正です');
+      return makeEnvelope(BoardOutput).parse(
+        makeRejectedEnvelope('invalid_input', 'invalid_query', '掲示板の取得条件が不正です'),
+      );
     }
-    return withImmediateTransaction(this.deps.db, () => {
+    const env = withImmediateTransaction(this.deps.db, () => {
       const raw = this.deps.db.prepare('SELECT * FROM tickets WHERE work_no = ?').get(workNo);
       if (raw === undefined) {
-        return makeRejectedEnvelope('precondition', 'ticket_not_found', `チケット ${workNo} が見つかりません`);
+        const rej = makeRejectedEnvelope<BoardOutput>(
+          'precondition',
+          'ticket_not_found',
+          `チケット ${workNo} が見つかりません`,
+        );
+        recordOperationLog(this.deps.db, {
+          at: this.deps.now(),
+          callerKind: 'ui',
+          callerRef: 'supervisor',
+          operation: 'ui_get_board',
+          target: workNo,
+          result: 'rejected',
+          rejectCategory: 'precondition',
+          detail: { condition: 'ticket_not_found' },
+        });
+        return rej;
       }
       const ticket = TicketRow.parse(raw);
       const proj = projectUiBoard(this.deps.db, ticket, parsedQ.data.after_post_id ?? 0, parsedQ.data.limit ?? 100);
@@ -140,8 +181,9 @@ export class HubStampService implements StampService {
         rejectCategory: null,
         detail: null,
       });
-      return { outcome: 'unchanged', hub: proj.hub, external: proj.external };
+      return { outcome: 'unchanged' as const, hub: proj.hub, external: proj.external };
     });
+    return makeEnvelope(BoardOutput).parse(env);
   }
 
   async submitDesignApproval(
@@ -149,11 +191,15 @@ export class HubStampService implements StampService {
     session: { session_ref: string },
   ): Promise<Envelope<DesignApprovalOutput>> {
     if (session.session_ref.trim().length === 0) {
-      return makeRejectedEnvelope('unauthenticated', 'missing_session_ref', '監督セッションが指定されていません');
+      return makeEnvelope(DesignApprovalOutput).parse(
+        makeRejectedEnvelope('unauthenticated', 'missing_session_ref', '監督セッションが指定されていません'),
+      );
     }
     const parsedRes = DesignApprovalInput.safeParse(input);
     if (!parsedRes.success) {
-      return makeRejectedEnvelope('invalid_input', 'invalid_approval_input', '設計承認の入力形式が不正です');
+      return makeEnvelope(DesignApprovalOutput).parse(
+        makeRejectedEnvelope('invalid_input', 'invalid_approval_input', '設計承認の入力形式が不正です'),
+      );
     }
     const parsed = parsedRes.data;
     const { idempotency_key: idemKey, ...inputWithoutKey } = parsed;
@@ -237,16 +283,59 @@ export class HubStampService implements StampService {
     });
 
     if (pre.kind === 'conflict') {
-      return makeRejectedEnvelope('idempotency_conflict', 'idempotency_conflict', '冪等キーが衝突しています');
+      const env = makeRejectedEnvelope<DesignApprovalOutput>(
+        'idempotency_conflict',
+        'idempotency_conflict',
+        '冪等キーが衝突しています',
+      );
+      withImmediateTransaction(this.deps.db, () => {
+        recordOperationLog(this.deps.db, {
+          at: this.deps.now(),
+          callerKind: 'ui',
+          callerRef: 'supervisor',
+          operation: 'stamp_design_approval',
+          target: parsed.work_no,
+          result: 'rejected',
+          rejectCategory: 'idempotency_conflict',
+          detail: { condition: 'idempotency_conflict' },
+        });
+      });
+      return makeEnvelope(DesignApprovalOutput).parse(env);
     }
     if (pre.kind === 'in_progress') {
-      return { outcome: 'in_progress', external: [] };
+      const env: Envelope<DesignApprovalOutput> = { outcome: 'in_progress', external: [] };
+      withImmediateTransaction(this.deps.db, () => {
+        recordOperationLog(this.deps.db, {
+          at: this.deps.now(),
+          callerKind: 'ui',
+          callerRef: 'supervisor',
+          operation: 'stamp_design_approval',
+          target: parsed.work_no,
+          result: 'in_progress',
+          rejectCategory: null,
+          detail: null,
+        });
+      });
+      return makeEnvelope(DesignApprovalOutput).parse(env);
     }
     if (pre.kind === 'cached') {
-      return JSON.parse(pre.responseJson) as Envelope<DesignApprovalOutput>;
+      const cachedEnv = JSON.parse(pre.responseJson) as Envelope<DesignApprovalOutput>;
+      withImmediateTransaction(this.deps.db, () => {
+        recordOperationLog(this.deps.db, {
+          at: this.deps.now(),
+          callerKind: 'ui',
+          callerRef: 'supervisor',
+          operation: 'stamp_design_approval',
+          target: parsed.work_no,
+          result: cachedEnv.outcome === 'rejected' ? 'rejected' : cachedEnv.outcome,
+          rejectCategory: cachedEnv.outcome === 'rejected' ? cachedEnv.rejection.category : null,
+          detail: { cached: true },
+        });
+      });
+      return makeEnvelope(DesignApprovalOutput).parse(cachedEnv);
     }
     if (pre.kind === 'done') {
-      return pre.env;
+      return makeEnvelope(DesignApprovalOutput).parse(pre.env);
     }
 
     const { ticket, project } = pre;
@@ -264,16 +353,27 @@ export class HubStampService implements StampService {
           '作業ブランチの先頭確認に失敗しました',
         );
         withImmediateTransaction(this.deps.db, () => {
+          const logAt = this.deps.now();
           finishIdempotency(this.deps.db, {
             callerKind: 'ui',
             callerRef: 'supervisor',
             idemKey,
             status: 'retryable',
             responseJson: JSON.stringify(env),
-            now: this.deps.now(),
+            now: logAt,
+          });
+          recordOperationLog(this.deps.db, {
+            at: logAt,
+            callerKind: 'ui',
+            callerRef: 'supervisor',
+            operation: 'stamp_design_approval',
+            target: parsed.work_no,
+            result: 'rejected',
+            rejectCategory: 'transient',
+            detail: { condition: 'branch_head_failed' },
           });
         });
-        return env;
+        return makeEnvelope(DesignApprovalOutput).parse(env);
       }
 
       const commitAt = this.deps.now();
@@ -297,11 +397,12 @@ export class HubStampService implements StampService {
             extra?: Parameters<typeof makeRejectedEnvelope>[3],
           ) => {
             const rej = makeRejectedEnvelope<DesignApprovalOutput>(category, condition, message, extra);
+            const status = category === 'transient' || category === 'not_accepting' ? 'retryable' : 'rejected';
             finishIdempotency(this.deps.db, {
               callerKind: 'ui',
               callerRef: 'supervisor',
               idemKey,
-              status: 'rejected',
+              status,
               responseJson: JSON.stringify(rej),
               now: commitAt,
             });
@@ -321,6 +422,16 @@ export class HubStampService implements StampService {
           const currentTicket = TicketRow.parse(
             this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id),
           );
+          if (!this.deps.isAccepting()) {
+            return finishTxReject('not_accepting', 'hub_not_accepting', 'ハブは現在受付を停止しています');
+          }
+          if (currentTicket.work_seq <= this.deps.minAcceptTicketWorkSeq) {
+            return finishTxReject(
+              'not_accepting',
+              'existing_ticket_frozen',
+              '再起動前から存在するチケットへの新規変更は受け付けません',
+            );
+          }
           if (currentTicket.state !== 'awaiting_design_approval') {
             return finishTxReject('state_mismatch', 'state_changed', 'チケット状態が変化しました', {
               current_state: currentTicket.state,
@@ -461,8 +572,8 @@ export class HubStampService implements StampService {
               .run(rec.seq, latestRoster.roster.id);
 
             this.deps.db
-              .prepare('UPDATE tickets SET approved_design_commit = ?, approval_scope = ? WHERE id = ?')
-              .run(req.design_commit, parsed.approval_scope, currentTicket.id);
+              .prepare('UPDATE tickets SET approved_design_commit = ? WHERE id = ?')
+              .run(req.design_commit, currentTicket.id);
 
             insertPost(this.deps.db, {
               ticketId: currentTicket.id,
@@ -620,15 +731,67 @@ export class HubStampService implements StampService {
       } catch (err) {
         if (err instanceof ChainCorruptionError) {
           this.deps.onChainCorruption(err);
-          return makeRejectedEnvelope('not_accepting', err.condition, err.message);
+          const rejEnv = makeRejectedEnvelope<DesignApprovalOutput>('not_accepting', err.condition, err.message);
+          const logAt = this.deps.now();
+          withImmediateTransaction(this.deps.db, () => {
+            finishIdempotency(this.deps.db, {
+              callerKind: 'ui',
+              callerRef: 'supervisor',
+              idemKey,
+              status: 'retryable',
+              responseJson: JSON.stringify(rejEnv),
+              now: logAt,
+            });
+            recordOperationLog(this.deps.db, {
+              at: logAt,
+              callerKind: 'ui',
+              callerRef: 'supervisor',
+              operation: 'stamp_design_approval',
+              target: parsed.work_no,
+              result: 'rejected',
+              rejectCategory: 'not_accepting',
+              detail: { condition: err.condition },
+            });
+          });
+          return makeEnvelope(DesignApprovalOutput).parse(rejEnv);
         }
-        throw err;
+        const rejEnv = makeRejectedEnvelope<DesignApprovalOutput>(
+          'transient',
+          'unexpected_error',
+          '設計承認の確定処理中に予期しないエラーが発生しました',
+        );
+        const logAt = this.deps.now();
+        try {
+          withImmediateTransaction(this.deps.db, () => {
+            finishIdempotency(this.deps.db, {
+              callerKind: 'ui',
+              callerRef: 'supervisor',
+              idemKey,
+              status: 'retryable',
+              responseJson: JSON.stringify(rejEnv),
+              now: logAt,
+            });
+            recordOperationLog(this.deps.db, {
+              at: logAt,
+              callerKind: 'ui',
+              callerRef: 'supervisor',
+              operation: 'stamp_design_approval',
+              target: parsed.work_no,
+              result: 'rejected',
+              rejectCategory: 'transient',
+              detail: { condition: 'unexpected_error' },
+            });
+          });
+        } catch {
+          // 2次失敗は元応答を返す
+        }
+        return makeEnvelope(DesignApprovalOutput).parse(rejEnv);
       }
 
       if (env.outcome === 'accepted' && launchToSchedule !== null) {
         this.deps.jobs.scheduleLaunch(launchToSchedule);
       }
-      return env;
+      return makeEnvelope(DesignApprovalOutput).parse(env);
     } finally {
       this.deps.jobs.releaseTicketLock(ticket.id);
     }

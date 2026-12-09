@@ -139,8 +139,15 @@ export async function startMcpHttpServer(params: {
         }
       };
 
-      await mcpServer.connect(transport);
-      await transport.handleRequest(req, res);
+      try {
+        await mcpServer.connect(transport);
+        await transport.handleRequest(req, res);
+      } finally {
+        if (transport.sessionId === undefined) {
+          await transport.close().catch(() => undefined);
+          await mcpServer.close().catch(() => undefined);
+        }
+      }
     } catch {
       sendJsonError(res, 500, 'Internal Server Error');
     }

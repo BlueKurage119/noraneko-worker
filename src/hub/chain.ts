@@ -225,16 +225,25 @@ export function appendApprovalRecord(
         `直前の承認記録 seq=${prev.seq} の JSON が不正です`,
       );
     }
-    const expectedPrevHash = computeApprovalHash({
-      seq: prev.seq,
-      ticket_id: prev.ticket_id,
-      kind: prev.kind,
-      input: prevInput,
-      shown_target: prevShown,
-      device: prev.device,
-      at: prev.at,
-      prev_hash: prev.prev_hash,
-    });
+    let expectedPrevHash: string;
+    try {
+      expectedPrevHash = computeApprovalHash({
+        seq: prev.seq,
+        ticket_id: prev.ticket_id,
+        kind: prev.kind,
+        input: prevInput,
+        shown_target: prevShown,
+        device: prev.device,
+        at: prev.at,
+        prev_hash: prev.prev_hash,
+      });
+    } catch {
+      throw new ChainCorruptionError(
+        prev.seq,
+        'chain_hash_input_invalid',
+        `直前の承認記録 seq=${prev.seq} のハッシュ対象項目が不正です`,
+      );
+    }
     if (expectedPrevHash !== prev.hash) {
       throw new ChainCorruptionError(
         prev.seq,
