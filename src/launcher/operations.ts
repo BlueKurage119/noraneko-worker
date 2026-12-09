@@ -432,7 +432,7 @@ export function validateCliArgs(
     const fixedPrefix = [
       'exec',
       '--sandbox',
-      'workspace-write',
+      'danger-full-access',
       '--json',
       '-c',
       `mcp_servers.hub.url="${mcpUrl}"`,

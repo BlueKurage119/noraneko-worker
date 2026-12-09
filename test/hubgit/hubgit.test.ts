@@ -151,7 +151,7 @@ describe('ハブ側（LauncherPort・HubGitPort・検査ログ）の受け入れ
         args: [
           'exec',
           '--sandbox',
-          'workspace-write',
+          'danger-full-access',
           '--json',
           '-c',
           'mcp_servers.hub.url="http://127.0.0.1:47100/mcp"',
@@ -198,7 +198,7 @@ process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at:
         args: [
           'exec',
           '--sandbox',
-          'workspace-write',
+          'danger-full-access',
           '--json',
           '-c',
           'mcp_servers.hub.url="http://127.0.0.1:47100/mcp"',

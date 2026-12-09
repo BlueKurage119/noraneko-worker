@@ -134,7 +134,7 @@ PR-405 の依頼文はハブが作る。役割、範囲、禁止事項、完了�
 | CLI | 固定の引数列 | ハブが用意する接続設定 |
 |---|---|---|
 | claude | `-p <prompt> --mcp-config <mcp_file> --strict-mcp-config --setting-sources project --output-format stream-json --verbose --allowedTools <tools>`。`<tools>` は `allowed_tools` をカンマで結んだ1引数。各要素は英数字で始まり、カンマ・NUL を含まない。 | `launches/<launch_id>/claude-mcp.json` の `mcpServers.hub` に `type: http`、`url`、Bearer ヘッダー。 |
-| codex | `exec --sandbox workspace-write --json` に `-c` で `mcp_servers.hub.url`、`mcp_servers.hub.bearer_token_env_var="NORANEKO_MCP_TOKEN"`、`mcp_servers.hub.default_tools_approval_mode="approve"` を順に渡し、最後に `-- <prompt>`。 | URL は検証済みの値を TOML 文字列として組み立て、Bearer は指定の環境変数。 |
+| codex | `exec --sandbox danger-full-access --json` に `-c` で `mcp_servers.hub.url`、`mcp_servers.hub.bearer_token_env_var="NORANEKO_MCP_TOKEN"`、`mcp_servers.hub.default_tools_approval_mode="approve"` を順に渡し、最後に `-- <prompt>`。 | URL は検証済みの値を TOML 文字列として組み立て、Bearer は指定の環境変数。【設計案】`workspace-write` では `.git` が読み取り専用で守られ（Codex 公式文書「Protected paths in writable roots」）、実機09でコミットできなかったため、監督の判断で `danger-full-access` に替えた。Codex 自身の sandbox とネットワーク遮断を失い、守りは OS ユーザーの分離と作業の根の権限に頼る。 |
 | copilot | `-p <prompt> --additional-mcp-config @<mcp_file> --disable-builtin-mcps --no-custom-instructions --allow-all-tools --deny-tool 'shell(git push)' --trust-folder -s`。引用符は説明用。 | `launches/<launch_id>/copilot-mcp.json`。Claude Code と同形のサーバーに `tools: ["*"]` を足す。 |
 | agy | `--prompt=<prompt> --add-dir=<clone_path> --output-format stream-json`。`skip_permissions=true` を監督が許可した場合は `--dangerously-skip-permissions` を追加する。 | 作業クローンの `.agents/mcp_config.json` の `mcpServers.hub` に `serverUrl` と Bearer ヘッダー。0600 かつ `git_exclude=true`。 |
 
@@ -271,7 +271,7 @@ Issue 2 は本線の作業ブランチを進めた後、DT-13 の `run_id`、納
 
 手順書から `node src/hubgit/verify/verify-launcher.ts` を呼ぶ。スクリプトも `npm run check` で型検査・lint にかける。監督は登録済みの試験用本線・作業の根・設置済み起動係を指定する。試験用の場所にだけ、その実行のコミット・フック・参照を用意する。起動係は本番と同じ `sudo -n -u noraneko-worker` で呼ぶ。実機02〜05の直接操作には、起動係用の `NOPASSWD` 規則とは別に、監督の管理者 `sudo` とパスワード確認が必要。
 
-- 実機01〜07を通しで、実機08〜11は1CLIずつ選んで実行する。4CLIでは試験用ファイルを編集してコミットする固定の依頼文を使う。実機08〜11の間だけ、スクリプトが空きポートのループバックに `node:http` で試験用 MCP を立て、試験専用トークンで初期化・`ping`・空の `tools/list` に応じる。終了時に待受けを閉じる。Claude の試験では `--allowedTools Read,Edit,Write,Bash` を使う。Codex の `--sandbox workspace-write` でコミットが通らなければ実機09を不合格とし、起動条件の変更は監督の判断へ戻す。MCP の業務応答とチケットの通し確認は Issue 5 で行う。
+- 実機01〜07を通しで、実機08〜11は1CLIずつ選んで実行する。4CLIでは試験用ファイルを編集してコミットする固定の依頼文を使う。実機08〜11の間だけ、スクリプトが空きポートのループバックに `node:http` で試験用 MCP を立て、試験専用トークンで初期化・`ping`・空の `tools/list` に応じる。終了時に待受けを閉じる。Claude の試験では `--allowedTools Read,Edit,Write,Bash` を使う。Codex は `--sandbox danger-full-access` で起動する（`workspace-write` では実機09でコミットが通らず、監督の判断で替えた）。MCP の業務応答とチケットの通し確認は Issue 5 で行う。
 - ログは項目番号ごとに `合格`、`不合格`、`未実行`、所要時間、OS と Git の版、実行主体、証拠の要約を1行以上出す。権限試験は終了コードと OS の権限拒否の有無、取込みは開始・申告・納品・取込みのハッシュと親数・ツリー一致・フックの印の有無を出す。終了確認は PGID と開始時刻・残数、CLI 試験は種類・版・始動と終了の結果・コミット数・追跡差分の有無を出す。
 - 検収へ渡すログには識別子、設定本文、環境の一覧、依頼文、認証エラーの生出力、個人のホームの実パスを載せない。前提不足で試行できなかった項目には理由付きで `未実行`。前提を満たした上で観測が期待と違えば `不合格`。検収担当は貼られた証拠を項目番号ごとに判定し、該当ログがなければ未検証とする。
 

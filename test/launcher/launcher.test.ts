@@ -492,7 +492,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
         args: [
           'exec',
           '--sandbox',
-          'workspace-write',
+          'danger-full-access',
           '--json',
           '-c',
           'mcp_servers.hub.url="http://127.0.0.1:47100/mcp"',
