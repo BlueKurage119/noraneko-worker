@@ -27,6 +27,7 @@ interface CliArgs {
   readonly workerUser: string;
   readonly killCli: CliKind;
   readonly agySkipPermissions: boolean;
+  readonly copilotModel: string | null;
   readonly items: ReadonlySet<string>;
 }
 
@@ -71,6 +72,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
   let killCliRaw = 'claude';
   let itemsRaw = '01-07';
   let agySkipPermissions = false;
+  let copilotModel: string | null = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
@@ -96,6 +98,9 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
     } else if (key === '--agy-skip-permissions') {
       // 起動係の設定 clis.agy.skip_permissions が true のときに付ける
       agySkipPermissions = true;
+    } else if (key === '--copilot-model' && val) {
+      copilotModel = val;
+      i += 1;
     } else if (key === '--items' && val) {
       itemsRaw = val;
       i += 1;
@@ -104,7 +109,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
 
   if (!launcher || !repo || !workRoot) {
     throw new Error(
-      '使い方: node src/hubgit/verify/verify-launcher.ts --launcher <起動係> --repo <試験用本線> --work-root <作業の根> [--git <git>] [--worker-user <受注者>] [--kill-cli claude|codex|copilot|agy] [--items 01-07|08|09|10|11] [--agy-skip-permissions]',
+      '使い方: node src/hubgit/verify/verify-launcher.ts --launcher <起動係> --repo <試験用本線> --work-root <作業の根> [--git <git>] [--worker-user <受注者>] [--kill-cli claude|codex|copilot|agy] [--items 01-07|08|09|10|11] [--agy-skip-permissions] [--copilot-model <モデル名>]',
     );
   }
 
@@ -138,6 +143,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
     workerUser,
     killCli: killCliRaw as CliKind,
     agySkipPermissions,
+    copilotModel,
     items,
   };
 }
@@ -348,6 +354,7 @@ function buildCliVerifyArgs(
   mcpPath: string | null,
   mcpUrl: string,
   agySkipPermissions: boolean,
+  copilotModel: string | null = null,
 ): string[] {
   const prompt = '試験用ファイル verify-note.txt を作成し、1行書いて git add と git commit を行ってください。';
   if (cli === 'claude') {
@@ -383,7 +390,7 @@ function buildCliVerifyArgs(
     ];
   }
   if (cli === 'copilot') {
-    return [
+    const copilotArgs = [
       '-p',
       prompt,
       '--additional-mcp-config',
@@ -396,6 +403,10 @@ function buildCliVerifyArgs(
       '--trust-folder',
       '-s',
     ];
+    if (copilotModel !== null) {
+      copilotArgs.push('--model', copilotModel);
+    }
+    return copilotArgs;
   }
   const agyArgs = [`--prompt=${prompt}`, `--add-dir=${clonePath}`, '--output-format', 'stream-json'];
   // 起動係は skip_permissions が true のとき5番目にこの引数を要求する
@@ -914,7 +925,14 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
           const cliRes = await launcherPort.launchCli(
             {
               cli: args.killCli,
-              args: buildCliVerifyArgs(args.killCli, prep.clonePath, prep.mcpPath, mcp.url, args.agySkipPermissions),
+              args: buildCliVerifyArgs(
+                args.killCli,
+                prep.clonePath,
+                prep.mcpPath,
+                mcp.url,
+                args.agySkipPermissions,
+                args.copilotModel,
+              ),
               clone_path: prep.clonePath,
               launch_id: launchId,
               env: { NORANEKO_MCP_URL: mcp.url, NORANEKO_MCP_TOKEN: mcp.token },
@@ -1005,7 +1023,14 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
       const cliRes = await launcherPort.launchCli(
         {
           cli: entry.cli,
-          args: buildCliVerifyArgs(entry.cli, prep.clonePath, prep.mcpPath, mcp.url, args.agySkipPermissions),
+          args: buildCliVerifyArgs(
+            entry.cli,
+            prep.clonePath,
+            prep.mcpPath,
+            mcp.url,
+            args.agySkipPermissions,
+            args.copilotModel,
+          ),
           clone_path: prep.clonePath,
           launch_id: launchId,
           env: { NORANEKO_MCP_URL: mcp.url, NORANEKO_MCP_TOKEN: mcp.token },
