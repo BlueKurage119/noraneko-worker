@@ -38,12 +38,12 @@ export NRK_TEST_REPO="/opt/noraneko-test-repo-e2e"
 export NRK_NODE="$(command -v node)"
 export NRK_NODE_REAL="$("$NRK_NODE" -e 'process.stdout.write(require("node:fs").realpathSync(process.execPath))')"
 export NRK_GIT="$(command -v git)"
-export NRK_COPILOT_MODEL="NRKCopilotWorkers/claude-opus-5-5"
+export NRK_COPILOT_MODEL="NRKAZClaudeWorkers/claude-opus-5-5"
 export NORANEKO_HOME_DIR="/opt/noraneko-hub-e2e"
 ```
 
 - `NRK_NODE_REAL` は起動係の `check_executables` と `hub-config.json` の検査 `argv[0]` で完全一致させるため、`realpath` 済みの同じ値を用いる。
-- `NRK_COPILOT_MODEL` に指定した `NRKCopilotWorkers/claude-opus-5-5` は、実機10（モデル指定つき）で動作を確認するまでは「未確認」として扱う。
+- `NRK_COPILOT_MODEL` に指定した `NRKAZClaudeWorkers/claude-opus-5-5` は、実機10（モデル指定つき）で動作を確認するまでは「未確認」として扱う。
 - 既存の検証領域と衝突しないよう、試行ごとに `NORANEKO_HOME_DIR` と `NRK_TEST_REPO` を分ける。
 
 ### 1.2 版と認証の確認
@@ -100,9 +100,23 @@ chmod 0700 "$NORANEKO_HOME_DIR"
 
 1. `work_root` が `"$NRK_WORK_ROOT"` と同じ値であることを確認する。
 2. `write_file.launch_dir` の配列に `"brief.json"` を追加する。
-3. `clis.copilot.models` の配列に `"$NRK_COPILOT_MODEL"` の値（例：`NRKCopilotWorkers/claude-opus-5-5`）を追加する。
+3. `clis.copilot.models` の配列に `"$NRK_COPILOT_MODEL"` の値（例：`NRKAZClaudeWorkers/claude-opus-5-5`）を追加する。
 4. `check_executables` の配列に `"$NRK_NODE_REAL"` の値（`realpath` 済みの Node パス）を追加する。
 5. 2.1 で作成した `"$NRK_TEST_REPO"` の実パスを `repositories` に追加する。
+
+次の3行を1行ずつ実行する。1行目で控えを取り、2行目で上の2〜5の値を足し（すでにある値は足さない。`sudo` は環境変数を落とすので、値は引数で渡す）、3行目で `sudo` なしで読んで確かめる。ファイルは上書きするだけなので、所有者（`root`）と権限（`0644`）は変わらない。
+
+```sh
+sudo cp -p "${NRK_INSTALL_DIR}/launcher-config.json" "${NRK_INSTALL_DIR}/launcher-config.json.bak-e2e"
+```
+```sh
+sudo "$NRK_NODE" -e 'const fs=require("node:fs");const [f,model,node,repo]=process.argv.slice(1);const c=JSON.parse(fs.readFileSync(f,"utf8"));const add=(a,v)=>{if(!a.includes(v))a.push(v);};add(c.write_file.launch_dir,"brief.json");add(c.clis.copilot.models,model);add(c.check_executables,node);add(c.repositories,fs.realpathSync(repo));fs.writeFileSync(f,JSON.stringify(c,null,2)+"\n");' "${NRK_INSTALL_DIR}/launcher-config.json" "$NRK_COPILOT_MODEL" "$NRK_NODE_REAL" "$NRK_TEST_REPO"
+```
+```sh
+"$NRK_NODE" -e 'const c=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));console.log({work_root_matches:c.work_root===process.argv[2],launch_dir:c.write_file.launch_dir,copilot_models:c.clis.copilot.models,check_executables_count:c.check_executables.length,node_listed:c.check_executables.includes(process.argv[3]),repositories_count:c.repositories.length});' "${NRK_INSTALL_DIR}/launcher-config.json" "$NRK_WORK_ROOT" "$NRK_NODE_REAL"
+```
+
+3行目の表示で、`work_root_matches` と `node_listed` が `true`、`launch_dir` に `brief.json`、`copilot_models` に `NRK_COPILOT_MODEL` の値があることを確かめる。以前に別のモデル名を足していた場合、古い名が残っていても動作には響かない。取り消すときは、控えを `sudo cp -p` で戻す。
 
 起票前にモデル指定つきの実機10を実行し、登録したモデル名で Copilot が動作することを確認する（M-08）。失敗時に標準エラーの末尾を記録へ貼る場合は、トークン・API 鍵・合言葉・個人パス等が含まれないことを事前に確認し、必要に応じて伏せ字にすること。
 
@@ -187,7 +201,7 @@ NRK_ORCHESTRATOR_TOKEN="$(cat "${NORANEKO_HOME_DIR}/orchestrator-token")" claude
 
 進め方：
 1. post_contract で起票する（上の題材と受け入れ条件を本文にする）。
-2. propose_roster で編成表を出す。設計は cli=codex・model=default・vendor=openai、製造は cli=agy・model=default・vendor=google、検収は cli=copilot・model=NRKCopilotWorkers/claude-opus-5-5・vendor=anthropic。
+2. propose_roster で編成表を出す。設計は cli=codex・model=default・vendor=openai、製造は cli=agy・model=default・vendor=google、検収は cli=copilot・model=NRKAZClaudeWorkers/claude-opus-5-5・vendor=anthropic。
 3. 設計担当の納品を待ち、get_board で確かめてから submit_approval_request で設計承認を依頼する。判子は監督が画面で押すので、押されるまで待つ。
 4. 製造担当の納品と検査、検収担当の判定を get_board で見守る。検収が不合格なら、内容を確かめて decide_return で製造へ戻す。
 5. 検収が合格したら declare_mergeable を出し、監督にマージを頼んで止まる。マージは監督が手で行う。

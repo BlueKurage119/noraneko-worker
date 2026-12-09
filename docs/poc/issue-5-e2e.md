@@ -24,7 +24,7 @@
 | Claude Code（統括） | （未記入） | 既定のモデル（対話セッション） |
 | Codex（設計） | （未記入） | 既定のモデル（`default`） |
 | AGY（製造） | （未記入） | 既定のモデル（`default`） |
-| Copilot（検収） | （未記入） | `NRKCopilotWorkers/claude-opus-5-5`（実機10モデル指定つき確認前は「未確認」） |
+| Copilot（検収） | （未記入） | `NRKAZClaudeWorkers/claude-opus-5-5`（実機10モデル指定つき確認前は「未確認」） |
 
 ※ モデル指定つきの実機10（M-08）で確認した正確な指定名（推論の強さを表す末尾があれば含む）：（未確認）
 
