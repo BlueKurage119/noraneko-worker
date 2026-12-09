@@ -122,6 +122,7 @@ export async function dispatchLaunchCliOperation(
   deps: LauncherDeps,
   validatedReq: Parameters<typeof opLaunchCli>[1],
   onFrame: (frame: LaunchFrame) => void,
+  flow?: Parameters<typeof opLaunchCli>[3],
 ): Promise<boolean> {
-  return opLaunchCli(deps, validatedReq, onFrame);
+  return opLaunchCli(deps, validatedReq, onFrame, flow);
 }

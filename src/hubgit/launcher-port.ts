@@ -204,21 +204,39 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
         let protocolError: string | null = null;
         let settled = false;
 
+        let startedGroup: { readonly pgid: number; readonly pg_started_at: string } | null = null;
+        let aborting = false;
+
         const abortWithInternal = (message: string) => {
           if (protocolError === null) {
             protocolError = message;
           }
-          child.stdout?.destroy();
-          child.stdin?.destroy();
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // 無視
+          if (aborting) {
+            return;
           }
-          if (!settled) {
-            settled = true;
-            resolve(internalError(protocolError));
+          aborting = true;
+          const finish = () => {
+            child.stdout?.destroy();
+            child.stdin?.destroy();
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // 無視
+            }
+            if (!settled) {
+              settled = true;
+              resolve(internalError(protocolError ?? message));
+            }
+          };
+          // CLI は別の detached グループで動くため、起動係を止める前に、受け取った PGID・開始時刻で終了を要求して完了を待つ
+          const target = startedGroup;
+          if (target === null) {
+            finish();
+            return;
           }
+          invokeStandard('kill-process-group', target, DEFAULT_MAX_RESPONSE_BYTES)
+            .catch(() => undefined)
+            .finally(finish);
         };
 
         const processLine = (lineBuf: Buffer) => {
@@ -257,6 +275,7 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
               return;
             }
             state = 'started';
+            startedGroup = { pgid: frame.pgid, pg_started_at: frame.pg_started_at };
           } else if (frame.type === 'stdout' || frame.type === 'stderr') {
             if (state !== 'started') {
               abortWithInternal('出力フレームが started の前または終了後に届きました');

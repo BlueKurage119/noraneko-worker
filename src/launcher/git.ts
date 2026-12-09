@@ -255,20 +255,21 @@ export async function hasTrackedDiff(
   userInfo: UserEnvInfo,
   cloneReal: string,
 ): Promise<boolean> {
-  const res = await runGit(
-    runner,
-    config,
-    userInfo,
-    ['diff', '--quiet', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', 'HEAD', '--'],
-    { repoDir: cloneReal },
-  );
-  if (res.code === 0) {
-    return false;
+  // HEAD とインデックス、インデックスと作業ツリーを別々に比べる（ステージ後に作業ツリーだけ戻した差分も見落とさない）
+  const common = ['--quiet', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty'];
+  for (const args of [
+    ['diff', '--cached', ...common, 'HEAD', '--'],
+    ['diff', ...common, '--'],
+  ]) {
+    const res = await runGit(runner, config, userInfo, args, { repoDir: cloneReal });
+    if (res.code === 1) {
+      return true;
+    }
+    if (res.code !== 0) {
+      throw new LauncherOpError('git_failed', '追跡差分の確認に失敗しました');
+    }
   }
-  if (res.code === 1) {
-    return true;
-  }
-  throw new LauncherOpError('git_failed', '追跡差分の確認に失敗しました');
+  return false;
 }
 
 export async function revParseCommit(

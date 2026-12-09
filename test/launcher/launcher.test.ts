@@ -688,6 +688,16 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     };
     assert.equal(stStaged.dirty_tracked, true);
 
+    // ステージした後に作業ツリーだけを HEAD と同じ内容に戻しても、ステージ済みの差分を見落とさない
+    writeFileSync(
+      path.join(clonePath, 'README.md'),
+      execFileSync(GIT_PATH, ['-C', clonePath, 'show', `${baseCommit}:README.md`]),
+    );
+    const stStagedOnly = (await dispatchStandardOperation(deps, 'clone-status', { clone_path: clonePath })) as {
+      dirty_tracked: boolean;
+    };
+    assert.equal(stStagedOnly.dirty_tracked, true);
+
     // 切離し状態（変更を戻してから切離す）
     execFileSync(GIT_PATH, ['-C', clonePath, 'reset', '--hard', baseCommit]);
     execFileSync(GIT_PATH, ['-C', clonePath, 'checkout', '--detach', baseCommit]);

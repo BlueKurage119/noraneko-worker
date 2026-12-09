@@ -148,6 +148,27 @@ async function main(): Promise<number> {
       };
       process.stdout.on('error', onStdoutError);
 
+      // 未送信のフレームの量を数え、上限を超えたら子の出力の読取りを止める
+      const HIGH_WATER_BYTES = 4 * 1024 * 1024;
+      const LOW_WATER_BYTES = 1024 * 1024;
+      let pendingBytes = 0;
+      let relievedCallbacks: (() => void)[] = [];
+      const flow = {
+        isCongested: () => pendingBytes > HIGH_WATER_BYTES,
+        onRelieved: (cb: () => void) => {
+          relievedCallbacks.push(cb);
+        },
+      };
+      const releaseIfDrained = () => {
+        if (pendingBytes <= LOW_WATER_BYTES && relievedCallbacks.length > 0) {
+          const cbs = relievedCallbacks;
+          relievedCallbacks = [];
+          for (const cb of cbs) {
+            cb();
+          }
+        }
+      };
+
       const enqueueFrame = (frame: LaunchFrame) => {
         if (frame.type === 'started') {
           activeGroup = { pgid: frame.pgid, pg_started_at: frame.pg_started_at };
@@ -157,21 +178,28 @@ async function main(): Promise<number> {
         if (frame.type === 'error') {
           sentErrorCode = frame.error.code;
         }
+        const line = JSON.stringify(frame);
+        const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
+        pendingBytes += lineBytes;
         writeQueue = writeQueue.then(async () => {
-          if (writeFailed) {
-            return;
-          }
           try {
-            await writeStdoutLine(JSON.stringify(frame));
+            if (writeFailed) {
+              return;
+            }
+            await writeStdoutLine(line);
           } catch {
             writeFailed = true;
             tryKillActiveGroup();
+          } finally {
+            pendingBytes -= lineBytes;
+            // 書込みに失敗した後も読取りを止めたままにしない（子の終了を待てるように）
+            releaseIfDrained();
           }
         });
       };
 
       try {
-        const completed = await dispatchLaunchCliOperation(deps, req as LaunchCliRequest, enqueueFrame);
+        const completed = await dispatchLaunchCliOperation(deps, req as LaunchCliRequest, enqueueFrame, flow);
         await writeQueue;
         if (writeFailed) {
           tryKillActiveGroup();

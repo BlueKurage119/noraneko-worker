@@ -622,10 +622,16 @@ function removeMcpFileIfUnchanged(snapshot: McpFileSnapshot): void {
 }
 
 // 3. launch-cli
+// 送出側の詰まりを子の出力の読取りへ伝える（未送信フレームを溜め込まない）
+export interface LaunchFlowControl {
+  readonly isCongested: () => boolean;
+  readonly onRelieved: (cb: () => void) => void;
+}
 export async function opLaunchCli(
   deps: LauncherDeps,
   req: LaunchCliRequest,
   onFrame: (frame: LaunchFrame) => void,
+  flow?: LaunchFlowControl,
 ): Promise<boolean> {
   if (!Number.isSafeInteger(req.launch_id) || req.launch_id <= 0) {
     throw new LauncherOpError('invalid_input', 'launch_id が不正です');
@@ -674,6 +680,21 @@ export async function opLaunchCli(
     }
   };
 
+  let paused = false;
+  const applyBackpressure = () => {
+    if (flow === undefined || paused || !flow.isCongested()) {
+      return;
+    }
+    paused = true;
+    leaderChild.stdout?.pause();
+    leaderChild.stderr?.pause();
+    flow.onRelieved(() => {
+      paused = false;
+      leaderChild.stdout?.resume();
+      leaderChild.stderr?.resume();
+    });
+  };
+
   leaderChild.stdout?.on('data', (chunk: Buffer) => {
     const frame: LaunchFrame = { type: 'stdout', data_b64: chunk.toString('base64') };
     if (startedSent) {
@@ -681,6 +702,7 @@ export async function opLaunchCli(
     } else {
       pendingFrames.push(frame);
     }
+    applyBackpressure();
   });
   leaderChild.stdout?.on('end', () => {
     stdoutEnded = true;
@@ -694,6 +716,7 @@ export async function opLaunchCli(
     } else {
       pendingFrames.push(frame);
     }
+    applyBackpressure();
   });
   leaderChild.stderr?.on('end', () => {
     stderrEnded = true;
