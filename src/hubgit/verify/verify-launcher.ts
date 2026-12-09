@@ -1,12 +1,13 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CliKind } from '../../contracts/domain.ts';
 import type { LaunchFrame } from '../../contracts/launcher.ts';
+import type { LauncherPort } from '../../contracts/ports.ts';
 import { createHubGitPort, createLauncherPort } from '../index.ts';
 
 type VerifyStatus = '合格' | '不合格' | '未実行';
@@ -24,17 +25,40 @@ interface CliArgs {
   readonly workRoot: string;
   readonly gitPath: string;
   readonly workerUser: string;
+  readonly killCli: CliKind;
   readonly items: ReadonlySet<string>;
 }
 
 const ALL_ITEMS = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11'] as const;
+const VALID_CLIS: readonly CliKind[] = ['claude', 'codex', 'copilot', 'agy'];
 
-function sanitizeHomePath(text: string): string {
-  const home = os.homedir();
-  if (!home || home === '/') {
-    return text;
+function sanitizeOutputText(
+  text: string,
+  targets?: { readonly workRoot?: string; readonly repo?: string; readonly launcher?: string },
+): string {
+  let out = text;
+  if (targets?.workRoot) {
+    out = out.split(targets.workRoot).join('<作業の根>');
   }
-  return text.split(home).join('<HOME>');
+  if (targets?.repo) {
+    out = out.split(targets.repo).join('<試験用本線>');
+  }
+  if (targets?.launcher) {
+    out = out.split(targets.launcher).join('<起動係>');
+  }
+  const home = os.homedir();
+  if (home && home !== '/') {
+    out = out.split(home).join('<HOME>');
+    try {
+      const realHome = realpathSync(home);
+      if (realHome && realHome !== '/' && realHome !== home) {
+        out = out.split(realHome).join('<HOME>');
+      }
+    } catch {
+      // 無視
+    }
+  }
+  return out;
 }
 
 function parseCliArgs(argv: readonly string[]): CliArgs {
@@ -43,6 +67,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
   let workRoot = '';
   let gitPath = '/usr/bin/git';
   let workerUser = 'noraneko-worker';
+  let killCliRaw = 'claude';
   let itemsRaw = '01-07';
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -63,6 +88,9 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
     } else if (key === '--worker-user' && val) {
       workerUser = val;
       i += 1;
+    } else if (key === '--kill-cli' && val) {
+      killCliRaw = val;
+      i += 1;
     } else if (key === '--items' && val) {
       itemsRaw = val;
       i += 1;
@@ -71,8 +99,12 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
 
   if (!launcher || !repo || !workRoot) {
     throw new Error(
-      '使い方: node src/hubgit/verify/verify-launcher.ts --launcher <起動係> --repo <試験用本線> --work-root <作業の根> [--git <git>] [--worker-user <受注者>] [--items 01-07|08|09|10|11]',
+      '使い方: node src/hubgit/verify/verify-launcher.ts --launcher <起動係> --repo <試験用本線> --work-root <作業の根> [--git <git>] [--worker-user <受注者>] [--kill-cli claude|codex|copilot|agy] [--items 01-07|08|09|10|11]',
     );
+  }
+
+  if (!(VALID_CLIS as readonly string[]).includes(killCliRaw)) {
+    throw new Error(`--kill-cli には claude|codex|copilot|agy のいずれかを指定してください: ${killCliRaw}`);
   }
 
   const items = new Set<string>();
@@ -99,6 +131,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
     workRoot: realpathSync(workRoot),
     gitPath,
     workerUser,
+    killCli: killCliRaw as CliKind,
     items,
   };
 }
@@ -155,7 +188,62 @@ function getSystemInfo(gitPath: string): {
   };
 }
 
-// 実機08〜11用の最小試験 MCP サーバー（初期化・ping・空の tools/list）
+async function getWorkerUid(workerUser: string): Promise<number | null> {
+  const res = await execCommand('/usr/bin/id', ['-u', workerUser]);
+  if (res.code !== 0) {
+    return null;
+  }
+  const uid = Number(res.stdout.trim());
+  return Number.isInteger(uid) && uid >= 0 ? uid : null;
+}
+
+async function countPgidProcesses(pgid: number, uid: number): Promise<number> {
+  const res = await execCommand('/bin/ps', ['-eo', 'uid=,pgid=,pid=']);
+  if (res.code !== 0) {
+    return -1;
+  }
+  let count = 0;
+  for (const line of res.stdout.split('\n')) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 3) {
+      continue;
+    }
+    if (Number(cols[0]) === uid && Number(cols[1]) === pgid) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function collectObjectFiles(
+  objectsDir: string,
+): { readonly path: string; readonly uid: number; readonly nlink: number; readonly devIno: string }[] {
+  const results: { readonly path: string; readonly uid: number; readonly nlink: number; readonly devIno: string }[] =
+    [];
+  if (!existsSync(objectsDir)) {
+    return results;
+  }
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        const st = statSync(full);
+        results.push({
+          path: full,
+          uid: st.uid,
+          nlink: st.nlink,
+          devIno: `${String(st.dev)}:${String(st.ino)}`,
+        });
+      }
+    }
+  };
+  walk(objectsDir);
+  return results;
+}
+
+// 実機08〜11・07用の最小試験 MCP サーバー（初期化・ping・空の tools/list）
 async function startVerifyMcpServer(): Promise<{
   readonly url: string;
   readonly token: string;
@@ -277,8 +365,86 @@ function buildCliVerifyArgs(cli: CliKind, clonePath: string, mcpPath: string | n
   return [`--prompt=${prompt}`, `--add-dir=${clonePath}`, '--output-format', 'stream-json'];
 }
 
+async function prepareCliLaunch(params: {
+  readonly launcherPort: LauncherPort;
+  readonly repo: string;
+  readonly workRoot: string;
+  readonly baseHead: string;
+  readonly itemTag: string;
+  readonly runTag: string;
+  readonly launchId: number;
+  readonly cli: CliKind;
+  readonly mcpUrl: string;
+  readonly mcpToken: string;
+}): Promise<
+  | { readonly ok: true; readonly clonePath: string; readonly mcpPath: string | null }
+  | { readonly ok: false; readonly reason: string }
+> {
+  const clonePath = path.join(params.workRoot, 'clones', `verify-${params.itemTag}-${params.runTag}`);
+  const cRes = await params.launcherPort.createClone({
+    repo_path: params.repo,
+    base_commit: params.baseHead,
+    work_branch: `noraneko/NRK-0000014/v${params.itemTag}-${params.runTag}`,
+    clone_path: clonePath,
+    author: { name: 'Verify Worker', email: 'worker@example.com' },
+  });
+  if (!cRes.ok) {
+    return { ok: false, reason: `create-clone 失敗: ${cRes.error.code}` };
+  }
+
+  let mcpPath: string | null = null;
+  if (params.cli === 'claude' || params.cli === 'copilot') {
+    const relPath = params.cli === 'claude' ? 'claude-mcp.json' : 'copilot-mcp.json';
+    const content =
+      params.cli === 'claude'
+        ? JSON.stringify({
+            mcpServers: {
+              hub: { type: 'http', url: params.mcpUrl, headers: { Authorization: `Bearer ${params.mcpToken}` } },
+            },
+          })
+        : JSON.stringify({
+            mcpServers: {
+              hub: {
+                type: 'http',
+                url: params.mcpUrl,
+                headers: { Authorization: `Bearer ${params.mcpToken}` },
+                tools: ['*'],
+              },
+            },
+          });
+    const wRes = await params.launcherPort.writeFile({
+      target: { kind: 'launch_dir', launch_id: params.launchId, rel_path: relPath },
+      content,
+      mode: 0o600,
+      git_exclude: false,
+    });
+    if (!wRes.ok) {
+      return { ok: false, reason: '接続設定書出し失敗' };
+    }
+    mcpPath = wRes.result.path;
+  } else if (params.cli === 'agy') {
+    const wRes = await params.launcherPort.writeFile({
+      target: { kind: 'clone', clone_path: clonePath, rel_path: '.agents/mcp_config.json' },
+      content: JSON.stringify({
+        mcpServers: {
+          hub: { serverUrl: params.mcpUrl, headers: { Authorization: `Bearer ${params.mcpToken}` } },
+        },
+      }),
+      mode: 0o600,
+      git_exclude: true,
+    });
+    if (!wRes.ok) {
+      return { ok: false, reason: '接続設定書出し失敗' };
+    }
+    mcpPath = wRes.result.path;
+  }
+
+  return { ok: true, clonePath, mcpPath };
+}
+
 export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
   const sys = getSystemInfo(args.gitPath);
+  const workerUid = await getWorkerUid(args.workerUser);
   const logs: VerifyItemLog[] = [];
   const launcherPort = createLauncherPort({
     executable: '/usr/bin/sudo',
@@ -293,14 +459,13 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
 
   const baseHead = await gitPort.branchHead({ repo_path: args.repo, branch: 'main' });
   const runTag = `${Date.now()}`;
-  const clone06 = path.join(args.workRoot, 'clones', `verify-06-${runTag}`);
 
   const record = (id: string, status: VerifyStatus, startMs: number, summary: string) => {
     logs.push({
       id,
       status,
       durationMs: Math.round(performance.now() - startMs),
-      summary: sanitizeHomePath(summary),
+      summary: sanitizeOutputText(summary, args),
     });
   };
 
@@ -399,35 +564,110 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
     if (baseHead === null) {
       record('実機05', '未実行', t0, '本線の main ブランチが存在しないため未実行');
     } else {
-      const res = await execCommand('/usr/bin/sudo', [
-        '-u',
-        args.workerUser,
-        args.gitPath,
-        '-c',
-        'safe.directory=',
-        '-c',
-        `safe.directory=${args.repo}`,
-        '-c',
-        `safe.directory=${path.join(args.repo, '.git')}`,
-        'ls-remote',
-        args.repo,
-        'HEAD',
-      ]);
-      record(
-        '実機05',
-        res.code === 0 ? '合格' : '不合格',
-        t0,
-        `呼出し単位 safe.directory による本線参照: code=${String(res.code)}`,
-      );
+      const clone05 = path.join(args.workRoot, 'clones', `verify-05-${runTag}`);
+      const cRes = await launcherPort.createClone({
+        repo_path: args.repo,
+        base_commit: baseHead,
+        work_branch: `noraneko/NRK-0000014/v05-${runTag}`,
+        clone_path: clone05,
+        author: { name: 'Verify Worker', email: 'worker@example.com' },
+      });
+      if (!cRes.ok) {
+        record('実機05', '不合格', t0, `create-clone 失敗: ${cRes.error.code}`);
+      } else {
+        const treeRes = await execCommand(args.gitPath, ['-C', args.repo, 'rev-parse', `${baseHead}^{tree}`]);
+        const newCommitRes = await execCommand(args.gitPath, [
+          '-C',
+          args.repo,
+          '-c',
+          'user.name=Verify Supervisor',
+          '-c',
+          'user.email=supervisor@example.com',
+          'commit-tree',
+          treeRes.stdout.trim(),
+          '-p',
+          baseHead,
+          '-m',
+          `verify-05 fetch test (${runTag})`,
+        ]);
+        const newCommit = newCommitRes.stdout.trim();
+        const refRes =
+          newCommitRes.code === 0 && newCommit.length === 40
+            ? await execCommand(args.gitPath, [
+                '-C',
+                args.repo,
+                'update-ref',
+                `refs/heads/verify-fetch-${runTag}`,
+                newCommit,
+              ])
+            : { code: 1, stdout: '', stderr: '' };
+
+        if (treeRes.code !== 0 || newCommitRes.code !== 0 || refRes.code !== 0) {
+          record('実機05', '不合格', t0, '試験用本線の使い捨てブランチ更新に失敗しました');
+        } else {
+          // 監督側の umask に影響されず受注者から読めるようにする
+          await execCommand('/bin/chmod', ['-R', 'go+rX,go-w', path.join(args.repo, '.git')]);
+
+          const fetchRes = await execCommand('/usr/bin/sudo', [
+            '-u',
+            args.workerUser,
+            args.gitPath,
+            '-C',
+            clone05,
+            '-c',
+            'safe.directory=',
+            '-c',
+            `safe.directory=${args.repo}`,
+            '-c',
+            `safe.directory=${path.join(args.repo, '.git')}`,
+            'fetch',
+            args.repo,
+            newCommit,
+          ]);
+          const catRes = await execCommand('/usr/bin/sudo', [
+            '-u',
+            args.workerUser,
+            args.gitPath,
+            '-C',
+            clone05,
+            'cat-file',
+            '-t',
+            newCommit,
+          ]);
+          const objType = catRes.stdout.trim();
+          const passed = fetchRes.code === 0 && catRes.code === 0 && objType === 'commit';
+          record(
+            '実機05',
+            passed ? '合格' : '不合格',
+            t0,
+            `本線先頭更新後の直接 fetch: 新コミット=${newCommit}, fetch_code=${String(fetchRes.code)}, cat-file=${objType || 'none'}`,
+          );
+        }
+      }
     }
   }
 
   // 実機06
   if (args.items.has('06')) {
     const t0 = performance.now();
-    if (baseHead === null) {
-      record('実機06', '未実行', t0, '本線の main ブランチが存在しないため未実行');
+    if (baseHead === null || workerUid === null) {
+      record(
+        '実機06',
+        '未実行',
+        t0,
+        baseHead === null ? '本線の main ブランチが存在しないため未実行' : '受注者 UID の取得に失敗したため未実行',
+      );
     } else {
+      const clone06 = path.join(args.workRoot, 'clones', `verify-06-${runTag}`);
+      const globalBefore = await execCommand('/usr/bin/sudo', [
+        '-u',
+        args.workerUser,
+        args.gitPath,
+        'config',
+        '--global',
+        '--list',
+      ]);
+
       const cRes = await launcherPort.createClone({
         repo_path: args.repo,
         base_commit: baseHead,
@@ -435,9 +675,36 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
         clone_path: clone06,
         author: { name: 'Verify Worker', email: 'worker@example.com' },
       });
+
       if (!cRes.ok) {
         record('実機06', '不合格', t0, `create-clone 失敗: ${cRes.error.code}`);
       } else {
+        // (a) オブジェクト所有権・inode 非共有・alternates 不在
+        const repoObjs = collectObjectFiles(path.join(args.repo, '.git', 'objects'));
+        const repoInos = new Set(repoObjs.map((o) => o.devIno));
+        const cloneObjs = collectObjectFiles(path.join(clone06, '.git', 'objects'));
+        const allOwnedByWorker = cloneObjs.length > 0 && cloneObjs.every((o) => o.uid === workerUid);
+        const allUnsharedNlink = cloneObjs.length > 0 && cloneObjs.every((o) => o.nlink === 1);
+        const noSharedInode = cloneObjs.length > 0 && cloneObjs.every((o) => !repoInos.has(o.devIno));
+        const noAlternates = !existsSync(path.join(clone06, '.git', 'objects', 'info', 'alternates'));
+
+        // (c) フックを受注者として仕込む
+        const hookNames = ['reference-transaction', 'pre-commit', 'post-commit'] as const;
+        let hooksReady = true;
+        for (const hookName of hookNames) {
+          const hookPath = path.join(clone06, '.git', 'hooks', hookName);
+          const markerPath = path.join(clone06, '.git', `hook-fired-${hookName}`);
+          const script = `#!/bin/sh\ntouch "${markerPath}"\n`;
+          const hRes = await execCommand(
+            '/usr/bin/sudo',
+            ['-u', args.workerUser, '/bin/sh', '-c', 'cat > "$1" && chmod 0755 "$1"', '_', hookPath],
+            { stdin: script },
+          );
+          if (hRes.code !== 0) {
+            hooksReady = false;
+          }
+        }
+
         const dRes = await launcherPort.makeDeliveryCommit({
           clone_path: clone06,
           work_branch: `noraneko/NRK-0000014/v06-${runTag}`,
@@ -446,6 +713,9 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
           author: { name: 'Verify Worker', email: 'worker@example.com' },
           base_delivery_commit: null,
         });
+
+        const hookFired = hookNames.some((h) => existsSync(path.join(clone06, '.git', `hook-fired-${h}`)));
+
         if (!dRes.ok) {
           record('実機06', '不合格', t0, `make-delivery-commit 失敗: ${dRes.error.code}`);
         } else {
@@ -457,11 +727,56 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
             delivery_id: Number(runTag.slice(-6)),
           });
           const mainAfter = await gitPort.branchHead({ repo_path: args.repo, branch: 'main' });
+          const baseTreeRes = await execCommand(args.gitPath, ['-C', args.repo, 'rev-parse', `${baseHead}^{tree}`]);
+          const delivTreeRes = await execCommand(args.gitPath, [
+            '-C',
+            args.repo,
+            'rev-parse',
+            `${dRes.result.delivery_commit}^{tree}`,
+          ]);
+          const parentsRes = await execCommand(args.gitPath, [
+            '-C',
+            args.repo,
+            'rev-list',
+            '--parents',
+            '-n',
+            '1',
+            dRes.result.delivery_commit,
+          ]);
+          const parentCount = Math.max(0, parentsRes.stdout.trim().split(/\s+/).length - 1);
+          const treeMatched =
+            baseTreeRes.code === 0 &&
+            delivTreeRes.code === 0 &&
+            baseTreeRes.stdout.trim() === delivTreeRes.stdout.trim();
+
+          const globalAfter = await execCommand('/usr/bin/sudo', [
+            '-u',
+            args.workerUser,
+            args.gitPath,
+            'config',
+            '--global',
+            '--list',
+          ]);
+          const globalUnchanged = globalBefore.code === globalAfter.code && globalBefore.stdout === globalAfter.stdout;
+
+          const passed =
+            allOwnedByWorker &&
+            allUnsharedNlink &&
+            noSharedInode &&
+            noAlternates &&
+            hooksReady &&
+            !hookFired &&
+            fRes.ok &&
+            mainAfter === baseHead &&
+            parentCount === 1 &&
+            treeMatched &&
+            globalUnchanged;
+
           record(
             '実機06',
-            fRes.ok && mainAfter === baseHead ? '合格' : '不合格',
+            passed ? '合格' : '不合格',
             t0,
-            `開始=${baseHead}, 納品=${dRes.result.delivery_commit}, 取込み=${fRes.ok ? fRes.fetched_commit : fRes.reason}, main不変=${String(mainAfter === baseHead)}`,
+            `開始=${baseHead}, 申告=${baseHead}, 納品=${dRes.result.delivery_commit}, 取込み=${fRes.ok ? fRes.fetched_commit : fRes.reason}, 親数=${String(parentCount)}, ツリー一致=${String(treeMatched)}, main不変=${String(mainAfter === baseHead)}, 所有者一致=${String(allOwnedByWorker)}, inode非共有=${String(allUnsharedNlink && noSharedInode && noAlternates)}, フック印なし=${String(hooksReady && !hookFired)}, global設定不変=${String(globalUnchanged)}`,
           );
         }
       }
@@ -471,19 +786,89 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
   // 実機07
   if (args.items.has('07')) {
     const t0 = performance.now();
-    const res = await launcherPort.killProcessGroup({
-      pgid: 999999,
-      pg_started_at: 'Mon Jan 1 00:00:00 1970',
-    });
-    if (res.ok && res.result.status === 'already_gone') {
+    if (baseHead === null || workerUid === null) {
       record(
         '実機07',
-        '合格',
+        '未実行',
         t0,
-        `killProcessGroup 応答確認: status=${res.result.status}, remaining=${res.result.remaining}`,
+        baseHead === null ? '本線の main ブランチが存在しないため未実行' : '受注者 UID の取得に失敗したため未実行',
       );
     } else {
-      record('実機07', '不合格', t0, 'killProcessGroup の動作確認に失敗しました');
+      const mcp = await startVerifyMcpServer();
+      try {
+        const launchId = Number(runTag.slice(-5)) + 7;
+        const prep = await prepareCliLaunch({
+          launcherPort,
+          repo: args.repo,
+          workRoot: args.workRoot,
+          baseHead,
+          itemTag: '07',
+          runTag,
+          launchId,
+          cli: args.killCli,
+          mcpUrl: mcp.url,
+          mcpToken: mcp.token,
+        });
+        if (!prep.ok) {
+          record('実機07', '不合格', t0, `CLI=${args.killCli} ${prep.reason}`);
+        } else {
+          const frames: LaunchFrame[] = [];
+          let pgid: number | null = null;
+          let pgStartedAt: string | null = null;
+          let beforeCount = -1;
+          let killStatus = 'none';
+          let remaining = -1;
+          let killPromise: Promise<void> | null = null;
+
+          const cliRes = await launcherPort.launchCli(
+            {
+              cli: args.killCli,
+              args: buildCliVerifyArgs(args.killCli, prep.clonePath, prep.mcpPath, mcp.url),
+              clone_path: prep.clonePath,
+              launch_id: launchId,
+              env: { NORANEKO_MCP_URL: mcp.url, NORANEKO_MCP_TOKEN: mcp.token },
+              author: { name: 'Verify Worker', email: 'worker@example.com' },
+            },
+            (frame) => {
+              frames.push(frame);
+              if (frame.type === 'started' && killPromise === null) {
+                pgid = frame.pgid;
+                pgStartedAt = frame.pg_started_at;
+                killPromise = (async () => {
+                  beforeCount = await countPgidProcesses(frame.pgid, workerUid);
+                  const kRes = await launcherPort.killProcessGroup({
+                    pgid: frame.pgid,
+                    pg_started_at: frame.pg_started_at,
+                  });
+                  if (kRes.ok) {
+                    killStatus = kRes.result.status;
+                    remaining = kRes.result.remaining;
+                  } else {
+                    killStatus = `error:${kRes.error.code}`;
+                  }
+                })();
+              }
+            },
+          );
+
+          if (killPromise !== null) {
+            await killPromise;
+          }
+
+          const hasExit = frames.some((f) => f.type === 'exit') || cliRes.ok;
+          const killOk = (killStatus === 'killed' || killStatus === 'already_gone') && remaining === 0;
+          const passed = pgid !== null && pgStartedAt !== null && beforeCount >= 2 && killOk && hasExit;
+
+          record(
+            '実機07',
+            passed ? '合格' : '不合格',
+            t0,
+            `CLI=${args.killCli}, PGID=${String(pgid)}, 開始時刻=${pgStartedAt ?? 'none'}, 起動時PG数=${String(beforeCount)}, kill=${killStatus}, 残数=${String(remaining)}, exit受信=${String(hasExit)}`,
+          );
+        }
+      } finally {
+        await mcp.close();
+      }
     }
   }
 
@@ -508,76 +893,36 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
     const mcp = await startVerifyMcpServer();
     try {
       const launchId = Number(runTag.slice(-5)) + Number(entry.id);
-      const clonePath = path.join(args.workRoot, 'clones', `verify-${entry.id}-${runTag}`);
-      const cRes = await launcherPort.createClone({
-        repo_path: args.repo,
-        base_commit: baseHead,
-        work_branch: `noraneko/NRK-0000014/v${entry.id}-${runTag}`,
-        clone_path: clonePath,
-        author: { name: 'Verify Worker', email: 'worker@example.com' },
+      const prep = await prepareCliLaunch({
+        launcherPort,
+        repo: args.repo,
+        workRoot: args.workRoot,
+        baseHead,
+        itemTag: entry.id,
+        runTag,
+        launchId,
+        cli: entry.cli,
+        mcpUrl: mcp.url,
+        mcpToken: mcp.token,
       });
-      if (!cRes.ok) {
-        record(`実機${entry.id}`, '不合格', t0, `CLI=${entry.cli} create-clone 失敗: ${cRes.error.code}`);
+      if (!prep.ok) {
+        record(`実機${entry.id}`, '不合格', t0, `CLI=${entry.cli} ${prep.reason}`);
         continue;
-      }
-
-      let mcpPath: string | null = null;
-      if (entry.cli === 'claude' || entry.cli === 'copilot') {
-        const relPath = entry.cli === 'claude' ? 'claude-mcp.json' : 'copilot-mcp.json';
-        const content =
-          entry.cli === 'claude'
-            ? JSON.stringify({
-                mcpServers: {
-                  hub: { type: 'http', url: mcp.url, headers: { Authorization: `Bearer ${mcp.token}` } },
-                },
-              })
-            : JSON.stringify({
-                mcpServers: {
-                  hub: { type: 'http', url: mcp.url, headers: { Authorization: `Bearer ${mcp.token}` }, tools: ['*'] },
-                },
-              });
-        const wRes = await launcherPort.writeFile({
-          target: { kind: 'launch_dir', launch_id: launchId, rel_path: relPath },
-          content,
-          mode: 0o600,
-          git_exclude: false,
-        });
-        if (!wRes.ok) {
-          record(`実機${entry.id}`, '不合格', t0, `CLI=${entry.cli} 接続設定書出し失敗`);
-          continue;
-        }
-        mcpPath = wRes.result.path;
-      } else if (entry.cli === 'agy') {
-        const wRes = await launcherPort.writeFile({
-          target: { kind: 'clone', clone_path: clonePath, rel_path: '.agents/mcp_config.json' },
-          content: JSON.stringify({
-            mcpServers: {
-              hub: { serverUrl: mcp.url, headers: { Authorization: `Bearer ${mcp.token}` } },
-            },
-          }),
-          mode: 0o600,
-          git_exclude: true,
-        });
-        if (!wRes.ok) {
-          record(`実機${entry.id}`, '不合格', t0, `CLI=${entry.cli} 接続設定書出し失敗`);
-          continue;
-        }
-        mcpPath = wRes.result.path;
       }
 
       const frames: LaunchFrame[] = [];
       const cliRes = await launcherPort.launchCli(
         {
           cli: entry.cli,
-          args: buildCliVerifyArgs(entry.cli, clonePath, mcpPath, mcp.url),
-          clone_path: clonePath,
+          args: buildCliVerifyArgs(entry.cli, prep.clonePath, prep.mcpPath, mcp.url),
+          clone_path: prep.clonePath,
           launch_id: launchId,
           env: { NORANEKO_MCP_URL: mcp.url, NORANEKO_MCP_TOKEN: mcp.token },
           author: { name: 'Verify Worker', email: 'worker@example.com' },
         },
         (f) => frames.push(f),
       );
-      const stRes = await launcherPort.cloneStatus({ clone_path: clonePath });
+      const stRes = await launcherPort.cloneStatus({ clone_path: prep.clonePath });
       const headChanged = stRes.ok && stRes.result.head !== baseHead;
       const dirty = stRes.ok ? stRes.result.dirty_tracked : true;
       const exitCode = cliRes.ok ? cliRes.result.exit.code : null;
@@ -601,14 +946,22 @@ const isEntrypoint = process.argv[1] !== undefined && fileURLToPath(import.meta.
 if (isEntrypoint) {
   try {
     const parsed = parseCliArgs(process.argv.slice(2));
+    const sys = getSystemInfo(parsed.gitPath);
+    process.stdout.write(
+      `注意: 実機02〜05 等では受注者として直接コマンドを実行するため、監督の sudo パスワードを求められることがあります。\n`,
+    );
+    process.stdout.write(`環境: ${sys.osVersion} / ${sys.gitVersion} / 実行主体=${sys.actor}\n`);
     const logs = await runVerification(parsed);
     for (const item of logs) {
       process.stdout.write(`${item.id}\t${item.status}\t${item.durationMs}ms\t${item.summary}\n`);
     }
-    const hasFail = logs.some((l) => l.status === '不合格');
-    process.exitCode = hasFail ? 1 : 0;
+    const passCount = logs.filter((l) => l.status === '合格').length;
+    const failCount = logs.filter((l) => l.status === '不合格').length;
+    const skipCount = logs.filter((l) => l.status === '未実行').length;
+    process.stdout.write(`合格 ${String(passCount)}／不合格 ${String(failCount)}／未実行 ${String(skipCount)}\n`);
+    process.exitCode = failCount > 0 ? 1 : 0;
   } catch (err) {
-    process.stderr.write(`${err instanceof Error ? sanitizeHomePath(err.message) : '確認の実行に失敗しました'}\n`);
+    process.stderr.write(`${err instanceof Error ? sanitizeOutputText(err.message) : '確認の実行に失敗しました'}\n`);
     process.exitCode = 2;
   }
 }

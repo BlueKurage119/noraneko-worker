@@ -2,33 +2,61 @@
 
 この手順書は、「のらねこ建設」の受注者用ユーザー（`noraneko-worker`）で動かす起動係を macOS 上に設置し、権限境界と 4CLI の実機確認を行うための手順である。監督が上から順に実行する。
 
+---
+
+## 0. 環境変数の一括設定
+
+所要の目安: 約 1 分
+
+まず、このブランチを取り出したディレクトリへ移動し、以下の環境変数をまとめて設定する。以降の手順はすべてこの環境変数を使う。環境に合わせて値を変える場合も、この節だけを書き換える。
+
+```bash
+export NRK_SUPERVISOR="$(id -un)"
+export NRK_WORKER="noraneko-worker"
+export NRK_INSTALL_DIR="/opt/noraneko-launcher"
+export NRK_LAUNCHER="$NRK_INSTALL_DIR/launcher-wrapper"
+export NRK_WORK_ROOT="/opt/noraneko-work"
+export NRK_TEST_REPO="/opt/noraneko-test-repo"
+export NRK_NODE="$(command -v node)"
+export NRK_GIT="$(command -v git)"
+export NRK_BRANCH_CHECKOUT="$(pwd)"
+```
+
+---
+
 ## 1. 前提を確認
+
+所要の目安: 約 3 分（CLI の初回認証を除く）
 
 ### 1.1 アカウント分離の確認
 
-監督のユーザー（`<監督のユーザー>`）と受注者のユーザー（`noraneko-worker`）が別の OS アカウントであることを確認する。受注者アカウントが未作成の場合は、macOS の「システム設定」または管理者コマンドで監督が作成する。
+監督のユーザーと受注者のユーザーが別の OS アカウントであることを確認する。受注者アカウントが未作成の場合は、macOS の「システム設定」または管理者コマンドで監督が作成する。
 
 ```bash
-id <監督のユーザー>
-id noraneko-worker
+id "$NRK_SUPERVISOR"
+id "$NRK_WORKER"
 ```
 
 ### 1.2 Node.js と Git の版を確認
 
-Node.js 24 以上と Git がシステム上に固定パスで存在することを確認し、版を記録する。
+Node.js 24 以上と Git がシステム上に固定パスで存在することを確認する。
 
 ```bash
-node --version
-which node
-git --version
-which git
+"$NRK_NODE" --version
+printf '%s\n' "$NRK_NODE"
+"$NRK_GIT" --version
+printf '%s\n' "$NRK_GIT"
 ```
 
 ### 1.3 4CLI の配置と受注者での認証
 
-claude、codex、copilot、agy の実行ファイルが、`noraneko-worker` から実行可能な固定パスにあることを確認する。
+claude、codex、copilot、agy の実行ファイルが、`"$NRK_WORKER"` から実行可能な固定パスにあることを確認する。
 
-各 CLI のログイン・認証は、監督が `noraneko-worker` として対話セッション等で個別に完了させる。監督ユーザーのキーチェーンや認証ファイルを `noraneko-worker` 側へ読み出したり転記したりしてはならない。
+```bash
+sudo -u "$NRK_WORKER" /bin/zsh -lc 'for c in claude codex copilot agy; do printf "%s: " "$c"; command -v "$c"; done'
+```
+
+各 CLI のログイン・認証は、監督が `"$NRK_WORKER"` として対話セッション等で個別に完了させる。監督ユーザーのキーチェーンや認証ファイルを `"$NRK_WORKER"` 側へ読み出したり転記したりしてはならない。
 
 非対話の別ユーザー起動（ログインシェルなし）で各 CLI が動くことを前提とする（Claude Code は初回に未ログイン扱いとなることがあるため、2回目の起動も確認する）。
 
@@ -36,126 +64,123 @@ claude、codex、copilot、agy の実行ファイルが、`noraneko-worker` か�
 
 ## 2. 起動係と設定を置く
 
-### 2.1 設置先と所有・権限の確認
+所要の目安: 約 3 分
 
-起動係の配置先（`<設置先>`、例: `/opt/noraneko-launcher`）を管理者所有（`root:wheel`）で作成し、受注者および監督の通常権限で書き換えられないようにする。固定の Node 実行ファイルと `<設置先>` の親ディレクトリも含め、書込み権限が管理者のみにあることをモードと ACL で確認する。
+### 2.1 設置先と依存の準備
+
+確認スクリプトを実行するため、取り出し場所で `npm ci` を済ませておく。続いて設置先を管理者所有（`root:wheel`）で作成する。固定の Node 実行ファイルと設置先の親ディレクトリも含め、書込み権限が管理者のみにあることをモードと ACL で確認する。
 
 ```bash
-sudo mkdir -p <設置先>
-sudo chown root:wheel <設置先>
-sudo chmod 0755 <設置先>
-ls -ld <設置先>
+cd "$NRK_BRANCH_CHECKOUT"
+npm ci
+
+sudo mkdir -p "$NRK_INSTALL_DIR"
+sudo chown root:wheel "$NRK_INSTALL_DIR"
+sudo chmod 0755 "$NRK_INSTALL_DIR"
+ls -ld "$NRK_INSTALL_DIR"
 ```
 
 ### 2.2 コードと依存の配置
 
-`<設置先>` に以下を配置し、管理者が所有権と読取り・実行権限を設定する（`noraneko-worker` には読取り・実行のみ許可し、書込みは拒否する）。
-
-- `src/launcher/`
-- `src/contracts/`
-- `node_modules/`（`zod` など実行に必要な依存）
-- `launcher-config.json`
-- 公開入口のラッパー（`<設置済み起動係>`、例: `<設置先>/launcher-wrapper`）
+設置先に `src/launcher/`、`src/contracts/`、`node_modules/` を配置し、管理者が所有権と読取り・実行権限を設定する（`"$NRK_WORKER"` には読取り・実行のみ許可し、書込みは拒否する）。
 
 ```bash
-sudo cp -R src/launcher src/contracts node_modules <設置先>/
-sudo chown -R root:wheel <設置先>/src <設置先>/node_modules
-sudo chmod -R a+rX,go-w <設置先>/src <設置先>/node_modules
+sudo cp -R "$NRK_BRANCH_CHECKOUT/src/launcher" "$NRK_BRANCH_CHECKOUT/src/contracts" "$NRK_BRANCH_CHECKOUT/node_modules" "$NRK_INSTALL_DIR/"
+sudo chown -R root:wheel "$NRK_INSTALL_DIR/src" "$NRK_INSTALL_DIR/node_modules"
+sudo chmod -R a+rX,go-w "$NRK_INSTALL_DIR/src" "$NRK_INSTALL_DIR/node_modules"
 ```
 
 ### 2.3 設定ファイル（`launcher-config.json`）の作成
 
-`<設置先>/launcher-config.json` を管理者所有・モード `0644`（受注者が読取りのみ可能）で置く。
-
-```json
-{
-  "work_root": "<作業の根の絶対パス>",
-  "repositories": [
-    "<登録済み本線の実パス>"
-  ],
-  "git_path": "<固定のgit実行ファイルパス>",
-  "path": [
-    "<gitのあるディレクトリ>",
-    "<nodeのあるディレクトリ>",
-    "/usr/bin",
-    "/bin"
-  ],
-  "clis": {
-    "claude": {
-      "executable": "<claudeの絶対パス>",
-      "models": [],
-      "allowed_tools": ["Read", "Edit", "Write", "Bash"],
-      "mcp_file": { "kind": "launch_dir", "rel_path": "claude-mcp.json" }
-    },
-    "codex": {
-      "executable": "<codexの絶対パス>",
-      "models": []
-    },
-    "copilot": {
-      "executable": "<copilotの絶対パス>",
-      "models": [],
-      "mcp_file": { "kind": "launch_dir", "rel_path": "copilot-mcp.json" }
-    },
-    "agy": {
-      "executable": "<agyの絶対パス>",
-      "models": [],
-      "skip_permissions": true,
-      "mcp_file": { "kind": "clone", "rel_path": ".agents/mcp_config.json" }
-    }
-  },
-  "write_file": {
-    "clone": [".agents/mcp_config.json"],
-    "launch_dir": ["claude-mcp.json", "copilot-mcp.json"]
-  },
-  "check_executables": [
-    "<許可する検査コマンドの絶対パス>"
-  ]
-}
-```
-
-設定後、所有と権限を固定する。
+受注者として `command -v` で 4CLI の絶対パスを取得し、環境変数から `launcher-config.json` を生成する。
 
 ```bash
-sudo chown root:wheel <設置先>/launcher-config.json
-sudo chmod 0644 <設置先>/launcher-config.json
+NRK_CLI_CLAUDE="$(sudo -u "$NRK_WORKER" /bin/zsh -lc 'command -v claude')"
+NRK_CLI_CODEX="$(sudo -u "$NRK_WORKER" /bin/zsh -lc 'command -v codex')"
+NRK_CLI_COPILOT="$(sudo -u "$NRK_WORKER" /bin/zsh -lc 'command -v copilot')"
+NRK_CLI_AGY="$(sudo -u "$NRK_WORKER" /bin/zsh -lc 'command -v agy')"
+export NRK_CLI_CLAUDE NRK_CLI_CODEX NRK_CLI_COPILOT NRK_CLI_AGY
+
+"$NRK_NODE" -e '
+const path = require("node:path");
+const uniq = (xs) => [...new Set(xs.filter(Boolean))];
+const cfg = {
+  work_root: process.env.NRK_WORK_ROOT,
+  repositories: [process.env.NRK_TEST_REPO],
+  git_path: process.env.NRK_GIT,
+  path: uniq([
+    path.dirname(process.env.NRK_GIT),
+    path.dirname(process.env.NRK_NODE),
+    "/usr/bin",
+    "/bin",
+  ]),
+  clis: {
+    claude: {
+      executable: process.env.NRK_CLI_CLAUDE,
+      models: [],
+      allowed_tools: ["Read", "Edit", "Write", "Bash"],
+      mcp_file: { kind: "launch_dir", rel_path: "claude-mcp.json" },
+    },
+    codex: {
+      executable: process.env.NRK_CLI_CODEX,
+      models: [],
+    },
+    copilot: {
+      executable: process.env.NRK_CLI_COPILOT,
+      models: [],
+      mcp_file: { kind: "launch_dir", rel_path: "copilot-mcp.json" },
+    },
+    agy: {
+      executable: process.env.NRK_CLI_AGY,
+      models: [],
+      skip_permissions: true,
+      mcp_file: { kind: "clone", rel_path: ".agents/mcp_config.json" },
+    },
+  },
+  write_file: {
+    clone: [".agents/mcp_config.json"],
+    launch_dir: ["claude-mcp.json", "copilot-mcp.json"],
+  },
+  check_executables: [process.env.NRK_GIT],
+};
+process.stdout.write(JSON.stringify(cfg, null, 2) + "\n");
+' | sudo tee "$NRK_INSTALL_DIR/launcher-config.json" >/dev/null
+
+sudo chown root:wheel "$NRK_INSTALL_DIR/launcher-config.json"
+sudo chmod 0644 "$NRK_INSTALL_DIR/launcher-config.json"
 ```
 
 ### 2.4 公開入口ラッパーの配置
 
-`<設置済み起動係>` は操作名1つだけを引数に受け取り、環境を空（`env -i`）から初期化して `NODE_OPTIONS` や `NODE_PATH` を引き継がず、固定の Node で `main.ts --config <設置先>/launcher-config.json <操作名>` を呼ぶ。
+ラッパーは操作名1つだけを引数に受け取り、環境を空（`env -i`）から初期化して `NODE_OPTIONS` や `NODE_PATH` を引き継がず、固定の Node で `main.ts --config "$NRK_INSTALL_DIR/launcher-config.json" "$1"` を呼ぶ。
 
-```sh
+```bash
+cat <<EOF | sudo tee "$NRK_LAUNCHER" >/dev/null
 #!/bin/sh
 set -eu
-if [ "$#" -ne 1 ]; then
+if [ "\$#" -ne 1 ]; then
   echo '{"ok":false,"error":{"code":"invalid_input","message":"引数は操作名1つだけを指定してください"}}'
   exit 2
 fi
-cd <設置先>
-exec /usr/bin/env -i PATH=/usr/bin:/bin \
-  <固定のnodeパス> <設置先>/src/launcher/main.ts --config <設置先>/launcher-config.json "$1"
-```
+cd "$NRK_INSTALL_DIR"
+exec /usr/bin/env -i PATH=/usr/bin:/bin \\
+  "$NRK_NODE" "$NRK_INSTALL_DIR/src/launcher/main.ts" --config "$NRK_INSTALL_DIR/launcher-config.json" "\$1"
+EOF
 
-ラッパーの所有と権限を固定する。
-
-```bash
-sudo chown root:wheel <設置済み起動係>
-sudo chmod 0755 <設置済み起動係>
+sudo chown root:wheel "$NRK_LAUNCHER"
+sudo chmod 0755 "$NRK_LAUNCHER"
 ```
 
 ---
 
 ## 3. sudoers の1行を設定
 
-監督が `sudo visudo -f /etc/sudoers.d/noraneko-launcher` を実行し、次の1行のみを追加して構文確認する。汎用 Node、シェル、Git をこの規則で許可してはならない。起動係の入口が操作名1つだけを受け付けることをもって最小権限を保つ。
+所要の目安: 約 1 分
 
-```sudoers
-<監督のユーザー> ALL=(noraneko-worker) NOPASSWD: <設置済み起動係>
-```
-
-構文確認と権限設定：
+監督が `/etc/sudoers.d/noraneko-launcher` に 1 行のみを追加して構文確認する。汎用 Node、シェル、Git をこの規則で許可してはならない。起動係の入口が操作名1つだけを受け付けることをもって最小権限を保つ。
 
 ```bash
+printf '%s ALL=(%s) NOPASSWD: %s\n' "$NRK_SUPERVISOR" "$NRK_WORKER" "$NRK_LAUNCHER" | sudo tee /etc/sudoers.d/noraneko-launcher >/dev/null
 sudo chmod 0440 /etc/sudoers.d/noraneko-launcher
 sudo visudo -c
 ```
@@ -164,61 +189,122 @@ sudo visudo -c
 
 ## 4. 本線と作業の根を準備
 
-### 4.1 試験用本線の準備
+所要の目安: 約 2 分
 
-試験用の本線リポジトリ（`<試験用本線>`）は監督所有とし、受注者（`noraneko-worker`）には親ディレクトリの検索権限と clone/fetch 用の読取り権限だけを与え、書込みをモード・ACL で拒否する。
+### 4.1 試験用本線の作成と権限設定
+
+空のリポジトリを作り、`main` に `AGENTS.md` を1つ置いて初期コミットを作成する。試験用本線は監督所有とし、受注者には親ディレクトリの検索権限と clone/fetch 用の読取り権限だけを与え、書込みをモードで拒否する。
 
 ```bash
-chmod -R u+rwX,go+rX,go-w <試験用本線>
+sudo mkdir -p "$NRK_TEST_REPO"
+sudo chown "$NRK_SUPERVISOR:staff" "$NRK_TEST_REPO"
+"$NRK_GIT" -C "$NRK_TEST_REPO" init -b main
+cp "$NRK_BRANCH_CHECKOUT/AGENTS.md" "$NRK_TEST_REPO/AGENTS.md"
+"$NRK_GIT" -C "$NRK_TEST_REPO" add AGENTS.md
+"$NRK_GIT" -C "$NRK_TEST_REPO" -c user.name="Verify Supervisor" -c user.email="supervisor@example.com" commit -m "init: 試験用本線の初期コミット"
+chmod -R u+rwX,go+rX,go-w "$NRK_TEST_REPO"
 ```
 
 ### 4.2 作業の根の準備
 
-作業の根（`<作業の根>`）に `clones/`、`launches/`、`checks/` を作成する。`clones/` は `noraneko-worker` 所有とし、監督（`<監督のユーザー>`）がクローンまでたどって `.git` を読み取れるようにモードまたは ACL（継承含む）を設定する。
+作業の根に `clones/`、`launches/`、`checks/` を作成する。`clones/` は `"$NRK_WORKER"` 所有とし、監督がクローンまでたどって `.git` を読み取れるように ACL（継承含む）を設定する。
 
-`launches/` および `checks/` 配下の実行 ID ディレクトリは `0700` で作られ、接続設定ファイル（`0600`）に共有の読取り権限が及ばないことを両ユーザーで確認する。
+`launches/` および `checks/` 配下の実行 ID ディレクトリは `0700` で作られ、接続設定ファイル（`0600`）に共有の読取り権限が及ばないことを前提とする。
 
 ```bash
-sudo mkdir -p <作業の根>/clones <作業の根>/launches <作業の根>/checks
-sudo chown noraneko-worker:staff <作業の根>/clones <作業の根>/launches <作業の根>/checks
-sudo chmod 0755 <作業の根> <作業の根>/clones <作業の根>/launches <作業の根>/checks
-sudo chmod +a "<監督のユーザー> allow list,search,readattr,readextattr,readsecurity,file_inherit,directory_inherit" <作業の根>/clones
+sudo mkdir -p "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
+sudo chown "$NRK_WORKER:staff" "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
+sudo chmod 0755 "$NRK_WORK_ROOT" "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
+sudo chmod +a "$NRK_SUPERVISOR allow list,search,readattr,readextattr,readsecurity,file_inherit,directory_inherit" "$NRK_WORK_ROOT/clones"
 ```
 
 ---
 
-## 5. 検収と片付け
+## 5. 確認スクリプトの実行と検収
 
 ### 5.1 確認スクリプトの実行
 
-監督のユーザーから確認スクリプトを実行する。実機01〜07を通しで実行し、続いて実機08〜11を1CLIずつ選んで実行する（CLI は各5分を上限に見込む）。
+このブランチの取り出し場所（`"$NRK_BRANCH_CHECKOUT"`）で `npm ci` 済みであることを確認した上で、監督のユーザーから実行する。実機02〜05 等では受注者として直接コマンドを実行するため、途中で監督の sudo パスワードを求められることがある。
+
+実機01〜07 の一括実行（所要の目安: 約 5〜10 分）：
 
 ```bash
-node src/hubgit/verify/verify-launcher.ts \
-  --launcher <設置済み起動係> \
-  --repo <試験用本線> \
-  --work-root <作業の根> \
+cd "$NRK_BRANCH_CHECKOUT"
+"$NRK_NODE" src/hubgit/verify/verify-launcher.ts \
+  --launcher "$NRK_LAUNCHER" \
+  --repo "$NRK_TEST_REPO" \
+  --work-root "$NRK_WORK_ROOT" \
+  --git "$NRK_GIT" \
+  --worker-user "$NRK_WORKER" \
+  --kill-cli claude \
   --items 01-07
 ```
 
+実機08〜11 は 1 件ずつ実行する（各所要の目安: 約 1〜5 分、上限 5 分）：
+
 ```bash
-node src/hubgit/verify/verify-launcher.ts \
-  --launcher <設置済み起動係> \
-  --repo <試験用本線> \
-  --work-root <作業の根> \
+cd "$NRK_BRANCH_CHECKOUT"
+"$NRK_NODE" src/hubgit/verify/verify-launcher.ts \
+  --launcher "$NRK_LAUNCHER" \
+  --repo "$NRK_TEST_REPO" \
+  --work-root "$NRK_WORK_ROOT" \
+  --git "$NRK_GIT" \
+  --worker-user "$NRK_WORKER" \
   --items 08
 ```
 
-（`09`、`10`、`11` も同様に1件ずつ実行する。）
+（`09`、`10`、`11` も `--items` を変えて 1 件ずつ実行する。）
 
-### 5.2 検収へ渡すログと見方
+### 5.2 貼ってほしいログ
 
-確認スクリプトは項目番号ごとに `合格`、`不合格`、`未実行`、所要時間、OS と Git の版、実行主体、証拠の要約を出力する。検収担当は監督が貼ったログで判定し、ログがない項目は未検証とする。
+検収へ渡すため、確認スクリプトの標準出力の全行（冒頭の環境行、項目ごとの 1 行、最後の「合格 n／不合格 n／未実行 n」の集計行）を貼ること。
 
-出力ログには識別子（トークン等）、設定本文、環境変数一覧、依頼文、認証エラーの生出力、個人のホームの実パスを含めてはならない。
+それ以外の設置コマンドの出力は、失敗したときだけ、その失敗した部分を貼ること。貼る前にトークンや個人のホームの実パスが含まれていないか確認すること。
 
-### 5.3 片付けと異常時の扱い
+---
 
-試験完了後、監督が `<作業の根>/clones/` 内の試験用クローンと `<試験用本線>` の試験用参照だけを片付ける。
+## 6. 置き直しの手順
 
-終了未確認のプロセスグループや残存した接続設定ファイルがある場合は、発行した MCP トークンを失効させた上で対象を特定して個別に処理する（一括終了コマンドは使わない）。
+所要の目安: 約 1 分
+
+実機確認の後に起動係のコード（`src/launcher/`、`src/contracts/`）や依存が直ったときは、設置先のコードを入れ替える。sudoers と `launcher-config.json` は、設定仕様が変わらなければ触らない。
+
+```bash
+sudo rm -rf "$NRK_INSTALL_DIR/src" "$NRK_INSTALL_DIR/node_modules"
+sudo cp -R "$NRK_BRANCH_CHECKOUT/src/launcher" "$NRK_BRANCH_CHECKOUT/src/contracts" "$NRK_BRANCH_CHECKOUT/node_modules" "$NRK_INSTALL_DIR/"
+sudo chown -R root:wheel "$NRK_INSTALL_DIR/src" "$NRK_INSTALL_DIR/node_modules"
+sudo chmod -R a+rX,go-w "$NRK_INSTALL_DIR/src" "$NRK_INSTALL_DIR/node_modules"
+
+printf '{}' | sudo -n -u "$NRK_WORKER" "$NRK_LAUNCHER" unknown-op; printf 'exit=%s\n' "$?"
+```
+
+最後のコマンドで `exit=2` が表示されることを確かめる。
+
+---
+
+## 7. 直しの後のやり直しの目安
+
+直した箇所に応じて、やり直す実機項目を以下に絞る。
+
+- **(a) やり直し不要**：`src/launcher/` と `src/contracts/` のうち起動係が使う部分・設定ファイル・ラッパーに触れない直し（例：`src/hubgit/` のうち取込み以外、手順書、テストだけ）。
+- **(b) 実機01〜07 のみやり直し（08〜11 は不要）**：起動係のコードに触れたが、`launch-cli` と CLI の引数の組立て（config の `clis`、引数の検証関数、環境の組立て、プロセスグループ）に触れない直し。
+- **(c) 実機08〜11 もやり直し**：`launch-cli`・CLI の引数・環境の組立て・プロセスグループに触れた直し。
+- **(d) 実機06 をやり直し**：`src/hubgit/` の `fetchDelivery` 等に触れた直し。
+
+---
+
+## 8. 片付けの手順
+
+所要の目安: 約 1 分
+
+試験完了後、試験用のクローンと試験用本線の使い捨て参照だけを消す。自分が起動していないプロセスを一括終了するコマンド（`pkill node` 等）は実行しない。
+
+```bash
+sudo rm -rf "$NRK_WORK_ROOT"/clones/verify-*
+
+for ref in $("$NRK_GIT" -C "$NRK_TEST_REPO" for-each-ref --format='%(refname)' refs/heads/verify- refs/noraneko/); do
+  "$NRK_GIT" -C "$NRK_TEST_REPO" update-ref -d "$ref"
+done
+```
+
+終了未確認のプロセスグループや残存した接続設定ファイルがある場合は、発行した MCP トークンを失効させた上で対象を特定して個別に処理する。
