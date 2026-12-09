@@ -182,6 +182,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
         </div>
 
         <div>
+          <div id="stamp-result-box"></div>
           <div id="stamp-panel" class="card hidden">
             <h2>設計承認の判子</h2>
             <div id="stamp-stale-warning" class="warn-msg hidden"></div>
@@ -189,7 +190,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
             <div id="stamp-roster-info"></div>
 
             <div class="section-sep">
-              <h3>1. 承認（設計中・承認待ち → 製造中）</h3>
+              <h3>1. 承認（設計承認待ち → 製造中）</h3>
               <div id="stamp-questions"></div>
               <div class="meta">承認スコープ: マージ可能宣言まで（固定） / 製造後の監修: なし（固定）</div>
               <div style="margin-top: 10px;">
@@ -221,8 +222,6 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
                 <button type="button" id="retry-submit-btn" class="primary">同じ冪等キー・同じ内容で再送</button>
               </div>
             </div>
-
-            <div id="stamp-result-box"></div>
           </div>
 
           <div id="ticket-detail-panel" class="card hidden">
@@ -265,6 +264,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
     authenticated: document.body.dataset.authenticated === 'true',
     pollTimerId: null,
     isPolling: false,
+    pollRequested: false,
     isSubmittingStamp: false,
     tickets: [],
     pendingStamps: [],
@@ -274,8 +274,9 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
     detailGeneration: 0,
     shownTargetSnapshot: null,
     staleTargetDetected: false,
+    refreshTargetOnNextPoll: false,
+    renderedQuestionsKey: null,
     draftAnswers: {},
-    draftReturnReason: '',
     confirmPreview: null,
     pendingSubmission: null,
   };
@@ -359,6 +360,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       state.pollTimerId = null;
     }
     state.isPolling = false;
+    state.pollRequested = false;
     state.isSubmittingStamp = false;
     state.tickets = [];
     state.pendingStamps = [];
@@ -368,8 +370,9 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
     state.detailGeneration += 1;
     state.shownTargetSnapshot = null;
     state.staleTargetDetected = false;
+    state.refreshTargetOnNextPoll = false;
+    state.renderedQuestionsKey = null;
     state.draftAnswers = {};
-    state.draftReturnReason = '';
     state.confirmPreview = null;
     state.pendingSubmission = null;
 
@@ -435,7 +438,11 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
   }
 
   async function pollAll() {
-    if (!state.authenticated || state.isPolling) {
+    if (!state.authenticated) {
+      return;
+    }
+    if (state.isPolling) {
+      state.pollRequested = true;
       return;
     }
     state.isPolling = true;
@@ -448,11 +455,12 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
         return;
       }
 
+      let statusError = '';
       if (ticketsRes.data && ticketsRes.data.hub && Array.isArray(ticketsRes.data.hub.tickets)) {
         state.tickets = ticketsRes.data.hub.tickets;
         renderTicketList();
       } else if (ticketsRes.data && ticketsRes.data.rejection) {
-        el.globalStatus.textContent = '一覧取得エラー (' + ticketsRes.data.rejection.category + '): ' + ticketsRes.data.rejection.message;
+        statusError = '一覧取得エラー (' + ticketsRes.data.rejection.category + '): ' + ticketsRes.data.rejection.message;
       }
 
       if (pendingRes.data && pendingRes.data.hub && Array.isArray(pendingRes.data.hub.pending)) {
@@ -460,12 +468,24 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
           String(a.requested_at).localeCompare(String(b.requested_at))
         );
         state.pendingExternal = Array.isArray(pendingRes.data.external) ? pendingRes.data.external : [];
+        if (state.refreshTargetOnNextPoll) {
+          state.refreshTargetOnNextPoll = false;
+          if (state.selectedStampWorkNo) {
+            const refreshed = state.pendingStamps.find((p) => p.work_no === state.selectedStampWorkNo);
+            if (refreshed) {
+              state.shownTargetSnapshot = { ...refreshed.shown_target };
+            }
+          }
+        }
         checkStaleTarget();
         renderPendingList();
         renderStampPanel();
       } else if (pendingRes.data && pendingRes.data.rejection) {
-        el.globalStatus.textContent = '判子待ち取得エラー (' + pendingRes.data.rejection.category + '): ' + pendingRes.data.rejection.message;
+        const msg = '判子待ち取得エラー (' + pendingRes.data.rejection.category + '): ' + pendingRes.data.rejection.message;
+        statusError = statusError ? statusError + '\\n' + msg : msg;
       }
+
+      el.globalStatus.textContent = statusError;
 
       if (state.selectedTicketWorkNo) {
         await loadTicketDetailAndBoard(state.selectedTicketWorkNo);
@@ -475,6 +495,10 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       el.globalStatus.textContent = '通信エラーが発生しました。5秒後に再試行します。';
     } finally {
       state.isPolling = false;
+      if (state.pollRequested && state.authenticated) {
+        state.pollRequested = false;
+        void pollAll();
+      }
     }
   }
 
@@ -563,8 +587,9 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
     state.selectedTicketWorkNo = item.work_no;
     state.shownTargetSnapshot = { ...item.shown_target };
     state.staleTargetDetected = false;
+    state.refreshTargetOnNextPoll = false;
+    state.renderedQuestionsKey = null;
     state.draftAnswers = {};
-    state.draftReturnReason = '';
     el.returnReasonInput.value = '';
     state.confirmPreview = null;
     clearChildren(el.stampResultBox);
@@ -574,18 +599,77 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
     void loadTicketDetailAndBoard(item.work_no);
   }
 
+  function renderRosterTable(container, roster, independenceOk) {
+    const isIndependent = independenceOk !== undefined ? independenceOk : roster.independence_ok;
+    container.appendChild(
+      makeEl(
+        'div',
+        'meta',
+        '編成表 v' + roster.version + ' / 承認済み: ' + (roster.approved ? 'はい' : 'いいえ') +
+          ' / 独立性: ' + (isIndependent ? '適合' : '違反'),
+      ),
+    );
+    const table = document.createElement('table');
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    for (const h of ['相', 'CLI', 'モデル', 'モデル提供元', '表内', '担当']) {
+      hr.appendChild(makeEl('th', null, h));
+    }
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    const tbody = document.createElement('tbody');
+    for (const slot of roster.slots || []) {
+      const tr = document.createElement('tr');
+      tr.appendChild(makeEl('td', null, slot.phase));
+      tr.appendChild(makeEl('td', null, slot.cli));
+      tr.appendChild(makeEl('td', null, slot.model));
+      tr.appendChild(makeEl('td', null, slot.model_vendor));
+      tr.appendChild(makeEl('td', null, slot.in_table ? '○' : '×'));
+      const assigneeText = slot.assignee
+        ? (slot.assignee.display_name || '(無名)') + (slot.assignee.claimed ? ' [引受済]' : ' [未引受]')
+        : '未割当';
+      tr.appendChild(makeEl('td', null, assigneeText));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    container.appendChild(table);
+  }
+
   function renderStampPanel() {
     if (!state.selectedStampWorkNo) {
       el.stampPanel.classList.add('hidden');
+      clearChildren(el.stampTargetInfo);
+      clearChildren(el.stampRosterInfo);
+      clearChildren(el.stampQuestions);
+      clearChildren(el.stampStaleWarning);
+      state.renderedQuestionsKey = null;
+      el.stampConfirmBox.classList.add('hidden');
+      el.stampRetryBox.classList.add('hidden');
+      el.stampStaleWarning.classList.add('hidden');
       return;
     }
     const item = state.pendingStamps.find((p) => p.work_no === state.selectedStampWorkNo);
     el.stampPanel.classList.remove('hidden');
 
+    clearChildren(el.stampStaleWarning);
     if (state.staleTargetDetected) {
       el.stampStaleWarning.classList.remove('hidden');
-      el.stampStaleWarning.textContent =
-        '表示中の対象版が変わったか、依頼が一覧から消えました。古い入力での新規送信は停止されています（新しい版を選び直してください）。結果不明の操作がある場合は下の再送ボタンで結果を確認できます。';
+      el.stampStaleWarning.appendChild(
+        makeEl(
+          'div',
+          null,
+          '表示中の対象版が変わったか、依頼が一覧から消えました。古い入力での新規送信は停止されています。結果不明の操作がある場合は下の再送ボタンで結果を確認できます。',
+        ),
+      );
+      if (item) {
+        const reloadBtn = makeEl('button', null, '新しい版を読み込む');
+        reloadBtn.type = 'button';
+        reloadBtn.style.marginTop = '8px';
+        reloadBtn.addEventListener('click', () => {
+          selectStampItem(item);
+        });
+        el.stampStaleWarning.appendChild(reloadBtn);
+      }
     } else {
       el.stampStaleWarning.classList.add('hidden');
     }
@@ -594,7 +678,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
     el.prepareApproveBtn.disabled = !canNewSubmit;
     el.prepareReturnBtn.disabled = !canNewSubmit;
 
-    if (item) {
+    if (item && !state.staleTargetDetected) {
       clearChildren(el.stampTargetInfo);
       el.stampTargetInfo.appendChild(makeEl('div', null, '作業番号: ' + item.work_no));
       el.stampTargetInfo.appendChild(
@@ -608,38 +692,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       );
 
       clearChildren(el.stampRosterInfo);
-      el.stampRosterInfo.appendChild(
-        makeEl(
-          'div',
-          'meta',
-          '編成表 v' + item.roster.version + ' / 承認済み: ' + (item.roster.approved ? 'はい' : 'いいえ') +
-            ' / 独立性: ' + (item.independence_ok ? '適合' : '違反'),
-        ),
-      );
-      const table = document.createElement('table');
-      const thead = document.createElement('thead');
-      const hr = document.createElement('tr');
-      for (const h of ['相', 'CLI', 'モデル', 'モデル提供元', '表内', '担当']) {
-        hr.appendChild(makeEl('th', null, h));
-      }
-      thead.appendChild(hr);
-      table.appendChild(thead);
-      const tbody = document.createElement('tbody');
-      for (const slot of item.roster.slots || []) {
-        const tr = document.createElement('tr');
-        tr.appendChild(makeEl('td', null, slot.phase));
-        tr.appendChild(makeEl('td', null, slot.cli));
-        tr.appendChild(makeEl('td', null, slot.model));
-        tr.appendChild(makeEl('td', null, slot.model_vendor));
-        tr.appendChild(makeEl('td', null, slot.in_table ? '○' : '×'));
-        const assigneeText = slot.assignee
-          ? (slot.assignee.display_name || '(無名)') + (slot.assignee.claimed ? ' [引受済]' : ' [未引受]')
-          : '未割当';
-        tr.appendChild(makeEl('td', null, assigneeText));
-        tbody.appendChild(tr);
-      }
-      table.appendChild(tbody);
-      el.stampRosterInfo.appendChild(table);
+      renderRosterTable(el.stampRosterInfo, item.roster, item.independence_ok);
 
       renderQuestions(item);
     }
@@ -653,7 +706,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       el.stampConfirmBox.classList.add('hidden');
     }
 
-    if (state.pendingSubmission) {
+    if (state.pendingSubmission && state.pendingSubmission.workNo === state.selectedStampWorkNo) {
       el.stampRetryBox.classList.remove('hidden');
       el.stampRetryMessage.textContent = state.pendingSubmission.statusMessage;
       el.retrySubmitBtn.disabled = state.isSubmittingStamp;
@@ -663,10 +716,23 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
   }
 
   function renderQuestions(item) {
+    const key =
+      item.work_no +
+      ':' +
+      item.shown_target.design_commit +
+      ':' +
+      item.shown_target.roster_version +
+      ':' +
+      item.shown_target.approval_request_id;
+    if (state.renderedQuestionsKey === key) {
+      return;
+    }
+
     clearChildren(el.stampQuestions);
     const questions = item.questions || [];
     if (questions.length === 0) {
       el.stampQuestions.appendChild(makeEl('div', 'meta', '要確認事項はありません（answers: [] として送信します）。'));
+      state.renderedQuestionsKey = key;
       return;
     }
     for (const q of questions) {
@@ -708,6 +774,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
 
       el.stampQuestions.appendChild(box);
     }
+    state.renderedQuestionsKey = key;
   }
 
   function renderTicketList() {
@@ -762,6 +829,13 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       }
     }
 
+    el.ticketDetailBody.appendChild(makeEl('h3', null, '編成表'));
+    if (detail.roster) {
+      renderRosterTable(el.ticketDetailBody, detail.roster);
+    } else {
+      el.ticketDetailBody.appendChild(makeEl('div', 'meta', '編成表はまだありません。'));
+    }
+
     el.ticketDetailBody.appendChild(makeEl('h3', null, '遷移の記録 (' + detail.transitions.length + '件)'));
     for (const tr of detail.transitions) {
       el.ticketDetailBody.appendChild(
@@ -771,6 +845,37 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
           'No.' + tr.no + ' ' + (tr.from || 'なし') + ' → ' + tr.to + ' (' + tr.operation + ' / ' + tr.actor_kind + ' / ' + tr.at + ')',
         ),
       );
+    }
+
+    const checks = Array.isArray(detail.checks) ? detail.checks : [];
+    el.ticketDetailBody.appendChild(makeEl('h3', null, '検査結果 (' + checks.length + '件)'));
+    if (checks.length === 0) {
+      el.ticketDetailBody.appendChild(makeEl('div', 'meta', '検査の実行記録はありません。'));
+    } else {
+      for (const run of checks) {
+        const runStatus = run.all_required_ok === true ? '必須合格' : run.all_required_ok === false ? '必須不合格' : '判定中';
+        el.ticketDetailBody.appendChild(
+          makeEl(
+            'div',
+            'mono',
+            '実行 #' + run.id + ' / ' + runStatus + ' / 対象コミット: ' + run.target_commit +
+              ' / 開始: ' + run.started_at + ' / 終了: ' + (run.ended_at || '実行中'),
+          ),
+        );
+        for (const chk of run.items || []) {
+          const reqLabel = chk.required ? '必須' : '任意';
+          const okLabel = chk.ok ? '合格' : '不合格';
+          const exitText = chk.exit_code !== null ? String(chk.exit_code) : '-';
+          el.ticketDetailBody.appendChild(
+            makeEl(
+              'div',
+              'meta',
+              '  [' + chk.idx + '] ' + chk.name + ' (' + reqLabel + '): ' + okLabel +
+                ' / 終了コード: ' + exitText + ' / 時間: ' + chk.duration_ms + 'ms',
+            ),
+          );
+        }
+      }
     }
   }
 
@@ -871,6 +976,10 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
     if (state.isSubmittingStamp) {
       return;
     }
+    const targetWorkNo = submission.payload.work_no;
+    const decisionLabel = submission.payload.decision === 'approve' ? '承認' : '差し戻し';
+    const submissionPrefix = '[作業番号: ' + targetWorkNo + ' / 操作: ' + decisionLabel + '] ';
+
     state.isSubmittingStamp = true;
     clearChildren(el.stampResultBox);
     renderStampPanel();
@@ -887,17 +996,24 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       if (res.status === 200 && res.data && res.data.hub) {
         const hub = res.data.hub;
         state.confirmPreview = null;
-        state.pendingSubmission = null;
+        if (state.pendingSubmission && state.pendingSubmission.workNo === targetWorkNo) {
+          state.pendingSubmission = null;
+        }
         state.draftAnswers = {};
-        state.draftReturnReason = '';
         el.returnReasonInput.value = '';
+        state.selectedStampWorkNo = null;
+        state.shownTargetSnapshot = null;
+        state.staleTargetDetected = false;
+        state.refreshTargetOnNextPoll = false;
+        state.renderedQuestionsKey = null;
         el.stampResultBox.appendChild(
           makeEl(
             'div',
-            'ok-msg',
-            '判子が成立しました: 状態=' + hub.state + ' / 遷移No=' + hub.transition_no + ' / 承認記録番号=' + hub.approval_record_seq,
+            'card ok-msg',
+            submissionPrefix + '判子が成立しました: 状態=' + hub.state + ' / 遷移No=' + hub.transition_no + ' / 承認記録番号=' + hub.approval_record_seq,
           ),
         );
+        renderStampPanel();
         await pollAll();
         return;
       }
@@ -905,8 +1021,10 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       if (res.status === 202 || (res.data && res.data.outcome === 'in_progress')) {
         state.confirmPreview = null;
         state.pendingSubmission = {
+          workNo: targetWorkNo,
+          decision: submission.payload.decision,
           payload: submission.payload,
-          statusMessage: '処理中 (202) です。監督の操作で同じ冪等キーにより再送して結果を確認できます。',
+          statusMessage: submissionPrefix + '処理中 (202) です。監督の操作で同じ冪等キーにより再送して結果を確認できます。',
         };
         renderStampPanel();
         return;
@@ -916,12 +1034,15 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
         const rej = res.data.rejection;
         if (rej.category === 'target_mismatch') {
           state.confirmPreview = null;
-          state.pendingSubmission = null;
+          if (state.pendingSubmission && state.pendingSubmission.workNo === targetWorkNo) {
+            state.pendingSubmission = null;
+          }
           state.draftAnswers = {};
-          state.draftReturnReason = '';
           el.returnReasonInput.value = '';
+          state.renderedQuestionsKey = null;
+          state.refreshTargetOnNextPoll = true;
           el.stampResultBox.appendChild(
-            makeEl('div', 'error-msg', '対象版が変わりました (target_mismatch): ' + rej.message + '。最新の版を取り直します。'),
+            makeEl('div', 'card error-msg', submissionPrefix + '対象版が変わりました (target_mismatch): ' + rej.message + '。最新の版を取り直します。'),
           );
           await pollAll();
           return;
@@ -929,28 +1050,36 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
         if (RETRYABLE_CATEGORIES.has(rej.category)) {
           state.confirmPreview = null;
           state.pendingSubmission = {
+            workNo: targetWorkNo,
+            decision: submission.payload.decision,
             payload: submission.payload,
-            statusMessage: '再送可能な拒否 (' + rej.category + '): ' + rej.message + '。同じ冪等キーで再送できます。',
+            statusMessage: submissionPrefix + '再送可能な拒否 (' + rej.category + '): ' + rej.message + '。同じ冪等キーで再送できます。',
           };
           renderStampPanel();
           return;
         }
         state.confirmPreview = null;
-        state.pendingSubmission = null;
-        el.stampResultBox.appendChild(makeEl('div', 'error-msg', '拒否 (' + rej.category + '): ' + rej.message));
+        if (state.pendingSubmission && state.pendingSubmission.workNo === targetWorkNo) {
+          state.pendingSubmission = null;
+        }
+        el.stampResultBox.appendChild(makeEl('div', 'card error-msg', submissionPrefix + '拒否 (' + rej.category + '): ' + rej.message));
         return;
       }
 
       state.confirmPreview = null;
       state.pendingSubmission = {
+        workNo: targetWorkNo,
+        decision: submission.payload.decision,
         payload: submission.payload,
-        statusMessage: '応答の形式が不明です。同じ冪等キーで再送して結果を確認できます。',
+        statusMessage: submissionPrefix + '応答の形式が不明です。同じ冪等キーで再送して結果を確認できます。',
       };
     } catch {
       state.confirmPreview = null;
       state.pendingSubmission = {
+        workNo: targetWorkNo,
+        decision: submission.payload.decision,
         payload: submission.payload,
-        statusMessage: '通信が切断されました。同じ冪等キー・同じ内容で再送できます。',
+        statusMessage: submissionPrefix + '通信が切断されました。同じ冪等キー・同じ内容で再送できます。',
       };
     } finally {
       state.isSubmittingStamp = false;

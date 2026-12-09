@@ -133,7 +133,7 @@ function makeApproveBody(workNo = 'NRK-0001234'): string {
   });
 }
 
-describe('判子の画面 HTTP 受け入れ検査（AC-02〜AC-09）', () => {
+describe('判子の画面 HTTP 受け入れ検査', () => {
   it('startStampUi の引数検証と close() の冪等性を確認する', async () => {
     const fake = new FakeStampService();
     await assert.rejects(startStampUi({ port: -1, passphrase: PASSPHRASE, stampService: fake }), TypeError);
@@ -417,6 +417,44 @@ describe('判子の画面 HTTP 受け入れ検査（AC-02〜AC-09）', () => {
 
       // 再ログインとログアウト
       const session2 = await loginAndGetCookie(handle);
+      // 既存の有効な Cookie 付きで再ログインすると旧セッションが無効になる
+      const reloginRes = await sendRawHttp({
+        port: handle.port,
+        method: 'POST',
+        path: '/api/login',
+        headers: {
+          Host: `127.0.0.1:${handle.port}`,
+          Origin: handle.origin,
+          Cookie: session2.cookieHeader,
+          'Content-Type': 'application/json; charset=utf-8',
+        },
+        body: JSON.stringify({ passphrase: PASSPHRASE }),
+      });
+      assert.equal(reloginRes.status, 200);
+      const session2Renewed = extractCookiePair(reloginRes.headers['set-cookie']);
+
+      const oldSessionAfterRelogin = await sendRawHttp({
+        port: handle.port,
+        method: 'GET',
+        path: '/api/tickets',
+        headers: {
+          Host: `127.0.0.1:${handle.port}`,
+          Cookie: session2.cookieHeader,
+        },
+      });
+      assert.equal(oldSessionAfterRelogin.status, 401);
+
+      const newSessionAfterRelogin = await sendRawHttp({
+        port: handle.port,
+        method: 'GET',
+        path: '/api/tickets',
+        headers: {
+          Host: `127.0.0.1:${handle.port}`,
+          Cookie: session2Renewed.nameValue,
+        },
+      });
+      assert.equal(newSessionAfterRelogin.status, 200);
+
       const logoutRes = await sendRawHttp({
         port: handle.port,
         method: 'POST',
@@ -424,7 +462,7 @@ describe('判子の画面 HTTP 受け入れ検査（AC-02〜AC-09）', () => {
         headers: {
           Host: `127.0.0.1:${handle.port}`,
           Origin: handle.origin,
-          Cookie: session2.cookieHeader,
+          Cookie: session2Renewed.nameValue,
           'Content-Type': 'application/json',
         },
         body: '{}',
@@ -443,7 +481,7 @@ describe('判子の画面 HTTP 受け入れ検査（AC-02〜AC-09）', () => {
         path: '/api/tickets',
         headers: {
           Host: `127.0.0.1:${handle.port}`,
-          Cookie: session2.cookieHeader,
+          Cookie: session2Renewed.nameValue,
         },
       });
       assert.equal(afterLogout.status, 401);
@@ -497,7 +535,7 @@ describe('判子の画面 HTTP 受け入れ検査（AC-02〜AC-09）', () => {
       });
       assert.equal(wrongCt.status, 415);
 
-      // 413: 64 KiB 超えの一括送信
+      // 413: 64 KiB 超えの一括送信（Content-Length 宣言値超過）
       const overPayload = Buffer.alloc(64 * 1024 + 1, 'a');
       const tooLargeRes = await sendRawHttp({
         port: handle.port,
@@ -508,6 +546,7 @@ describe('判子の画面 HTTP 受け入れ検査（AC-02〜AC-09）', () => {
           Origin: handle.origin,
           Cookie: cookieHeader,
           'Content-Type': 'application/json',
+          'Content-Length': String(overPayload.byteLength),
         },
         body: overPayload,
       });
@@ -605,6 +644,44 @@ describe('判子の画面 HTTP 受け入れ検査（AC-02〜AC-09）', () => {
     try {
       const { cookieHeader, cookieValue } = await loginAndGetCookie(handleApprove);
       const expectedSessionRef = createHash('sha256').update(cookieValue, 'utf8').digest('hex').slice(0, 16);
+
+      // GET /api/tickets/:work_no と GET /api/stamps/pending の正常系
+      const pendingBeforeRes = await sendRawHttp({
+        port: handleApprove.port,
+        method: 'GET',
+        path: '/api/stamps/pending',
+        headers: {
+          Host: `127.0.0.1:${handleApprove.port}`,
+          Cookie: cookieHeader,
+        },
+      });
+      assert.equal(pendingBeforeRes.status, 200);
+      const pendingBeforeJson = pendingBeforeRes.json<{
+        outcome: string;
+        hub: { pending: Array<{ work_no: string }> };
+      }>();
+      assert.equal(pendingBeforeJson.outcome, 'accepted');
+      assert.equal(pendingBeforeJson.hub.pending[0]?.work_no, 'NRK-0001234');
+      assert.equal(fakeApprove.listPendingStampsCallCount, 1);
+
+      const detailRes = await sendRawHttp({
+        port: handleApprove.port,
+        method: 'GET',
+        path: '/api/tickets/NRK-0001234',
+        headers: {
+          Host: `127.0.0.1:${handleApprove.port}`,
+          Cookie: cookieHeader,
+        },
+      });
+      assert.equal(detailRes.status, 200);
+      const detailJson = detailRes.json<{
+        outcome: string;
+        hub: { ticket: { work_no: string }; base_branch: string; work_branch: string };
+      }>();
+      assert.equal(detailJson.outcome, 'accepted');
+      assert.equal(detailJson.hub.ticket.work_no, 'NRK-0001234');
+      assert.equal(detailJson.hub.base_branch, 'main');
+      assert.deepEqual(fakeApprove.getTicketCalls, ['NRK-0001234']);
 
       const approvePayload = {
         decision: 'approve' as const,
@@ -759,12 +836,24 @@ describe('判子の画面 HTTP 受け入れ検査（AC-02〜AC-09）', () => {
       assert.equal(mismatchRes.status, 409);
       const mismatchJson = mismatchRes.json<{
         outcome: string;
-        rejection: { category: string; current_target: { kind: string; value: { design_commit: string } } };
+        rejection: {
+          category: string;
+          current_target: {
+            kind: string;
+            value: {
+              design_commit: string;
+              roster_version: number;
+              approval_request_id: number;
+            };
+          };
+        };
       }>();
       assert.equal(mismatchJson.outcome, 'rejected');
       assert.equal(mismatchJson.rejection.category, 'target_mismatch');
       assert.equal(mismatchJson.rejection.current_target.kind, 'shown_target');
       assert.equal(mismatchJson.rejection.current_target.value.design_commit, DEFAULT_DESIGN_COMMIT);
+      assert.equal(mismatchJson.rejection.current_target.value.roster_version, 1);
+      assert.equal(mismatchJson.rejection.current_target.value.approval_request_id, 1);
 
       // 各拒否区分の HTTP ステータスコード一致確認
       const categories: readonly RejectCategory[] = [
@@ -837,7 +926,16 @@ describe('判子の画面 HTTP 受け入れ検査（AC-02〜AC-09）', () => {
       });
       assert.equal(errRes.status, 503);
       assert.ok(!errRes.bodyText.includes('SECRET_DB_INTERNAL_DETAIL'));
-      assert.equal(errRes.json<{ rejection: { category: string } }>().rejection.category, 'transient');
+      const errJson = errRes.json<{
+        outcome: string;
+        rejection: { category: string; condition: string; message: string };
+        external: unknown[];
+      }>();
+      assert.equal(errJson.outcome, 'rejected');
+      assert.equal(errJson.rejection.category, 'transient');
+      assert.equal(errJson.rejection.condition, 'service_error');
+      assert.ok(errJson.rejection.message.length > 0);
+      assert.deepEqual(errJson.external, []);
     } finally {
       await handle.close();
     }
