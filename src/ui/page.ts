@@ -183,6 +183,12 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
 
         <div>
           <div id="stamp-result-box"></div>
+          <div id="stamp-retry-box" class="warn-msg hidden">
+            <div id="stamp-retry-message"></div>
+            <div style="margin-top: 8px;">
+              <button type="button" id="retry-submit-btn" class="primary">同じ冪等キー・同じ内容で再送</button>
+            </div>
+          </div>
           <div id="stamp-panel" class="card hidden">
             <h2>設計承認の判子</h2>
             <div id="stamp-stale-warning" class="warn-msg hidden"></div>
@@ -216,12 +222,6 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
               </div>
             </div>
 
-            <div id="stamp-retry-box" class="warn-msg hidden">
-              <div id="stamp-retry-message"></div>
-              <div style="margin-top: 8px;">
-                <button type="button" id="retry-submit-btn" class="primary">同じ冪等キー・同じ内容で再送</button>
-              </div>
-            </div>
           </div>
 
           <div id="ticket-detail-panel" class="card hidden">
@@ -583,6 +583,10 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
   }
 
   function selectStampItem(item) {
+    // 送信中は選択を変えさせない（遅れて届いた応答の後処理が、別の項目の下書きを消さないようにする）
+    if (state.isSubmittingStamp) {
+      return;
+    }
     state.selectedStampWorkNo = item.work_no;
     state.selectedTicketWorkNo = item.work_no;
     state.shownTargetSnapshot = { ...item.shown_target };
@@ -644,7 +648,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       clearChildren(el.stampStaleWarning);
       state.renderedQuestionsKey = null;
       el.stampConfirmBox.classList.add('hidden');
-      el.stampRetryBox.classList.add('hidden');
+      renderRetryBox();
       el.stampStaleWarning.classList.add('hidden');
       return;
     }
@@ -706,7 +710,12 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       el.stampConfirmBox.classList.add('hidden');
     }
 
-    if (state.pendingSubmission && state.pendingSubmission.workNo === state.selectedStampWorkNo) {
+    renderRetryBox();
+  }
+
+  // 結果不明の操作は、選択中の項目や判子待ち一覧に関係なく再送できるようにする
+  function renderRetryBox() {
+    if (state.pendingSubmission) {
       el.stampRetryBox.classList.remove('hidden');
       el.stampRetryMessage.textContent = state.pendingSubmission.statusMessage;
       el.retrySubmitBtn.disabled = state.isSubmittingStamp;
