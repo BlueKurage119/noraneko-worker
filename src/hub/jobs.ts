@@ -130,7 +130,7 @@ export class JobCoordinator {
     return this.failedBranchUpdates.has(ticketId);
   }
 
-  // バックグラウンドタスクを追跡登録する
+  // バックグラウンドタスクを追跡登録する（CLI プロセス自体の終了待ちには使わない）
   private trackTask(promise: Promise<void>): void {
     this.activeTasks.add(promise);
     void promise.finally(() => {
@@ -149,7 +149,7 @@ export class JobCoordinator {
         }
       }
       if (this.activeTasks.size > 0) {
-        await Promise.allSettled([...this.activeTasks]);
+        await Promise.allSettled([...this.activeTasks, ...this.runningLaunchPromises.values()]);
       }
     }
   }
@@ -178,7 +178,7 @@ export class JobCoordinator {
       }
     }
 
-    await Promise.allSettled([...this.activeTasks]);
+    await Promise.allSettled([...this.activeTasks, ...this.runningLaunchPromises.values()]);
   }
 
   // 起動予約を積む（§7.1.1）
@@ -702,7 +702,7 @@ export class JobCoordinator {
       timer.unref();
       this.launchTimers.set(launchId, timer);
 
-      // launchCli の呼出し（完了を非同期で追跡する）
+      // launchCli の呼出し（プロセス終了待ちは runningLaunchPromises で追跡する）
       const launchPromise = this.runLaunchCli(launchId, ticket.id, slot.id, {
         cli: slot.cli,
         args,
@@ -718,7 +718,6 @@ export class JobCoordinator {
         },
       });
       this.runningLaunchPromises.set(slot.id, launchPromise);
-      this.trackTask(launchPromise);
     } finally {
       this.releaseTicketLock(res.ticketId);
     }
