@@ -269,7 +269,9 @@ cd "$NRK_BRANCH_CHECKOUT"
   --items 08
 ```
 
-（`09`、`10`、`11` も `--items` を変えて 1 件ずつ実行する。）
+（`09`、`10` も `--items` を変えて 1 件ずつ実行する。`11`（agy）は、2.3節の設定で `clis.agy.skip_permissions` を `true` にしているため、`--items 11 --agy-skip-permissions` とする。設定を `false` にした場合はこの引数を付けない。）
+
+不合格の行には、起動係が拒否したときの失敗区分（例：`失敗区分=invalid_input`）と、CLI の標準エラーの末尾（トークンとパスは伏せ字）が出る。
 
 ### 5.2 貼ってほしいログ
 

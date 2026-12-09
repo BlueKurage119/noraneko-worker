@@ -26,6 +26,7 @@ interface CliArgs {
   readonly gitPath: string;
   readonly workerUser: string;
   readonly killCli: CliKind;
+  readonly agySkipPermissions: boolean;
   readonly items: ReadonlySet<string>;
 }
 
@@ -69,6 +70,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
   let workerUser = 'noraneko-worker';
   let killCliRaw = 'claude';
   let itemsRaw = '01-07';
+  let agySkipPermissions = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
@@ -91,6 +93,9 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
     } else if (key === '--kill-cli' && val) {
       killCliRaw = val;
       i += 1;
+    } else if (key === '--agy-skip-permissions') {
+      // 起動係の設定 clis.agy.skip_permissions が true のときに付ける
+      agySkipPermissions = true;
     } else if (key === '--items' && val) {
       itemsRaw = val;
       i += 1;
@@ -99,7 +104,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
 
   if (!launcher || !repo || !workRoot) {
     throw new Error(
-      '使い方: node src/hubgit/verify/verify-launcher.ts --launcher <起動係> --repo <試験用本線> --work-root <作業の根> [--git <git>] [--worker-user <受注者>] [--kill-cli claude|codex|copilot|agy] [--items 01-07|08|09|10|11]',
+      '使い方: node src/hubgit/verify/verify-launcher.ts --launcher <起動係> --repo <試験用本線> --work-root <作業の根> [--git <git>] [--worker-user <受注者>] [--kill-cli claude|codex|copilot|agy] [--items 01-07|08|09|10|11] [--agy-skip-permissions]',
     );
   }
 
@@ -132,6 +137,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
     gitPath,
     workerUser,
     killCli: killCliRaw as CliKind,
+    agySkipPermissions,
     items,
   };
 }
@@ -313,7 +319,36 @@ async function startVerifyMcpServer(): Promise<{
   };
 }
 
-function buildCliVerifyArgs(cli: CliKind, clonePath: string, mcpPath: string | null, mcpUrl: string): string[] {
+// 不合格時の原因調べ用に、CLI の標準エラーの末尾を1行にまとめる（トークンは伏せる。パスは record で置き換える）
+function summarizeStderrTail(frames: readonly LaunchFrame[], secrets: readonly string[]): string {
+  let text = '';
+  for (const f of frames) {
+    if (f.type === 'stderr') {
+      text += Buffer.from(f.data_b64, 'base64').toString('utf8');
+    } else if (f.type === 'error') {
+      text += `\n[error frame] ${f.error.code}: ${f.error.message}`;
+    }
+  }
+  for (const secret of secrets) {
+    if (secret.length > 0) {
+      text = text.split(secret).join('<トークン>');
+    }
+  }
+  text = text.replace(/\s+/g, ' ').trim();
+  if (text.length === 0) {
+    return '';
+  }
+  const tail = text.length > 300 ? `…${text.slice(-300)}` : text;
+  return `, 標準エラー末尾=${tail}`;
+}
+
+function buildCliVerifyArgs(
+  cli: CliKind,
+  clonePath: string,
+  mcpPath: string | null,
+  mcpUrl: string,
+  agySkipPermissions: boolean,
+): string[] {
   const prompt = '試験用ファイル verify-note.txt を作成し、1行書いて git add と git commit を行ってください。';
   if (cli === 'claude') {
     return [
@@ -362,7 +397,12 @@ function buildCliVerifyArgs(cli: CliKind, clonePath: string, mcpPath: string | n
       '-s',
     ];
   }
-  return [`--prompt=${prompt}`, `--add-dir=${clonePath}`, '--output-format', 'stream-json'];
+  const agyArgs = [`--prompt=${prompt}`, `--add-dir=${clonePath}`, '--output-format', 'stream-json'];
+  // 起動係は skip_permissions が true のとき5番目にこの引数を要求する
+  if (agySkipPermissions) {
+    agyArgs.push('--dangerously-skip-permissions');
+  }
+  return agyArgs;
 }
 
 async function prepareCliLaunch(params: {
@@ -839,7 +879,7 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
           const cliRes = await launcherPort.launchCli(
             {
               cli: args.killCli,
-              args: buildCliVerifyArgs(args.killCli, prep.clonePath, prep.mcpPath, mcp.url),
+              args: buildCliVerifyArgs(args.killCli, prep.clonePath, prep.mcpPath, mcp.url, args.agySkipPermissions),
               clone_path: prep.clonePath,
               launch_id: launchId,
               env: { NORANEKO_MCP_URL: mcp.url, NORANEKO_MCP_TOKEN: mcp.token },
@@ -930,7 +970,7 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
       const cliRes = await launcherPort.launchCli(
         {
           cli: entry.cli,
-          args: buildCliVerifyArgs(entry.cli, prep.clonePath, prep.mcpPath, mcp.url),
+          args: buildCliVerifyArgs(entry.cli, prep.clonePath, prep.mcpPath, mcp.url, args.agySkipPermissions),
           clone_path: prep.clonePath,
           launch_id: launchId,
           env: { NORANEKO_MCP_URL: mcp.url, NORANEKO_MCP_TOKEN: mcp.token },
@@ -943,12 +983,14 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
       const dirty = stRes.ok ? stRes.result.dirty_tracked : true;
       const exitCode = cliRes.ok ? cliRes.result.exit.code : null;
       const passed = cliRes.ok && exitCode === 0 && headChanged && !dirty;
+      const failure = cliRes.ok ? '' : `, 失敗区分=${cliRes.error.code}`;
+      const stderrTail = passed ? '' : summarizeStderrTail(frames, [mcp.token]);
 
       record(
         `実機${entry.id}`,
         passed ? '合格' : '不合格',
         t0,
-        `CLI=${entry.cli}, 終了コード=${String(exitCode)}, コミット変化=${String(headChanged)}, 追跡差分=${String(dirty)}`,
+        `CLI=${entry.cli}, 終了コード=${String(exitCode)}, コミット変化=${String(headChanged)}, 追跡差分=${String(dirty)}${failure}${stderrTail}`,
       );
     } finally {
       await mcp.close();
