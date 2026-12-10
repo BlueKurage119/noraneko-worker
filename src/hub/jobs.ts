@@ -418,13 +418,28 @@ export class JobCoordinator {
 
     let checksRes: Awaited<ReturnType<typeof runChecksAndSaveLogs>>;
     try {
+      const sendRes = await this.deps.git.sendToMirror({
+        repo_path: params.project.repo_path,
+        commit: params.targetCommit,
+        ref: `refs/noraneko/checks/${params.workNo}`,
+      });
+      if (!sendRes.ok) {
+        this.recordCheckInfraFailure(runId, params.ticketId, 'mirror_send_failed', this.deps.now());
+        return;
+      }
+    } catch {
+      this.recordCheckInfraFailure(runId, params.ticketId, 'mirror_send_failed', this.deps.now());
+      return;
+    }
+
+    try {
       checksRes = await runChecksAndSaveLogs({
         launcher: this.deps.launcher,
         logRoot: this.deps.hubHomeDir,
         work_no: params.workNo,
         os_user: this.deps.config.worker_user,
         request: {
-          repo_path: params.project.repo_path,
+          mirror_path: params.project.mirror_path,
           target_commit: params.targetCommit,
           commands: params.project.checks,
           run_id: runId,
@@ -876,13 +891,128 @@ export class JobCoordinator {
     startCommit: Commit,
     assignee: AssigneeRow,
   ): Promise<{ cloneId: number; clonePath: string } | null> {
+    const projectCfg = this.deps.config.projects.find((p) => p.name === project.name);
+    if (projectCfg === undefined) {
+      throw new Error(`設定にプロジェクトが見つかりません: ${project.name}`);
+    }
+
+    let accessRes: Awaited<ReturnType<LauncherPort['verifyAccess']>>;
+    try {
+      accessRes = await this.deps.launcher.verifyAccess({
+        mirror_path: projectCfg.mirror_path,
+        source_repo_path: project.repo_path,
+      });
+    } catch {
+      // 起動係の呼出しが例外で終わっても、記録と通知を残す（4.2 の表の、起動係の失敗の区分）
+      accessRes = { ok: false, error: { code: 'internal', message: 'verify-access の呼出しが例外で終わりました' } };
+    }
+    const accessOk =
+      accessRes.ok &&
+      accessRes.result.mirror_readable &&
+      !accessRes.result.mirror_writable &&
+      !accessRes.result.source_readable;
+
+    if (!accessOk) {
+      const now = this.deps.now();
+      let condition: string;
+      const detail: Record<string, unknown> = {};
+      if (!accessRes.ok) {
+        condition = `verify_access_launcher_${accessRes.error.code}`;
+      } else {
+        const { mirror_readable, mirror_writable, source_readable } = accessRes.result;
+        if (source_readable) {
+          condition = 'verify_access_source_readable';
+        } else if (mirror_writable) {
+          condition = 'verify_access_mirror_writable';
+        } else {
+          condition = 'verify_access_mirror_unreadable';
+        }
+        detail.mirror_readable = mirror_readable;
+        detail.mirror_writable = mirror_writable;
+        detail.source_readable = source_readable;
+      }
+      detail.condition = condition;
+      withImmediateTransaction(this.deps.db, () => {
+        recordOperationLog(this.deps.db, {
+          at: now,
+          callerKind: 'hub',
+          callerRef: 'hub',
+          operation: 'verify_access',
+          target: `slot:${slotId}`,
+          result: 'rejected',
+          rejectCategory: 'transient',
+          detail,
+        });
+        insertPost(this.deps.db, {
+          ticketId: ticket.id,
+          kind: 'notice',
+          authorKind: 'hub',
+          authorRef: 'hub',
+          to: ['orchestrator', 'supervisor'],
+          summary: `写しと監督のリポジトリの権限確認に失敗したため、枠 ${slotId} の起動を行いませんでした（${condition}）`,
+          refs: [],
+          at: now,
+        });
+      });
+      return null;
+    }
+
+    recordOperationLog(this.deps.db, {
+      at: this.deps.now(),
+      callerKind: 'hub',
+      callerRef: 'hub',
+      operation: 'verify_access',
+      target: `slot:${slotId}`,
+      result: 'accepted',
+      rejectCategory: null,
+      detail: null,
+    });
+
+    let sendOk = false;
+    try {
+      const sendRes = await this.deps.git.sendToMirror({
+        repo_path: project.repo_path,
+        commit: startCommit,
+        ref: `refs/heads/${ticket.work_branch}`,
+      });
+      sendOk = sendRes.ok;
+    } catch {
+      sendOk = false;
+    }
+    if (!sendOk) {
+      const now = this.deps.now();
+      withImmediateTransaction(this.deps.db, () => {
+        recordOperationLog(this.deps.db, {
+          at: now,
+          callerKind: 'hub',
+          callerRef: 'hub',
+          operation: 'send_to_mirror',
+          target: `slot:${slotId}`,
+          result: 'rejected',
+          rejectCategory: 'transient',
+          detail: { condition: 'mirror_send_failed' },
+        });
+        insertPost(this.deps.db, {
+          ticketId: ticket.id,
+          kind: 'notice',
+          authorKind: 'hub',
+          authorRef: 'hub',
+          to: ['orchestrator', 'supervisor'],
+          summary: `本線の写しへの作業ブランチ送付に失敗したため、枠 ${slotId} の起動を行いませんでした（mirror_send_failed）`,
+          refs: [],
+          at: now,
+        });
+      });
+      return null;
+    }
+
     const existingRaw = this.deps.db.prepare('SELECT * FROM clones WHERE slot_id = ?').get(slotId);
     const cloneSuffix = generation === 1 ? `${slotId}` : `${slotId}-g${generation}`;
     const clonePath = path.posix.join(this.deps.workerRuntime.clonesDir, ticket.work_no, cloneSuffix);
 
     // D-2: 初回および再起動（generation > 1）で新しいクローンを作成する
     const createRes = await this.deps.launcher.createClone({
-      repo_path: project.repo_path,
+      mirror_path: projectCfg.mirror_path,
       base_commit: startCommit,
       work_branch: ticket.work_branch,
       clone_path: clonePath,
@@ -1242,6 +1372,7 @@ export class JobCoordinator {
     }
 
     const now = this.deps.now();
+    let movedToDone = false;
     withImmediateTransaction(this.deps.db, () => {
       const current = TicketRow.parse(this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId));
       if (current.state !== 'awaiting_merge' || current.accepted_commit !== ticket.accepted_commit) {
@@ -1288,6 +1419,7 @@ export class JobCoordinator {
           noticeSummary: `監督によるマージ（${evidence.merge_commit.slice(0, 8)}）を確認し、完了しました（遷移 No.14）`,
         });
         this.lastMergeUnconfirmedKey.delete(current.id);
+        movedToDone = true;
         return;
       }
 
@@ -1299,6 +1431,50 @@ export class JobCoordinator {
         now,
       );
     });
+
+    if (movedToDone) {
+      this.scheduleMirrorCleanup({
+        ticketId: ticket.id,
+        workNo: ticket.work_no,
+        repoPath: project.repo_path,
+      });
+    }
+  }
+
+  private scheduleMirrorCleanup(params: { ticketId: number; workNo: WorkNo; repoPath: string }): void {
+    const task = (async () => {
+      try {
+        await this.deps.git.deleteMirrorRefs({
+          repo_path: params.repoPath,
+          work_no: params.workNo,
+        });
+      } catch {
+        const now = this.deps.now();
+        withImmediateTransaction(this.deps.db, () => {
+          recordOperationLog(this.deps.db, {
+            at: now,
+            callerKind: 'hub',
+            callerRef: 'hub',
+            operation: 'mirror_cleanup',
+            target: params.workNo,
+            result: 'rejected',
+            rejectCategory: 'transient',
+            detail: { condition: 'mirror_cleanup_failed' },
+          });
+          insertPost(this.deps.db, {
+            ticketId: params.ticketId,
+            kind: 'notice',
+            authorKind: 'hub',
+            authorRef: 'hub',
+            to: ['orchestrator', 'supervisor'],
+            summary: `完了後の本線の写し参照の消去に失敗しました（作業番号=${params.workNo}）。次回のハブ起動時に照合して消去します`,
+            refs: [],
+            at: now,
+          });
+        });
+      }
+    })();
+    this.trackTask(task);
   }
 
   private markMergeUnconfirmed(ticket: TicketRow, obsKey: string, summary: string, now: IsoTime): void {

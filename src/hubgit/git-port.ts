@@ -1,5 +1,16 @@
 import { spawn } from 'node:child_process';
-import { accessSync, constants as fsConstants, lstatSync, realpathSync, statSync } from 'node:fs';
+import {
+  accessSync,
+  chmodSync,
+  constants as fsConstants,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Commit, GitAuthor, WorkNo } from '../contracts/common.ts';
@@ -12,6 +23,7 @@ import type {
   HubGitPort,
   MergeEvidence,
   MergeEvidenceRequest,
+  SendToMirrorResult,
 } from '../contracts/ports.ts';
 import { isForbiddenGitConfigKey } from '../launcher/git.ts';
 
@@ -60,8 +72,11 @@ function commonGitArgs(): string[] {
   ];
 }
 
-// 書込み系の Git 呼出し専用。ハブの umask 077 を変えず、その子プロセスだけ受注者が読める権限で作らせる
+// 写しへ書く Git 呼出し専用。ハブの umask 077 を変えず、その子プロセスだけ受注者が読める権限で作らせる
 const SHARED_WRITE_CONFIG_ARGS: readonly string[] = ['-c', 'core.sharedRepository=0644'];
+const MIRROR_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const ZERO_COMMIT = '0'.repeat(40) as Commit;
+const MIRROR_UNBORN_REF = 'refs/heads/noraneko-mirror-unborn';
 
 function runHubGit(
   gitPath: string,
@@ -92,8 +107,13 @@ function runHubGit(
   });
 }
 
-function runHubGitWithCwd(gitPath: string, cwd: string, args: readonly string[]): Promise<GitExecResult> {
-  const fullArgs = [...commonGitArgs(), ...args];
+function runHubGitWithCwd(
+  gitPath: string,
+  cwd: string,
+  args: readonly string[],
+  extraConfigArgs?: readonly string[],
+): Promise<GitExecResult> {
+  const fullArgs = [...commonGitArgs(), ...(extraConfigArgs ?? []), ...args];
   return new Promise((resolve, reject) => {
     const child = spawn(gitPath, fullArgs, {
       cwd,
@@ -390,7 +410,7 @@ async function verifyDeliveryCommitShape(
 export function createHubGitPort(options: {
   gitPath: string;
   workRoot: string;
-  repositories: readonly { repo_path: string; default_base_branch: string }[];
+  repositories: readonly { repo_path: string; mirror_path: string; default_base_branch: string }[];
   author: GitAuthor;
 }): HubGitPort {
   if (typeof options.gitPath !== 'string' || !path.isAbsolute(options.gitPath) || options.gitPath.includes('\0')) {
@@ -429,17 +449,48 @@ export function createHubGitPort(options: {
   if (!Array.isArray(options.repositories) || options.repositories.length === 0) {
     throw new TypeError('repositories は1件以上指定してください');
   }
-  const repoMap = new Map<string, string>();
+  const mirrorsDirExpected = path.join(workRootReal, 'mirrors');
+  let mirrorsDirReal = mirrorsDirExpected;
+  try {
+    const mirrorsSt = lstatSync(mirrorsDirExpected);
+    if (mirrorsSt.isSymbolicLink() || !mirrorsSt.isDirectory()) {
+      throw new TypeError('mirrors ディレクトリは実ディレクトリである必要があります');
+    }
+    mirrorsDirReal = realpathSync(mirrorsDirExpected);
+    if (mirrorsDirReal !== mirrorsDirExpected) {
+      throw new TypeError('mirrors ディレクトリの実パスが一致しません');
+    }
+  } catch (err) {
+    if (err instanceof TypeError) {
+      throw err;
+    }
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new TypeError('mirrors ディレクトリの確認に失敗しました');
+    }
+  }
+
+  const repoMap = new Map<string, { readonly defaultBaseBranch: string; readonly mirrorPath: string }>();
+  const mirrorQueues = new Map<string, Promise<unknown>>();
   for (const repo of options.repositories) {
     if (
       typeof repo.repo_path !== 'string' ||
       !path.isAbsolute(repo.repo_path) ||
       repo.repo_path.includes('\0') ||
+      typeof repo.mirror_path !== 'string' ||
+      !path.isAbsolute(repo.mirror_path) ||
+      repo.mirror_path.includes('\0') ||
       typeof repo.default_base_branch !== 'string' ||
       repo.default_base_branch.length === 0 ||
       repo.default_base_branch.includes('\0')
     ) {
       throw new TypeError('repositories の要素が不正です');
+    }
+    const mirrorBase = path.basename(repo.mirror_path);
+    if (!mirrorBase.endsWith('.git') || !MIRROR_NAME_PATTERN.test(mirrorBase.slice(0, -4))) {
+      throw new TypeError('mirror_path の名前が不正です');
+    }
+    if (repo.mirror_path !== path.join(mirrorsDirReal, mirrorBase)) {
+      throw new TypeError('mirror_path は workRoot/mirrors/ 直下の正規パスで指定してください');
     }
     let real: string;
     try {
@@ -460,7 +511,15 @@ export function createHubGitPort(options: {
     if (isSameOrInside(workRootReal, real) || isSameOrInside(real, workRootReal)) {
       throw new TypeError('repo_path と workRoot は別の領域に置いてください');
     }
-    repoMap.set(real, repo.default_base_branch);
+    for (const other of repoMap.values()) {
+      if (other.mirrorPath === repo.mirror_path) {
+        throw new TypeError('mirror_path が重複しています');
+      }
+    }
+    repoMap.set(real, {
+      defaultBaseBranch: repo.default_base_branch,
+      mirrorPath: repo.mirror_path,
+    });
   }
 
   const authorParsed = GitAuthor.safeParse(options.author);
@@ -484,15 +543,125 @@ export function createHubGitPort(options: {
     GIT_COMMITTER_EMAIL: authorParsed.data.email,
   };
 
-  function resolveRepo(repoPath: string): { readonly repoReal: string; readonly defaultBaseBranch: string } {
+  function resolveRepo(repoPath: string): {
+    readonly repoReal: string;
+    readonly defaultBaseBranch: string;
+    readonly mirrorPath: string;
+  } {
     if (!path.isAbsolute(repoPath) || repoPath.includes('\0')) {
       throw new Error('repo_path が不正です');
     }
-    const baseBranch = repoMap.get(repoPath);
-    if (baseBranch === undefined) {
+    const entry = repoMap.get(repoPath);
+    if (entry === undefined) {
       throw new Error('登録されていない本線リポジトリです');
     }
-    return { repoReal: repoPath, defaultBaseBranch: baseBranch };
+    return { repoReal: repoPath, defaultBaseBranch: entry.defaultBaseBranch, mirrorPath: entry.mirrorPath };
+  }
+
+  function serializeMirrorWrite<T>(mirrorPath: string, fn: () => Promise<T>): Promise<T> {
+    const prev = mirrorQueues.get(mirrorPath) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    mirrorQueues.set(mirrorPath, tail);
+    return next;
+  }
+
+  function inspectMirrorsRoot(): void {
+    const myUid = process.getuid?.();
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(mirrorsDirExpected);
+    } catch {
+      throw new Error('mirrors ディレクトリが存在しません');
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error('mirrors は実ディレクトリである必要があります');
+    }
+    const real = realpathSync(mirrorsDirExpected);
+    if (real !== mirrorsDirExpected) {
+      throw new Error('mirrors の実パスが一致しません');
+    }
+    if (myUid !== undefined && st.uid !== myUid) {
+      throw new Error('mirrors ディレクトリの所有者がハブのユーザーと一致しません');
+    }
+    const mode = st.mode & 0o777;
+    if ((mode & 0o022) !== 0 || (mode & 0o005) !== 0o005) {
+      throw new Error('mirrors ディレクトリの権限が不正です');
+    }
+  }
+
+  function inspectMirrorPermissions(mirrorPath: string): void {
+    const myUid = process.getuid?.();
+    const visit = (target: string): void => {
+      const st = lstatSync(target);
+      if (myUid !== undefined && st.uid !== myUid) {
+        throw new Error(`写しの所有者がハブのユーザーと一致しません: ${target}`);
+      }
+      if (st.isSymbolicLink()) {
+        throw new Error(`写しの中にシンボリックリンクが存在します: ${target}`);
+      }
+      const mode = st.mode & 0o777;
+      if ((mode & 0o022) !== 0) {
+        throw new Error(`写しの中にグループまたはその他への書込み権限があります: ${target}`);
+      }
+      if (st.isDirectory()) {
+        if ((mode & 0o005) !== 0o005) {
+          throw new Error(`写しのディレクトリにその他の読取り・実行権限がありません: ${target}`);
+        }
+        for (const name of readdirSync(target)) {
+          visit(path.join(target, name));
+        }
+      } else if (st.isFile()) {
+        if ((mode & 0o004) !== 0o004) {
+          throw new Error(`写しのファイルにその他の読取り権限がありません: ${target}`);
+        }
+        if (
+          target === path.join(mirrorPath, 'objects', 'info', 'alternates') ||
+          target === path.join(mirrorPath, 'objects', 'info', 'http-alternates')
+        ) {
+          throw new Error(`写しに alternates が存在します: ${target}`);
+        }
+        if (target === path.join(mirrorPath, 'commondir')) {
+          throw new Error(`写しに commondir が存在します: ${target}`);
+        }
+      } else {
+        throw new Error(`写しの中に通常ファイル・ディレクトリ以外の要素があります: ${target}`);
+      }
+    };
+    visit(mirrorPath);
+  }
+
+  async function verifyMirrorConfigAndHead(mirrorPath: string): Promise<void> {
+    const bareRes = await runHubGitChecked(
+      gitPath,
+      mirrorPath,
+      ['rev-parse', '--is-bare-repository'],
+      '写しの bare 状態を確認できませんでした',
+    );
+    if (bareRes.toString('utf8').trim() !== 'true') {
+      throw new Error('写しが bare リポジトリではありません');
+    }
+    const headRes = await runHubGitChecked(
+      gitPath,
+      mirrorPath,
+      ['symbolic-ref', '--quiet', 'HEAD'],
+      '写しの HEAD を確認できませんでした',
+    );
+    if (headRes.toString('utf8').trim() !== MIRROR_UNBORN_REF) {
+      throw new Error('写しの HEAD が所定の参照を指していません');
+    }
+    const sharedCfgRes = await runHubGit(gitPath, mirrorPath, [
+      'config',
+      '--local',
+      '--get-all',
+      'core.sharedRepository',
+    ]);
+    if (sharedCfgRes.code !== 1 || sharedCfgRes.stdout.toString('utf8').trim().length > 0) {
+      throw new Error('写しの config に core.sharedRepository が残っています');
+    }
   }
 
   async function isAncestorInternal(repoReal: string, ancestor: Commit, descendant: Commit): Promise<boolean> {
@@ -585,20 +754,10 @@ export function createHubGitPort(options: {
           cloneReal,
           `${req.commit}:${tmpRef}`,
         ],
-        [
-          ...SHARED_WRITE_CONFIG_ARGS,
-          '-c',
-          'protocol.allow=never',
-          '-c',
-          'protocol.file.allow=always',
-          '-c',
-          'safe.directory=',
-        ],
+        ['-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always', '-c', 'safe.directory='],
       );
       if (fetchRes.code !== 0) {
-        await runHubGit(gitPath, repoReal, ['update-ref', '-d', tmpRef], SHARED_WRITE_CONFIG_ARGS, authorEnv).catch(
-          () => undefined,
-        );
+        await runHubGit(gitPath, repoReal, ['update-ref', '-d', tmpRef], undefined, authorEnv).catch(() => undefined);
         return {
           ok: false,
           reason: 'fetch_failed',
@@ -634,7 +793,7 @@ export function createHubGitPort(options: {
           gitPath,
           repoReal,
           ['update-ref', '--no-deref', finalRef, req.commit, ZERO_OID],
-          SHARED_WRITE_CONFIG_ARGS,
+          undefined,
           authorEnv,
         );
         if (updateRes.code !== 0) {
@@ -651,9 +810,7 @@ export function createHubGitPort(options: {
 
         return toSuccessResult(shape);
       } finally {
-        await runHubGit(gitPath, repoReal, ['update-ref', '-d', tmpRef], SHARED_WRITE_CONFIG_ARGS, authorEnv).catch(
-          () => undefined,
-        );
+        await runHubGit(gitPath, repoReal, ['update-ref', '-d', tmpRef], undefined, authorEnv).catch(() => undefined);
       }
     },
 
@@ -716,7 +873,7 @@ export function createHubGitPort(options: {
         gitPath,
         repoReal,
         ['update-ref', '--no-deref', fullRef, req.new_commit, actualOld ?? ZERO_OID],
-        SHARED_WRITE_CONFIG_ARGS,
+        undefined,
         authorEnv,
       );
       if (updateRes.code !== 0) {
@@ -984,6 +1141,255 @@ export function createHubGitPort(options: {
         by_supervisor: null,
         commits_after_accept: commitsAfterAccept,
       };
+    },
+
+    async prepareMirror(req: { repo_path: string }): Promise<{ created: boolean }> {
+      const { mirrorPath } = resolveRepo(req.repo_path);
+      return serializeMirrorWrite(mirrorPath, async () => {
+        inspectMirrorsRoot();
+        let existing: ReturnType<typeof lstatSync> | null = null;
+        try {
+          existing = lstatSync(mirrorPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+            throw new Error('写しの状態確認に失敗しました');
+          }
+        }
+
+        if (existing === null) {
+          mkdirSync(mirrorPath, { mode: 0o755 });
+          try {
+            chmodSync(mirrorPath, 0o755);
+            const initRes = await runHubGitWithCwd(
+              gitPath,
+              workRootReal,
+              ['init', '--bare', '--template=', '--initial-branch=noraneko-mirror-unborn', mirrorPath],
+              SHARED_WRITE_CONFIG_ARGS,
+            );
+            if (initRes.code !== 0) {
+              throw new Error('写しの git init --bare に失敗しました');
+            }
+            const unsetRes = await runHubGit(
+              gitPath,
+              mirrorPath,
+              ['config', '--unset', 'core.sharedRepository'],
+              SHARED_WRITE_CONFIG_ARGS,
+            );
+            if (unsetRes.code !== 0) {
+              throw new Error('写しの core.sharedRepository 削除に失敗しました');
+            }
+            inspectMirrorPermissions(mirrorPath);
+            await verifyMirrorConfigAndHead(mirrorPath);
+            return { created: true };
+          } catch (err) {
+            try {
+              rmSync(mirrorPath, { recursive: true, force: true });
+            } catch {
+              // 片付け失敗は元のエラーを優先する
+            }
+            throw err;
+          }
+        }
+
+        if (existing.isSymbolicLink() || !existing.isDirectory()) {
+          throw new Error('写しが実ディレクトリではありません');
+        }
+        inspectMirrorPermissions(mirrorPath);
+        await verifyMirrorConfigAndHead(mirrorPath);
+        return { created: false };
+      });
+    },
+
+    async sendToMirror(req: { repo_path: string; commit: Commit; ref: string }): Promise<SendToMirrorResult> {
+      const { repoReal, mirrorPath } = resolveRepo(req.repo_path);
+      if (!Commit.safeParse(req.commit).success) {
+        throw new Error('commit が不正です');
+      }
+      const isWorkRef =
+        req.ref.startsWith('refs/heads/noraneko/') &&
+        WorkNo.safeParse(req.ref.slice('refs/heads/noraneko/'.length)).success;
+      const isCheckRef =
+        req.ref.startsWith('refs/noraneko/checks/') &&
+        WorkNo.safeParse(req.ref.slice('refs/noraneko/checks/'.length)).success;
+      if (!isWorkRef && !isCheckRef) {
+        return { ok: false, reason: 'invalid_ref' };
+      }
+
+      try {
+        await verifyCommitType(gitPath, repoReal, req.commit);
+      } catch {
+        return { ok: false, reason: 'fetch_failed' };
+      }
+
+      return serializeMirrorWrite(mirrorPath, async () => {
+        // 送り先がシンボリック参照のままだと先を書き換えてしまうため、先に参照そのものを消す
+        const symRes = await runHubGit(gitPath, mirrorPath, ['symbolic-ref', '--quiet', req.ref]);
+        if (symRes.code === 0) {
+          const dropRes = await runHubGit(
+            gitPath,
+            mirrorPath,
+            ['update-ref', '--no-deref', '-d', req.ref],
+            SHARED_WRITE_CONFIG_ARGS,
+            authorEnv,
+          );
+          if (dropRes.code !== 0) {
+            return { ok: false, reason: 'ref_mismatch' };
+          }
+        }
+        const fetchRes = await runHubGit(
+          gitPath,
+          mirrorPath,
+          [
+            'fetch',
+            '--no-tags',
+            '--no-write-fetch-head',
+            '--no-auto-maintenance',
+            '--refmap=',
+            '--force',
+            '--',
+            repoReal,
+            `${req.commit}:${req.ref}`,
+          ],
+          [
+            ...SHARED_WRITE_CONFIG_ARGS,
+            '-c',
+            'protocol.allow=never',
+            '-c',
+            'protocol.file.allow=always',
+            '-c',
+            'safe.directory=',
+          ],
+        );
+        if (fetchRes.code !== 0) {
+          return { ok: false, reason: 'fetch_failed' };
+        }
+        let actual: Commit | null = null;
+        try {
+          actual = await readExactDirectRefCommit(gitPath, mirrorPath, req.ref);
+        } catch {
+          actual = null;
+        }
+        if (actual !== req.commit) {
+          // 不整合な参照を写しに残さない
+          await runHubGit(
+            gitPath,
+            mirrorPath,
+            ['update-ref', '--no-deref', '-d', req.ref],
+            SHARED_WRITE_CONFIG_ARGS,
+            authorEnv,
+          );
+          return { ok: false, reason: 'ref_mismatch' };
+        }
+        return { ok: true };
+      });
+    },
+
+    async deleteMirrorRefs(req: { repo_path: string; work_no: WorkNo }): Promise<void> {
+      const { mirrorPath } = resolveRepo(req.repo_path);
+      if (!WorkNo.safeParse(req.work_no).success) {
+        throw new Error('work_no が不正です');
+      }
+      const refs = [`refs/heads/noraneko/${req.work_no}`, `refs/noraneko/checks/${req.work_no}`];
+      await serializeMirrorWrite(mirrorPath, async () => {
+        for (const ref of refs) {
+          // 注釈付きタグ・シンボリック参照でも消せるよう、--no-deref で直接消す（ない参照は成功）
+          const delRes = await runHubGit(
+            gitPath,
+            mirrorPath,
+            ['update-ref', '--no-deref', '-d', ref],
+            SHARED_WRITE_CONFIG_ARGS,
+            authorEnv,
+          );
+          if (delRes.code !== 0) {
+            throw new Error(`写しの参照削除に失敗しました: ${ref}`);
+          }
+        }
+      });
+    },
+
+    async deleteMirrorRef(req: { repo_path: string; ref: string }): Promise<void> {
+      const { mirrorPath } = resolveRepo(req.repo_path);
+      if (!req.ref.startsWith('refs/') || req.ref.includes('\0')) {
+        throw new Error('ref の形式が不正です');
+      }
+      const fmtCheck = await runHubGit(gitPath, mirrorPath, ['check-ref-format', req.ref]);
+      if (fmtCheck.code !== 0) {
+        throw new Error('ref の形式が不正です');
+      }
+      await serializeMirrorWrite(mirrorPath, async () => {
+        const delRes = await runHubGit(
+          gitPath,
+          mirrorPath,
+          ['update-ref', '--no-deref', '-d', req.ref],
+          SHARED_WRITE_CONFIG_ARGS,
+          authorEnv,
+        );
+        if (delRes.code !== 0) {
+          throw new Error(`写しの参照削除に失敗しました: ${req.ref}`);
+        }
+      });
+    },
+
+    async listMirrorRefs(req: { repo_path: string }): Promise<{ ref: string; commit: Commit }[]> {
+      const { mirrorPath } = resolveRepo(req.repo_path);
+      // for-each-ref は、先のない（unborn の）シンボリック参照を出さないので、下で緩い参照の実ファイルも歩いて拾う
+      const out = await runHubGitChecked(
+        gitPath,
+        mirrorPath,
+        ['for-each-ref', '--format=%(refname)%09%(objectname)'],
+        '写しの参照一覧の取得に失敗しました',
+      );
+      const result: { ref: string; commit: Commit }[] = [];
+      for (const line of out.toString('utf8').split('\n')) {
+        const trimmed = line.replace(/\r$/, '');
+        if (trimmed.length === 0) {
+          continue;
+        }
+        const tabIdx = trimmed.indexOf('\t');
+        const ref = tabIdx === -1 ? trimmed : trimmed.slice(0, tabIdx);
+        const oid = tabIdx === -1 ? '' : trimmed.slice(tabIdx + 1).trim();
+        if (ref.length === 0) {
+          continue;
+        }
+        // 先がない（unborn のシンボリック参照など）ものも、消す対象として返す（先は全ゼロで示す）
+        result.push({ ref, commit: Commit.safeParse(oid).success ? oid : ZERO_COMMIT });
+      }
+      // 先のないシンボリック参照（refs/ の下の、`ref:` で始まる実ファイル）は、先を全ゼロのハッシュで示して加える
+      const known = new Set(result.map((r) => r.ref));
+      const walk = (dirAbs: string, refPrefix: string): void => {
+        let names: string[];
+        try {
+          names = readdirSync(dirAbs);
+        } catch {
+          return;
+        }
+        for (const name of names) {
+          const abs = path.join(dirAbs, name);
+          const ref = `${refPrefix}/${name}`;
+          let st: ReturnType<typeof lstatSync>;
+          try {
+            st = lstatSync(abs);
+          } catch {
+            continue;
+          }
+          if (st.isDirectory()) {
+            walk(abs, ref);
+          } else if (st.isFile() && !known.has(ref)) {
+            let head = '';
+            try {
+              head = readFileSync(abs, 'utf8').slice(0, 4);
+            } catch {
+              continue;
+            }
+            if (head === 'ref:') {
+              known.add(ref);
+              result.push({ ref, commit: ZERO_COMMIT });
+            }
+          }
+        }
+      };
+      walk(path.join(mirrorPath, 'refs'), 'refs');
+      return result;
     },
   };
 }

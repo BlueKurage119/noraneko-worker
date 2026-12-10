@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { type HubConfig, HubConfig as HubConfigSchema, type IsoTime, type Sha256Hex } from '../contracts/common.ts';
 import type { HubGitPort, LauncherPort, StampService } from '../contracts/ports.ts';
@@ -11,17 +12,35 @@ import { createHubMcpServer } from './mcp.ts';
 import { makeRejectedEnvelope, type OperationContext } from './operations.ts';
 import { HubStampService } from './stamps.ts';
 
+const MIRROR_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
 export function validateHubConfig(rawConfig: unknown): HubConfig {
   const config = HubConfigSchema.parse(rawConfig);
   if (config.mcp_port === config.ui_port) {
     throw new Error(`mcp_port と ui_port が重複しています（${config.mcp_port}）`);
   }
   const projectNames = new Set<string>();
+  const mirrorPaths = new Set<string>();
   for (const p of config.projects) {
     if (projectNames.has(p.name)) {
       throw new Error(`設定のプロジェクト名が重複しています: ${p.name}`);
     }
     projectNames.add(p.name);
+
+    if (!path.isAbsolute(p.mirror_path) || p.mirror_path.includes('\0') || p.mirror_path.endsWith('/')) {
+      throw new Error(`設定の mirror_path の形式が不正です: ${p.mirror_path}`);
+    }
+    if (path.normalize(p.mirror_path) !== p.mirror_path) {
+      throw new Error(`設定の mirror_path が正規のパスではありません: ${p.mirror_path}`);
+    }
+    const base = path.basename(p.mirror_path);
+    if (!base.endsWith('.git') || !MIRROR_NAME_PATTERN.test(base.slice(0, -4))) {
+      throw new Error(`設定の mirror_path の名前が不正です: ${p.mirror_path}`);
+    }
+    if (mirrorPaths.has(p.mirror_path)) {
+      throw new Error(`設定の mirror_path が重複しています: ${p.mirror_path}`);
+    }
+    mirrorPaths.add(p.mirror_path);
   }
   const modelKeys = new Set<string>();
   for (const m of config.model_table) {

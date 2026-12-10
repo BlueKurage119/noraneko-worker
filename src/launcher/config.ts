@@ -49,6 +49,7 @@ export function isShellExecutable(exePath: string): boolean {
 
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const ALLOWED_TOOL_PATTERN = /^[A-Za-z0-9][^,\0]*$/;
+const MIRROR_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 const NonEmptyAbsPath = z
   .string()
@@ -74,7 +75,16 @@ const ModelString = z.string().regex(MODEL_PATTERN, 'モデル名の形式が不
 export const LauncherConfigSchema = z
   .object({
     work_root: NonEmptyAbsPath,
-    repositories: z.array(NonEmptyAbsPath).min(1),
+    mirrors: z
+      .array(
+        z
+          .object({
+            mirror_path: NonEmptyAbsPath,
+            source_repo_path: NonEmptyAbsPath,
+          })
+          .strict(),
+      )
+      .min(1),
     git_path: NonEmptyAbsPath,
     path: z
       .array(NonEmptyAbsPath.refine((p) => !p.includes(path.delimiter), 'PATH の要素に区切り文字を含められません'))
@@ -124,13 +134,18 @@ export const LauncherConfigSchema = z
 
 export type LauncherConfigRaw = z.infer<typeof LauncherConfigSchema>;
 
+export interface RegisteredMirrorConfig {
+  readonly mirrorPath: string;
+  readonly sourceRepoPath: string;
+}
+
 export interface ValidatedLauncherConfig {
   readonly raw: LauncherConfigRaw;
   readonly workRootReal: string;
   readonly clonesRoot: string;
   readonly launchesRoot: string;
   readonly checksRoot: string;
-  readonly repositoriesReal: readonly string[];
+  readonly mirrors: readonly RegisteredMirrorConfig[];
   readonly gitPath: string;
   readonly pathEntries: readonly string[];
   readonly checkExecutables: readonly string[];
@@ -181,16 +196,56 @@ export function validateLauncherConfigObject(input: unknown): ValidatedLauncherC
 
   const workRootReal = assertExistingDir(cfg.work_root, 'work_root');
 
-  const repositoriesReal: string[] = [];
-  for (const repo of cfg.repositories) {
-    const real = assertExistingDir(repo, '登録済み本線');
-    if (real !== repo) {
-      throw new LauncherOpError('internal', '登録済み本線は実パスで指定してください');
+  const mirrorsDir = path.join(workRootReal, 'mirrors');
+  let mirrorsLst: ReturnType<typeof lstatSync>;
+  try {
+    mirrorsLst = lstatSync(mirrorsDir);
+  } catch {
+    throw new LauncherOpError('internal', 'mirrors ディレクトリが存在しません');
+  }
+  if (mirrorsLst.isSymbolicLink() || !mirrorsLst.isDirectory()) {
+    throw new LauncherOpError('internal', 'mirrors は実ディレクトリである必要があります');
+  }
+  const mirrorsReal = realpathSync(mirrorsDir);
+  if (mirrorsReal !== mirrorsDir) {
+    throw new LauncherOpError('internal', 'mirrors の実パスが一致しません');
+  }
+
+  const mirrors: RegisteredMirrorConfig[] = [];
+  for (const entry of cfg.mirrors) {
+    const base = path.basename(entry.mirror_path);
+    if (!base.endsWith('.git')) {
+      throw new LauncherOpError('internal', 'mirror_path は .git で終わる必要があります');
     }
-    if (isSameOrInside(workRootReal, real) || isSameOrInside(real, workRootReal)) {
-      throw new LauncherOpError('internal', '登録済み本線と作業の根は別の領域に置いてください');
+    const namePart = base.slice(0, -4);
+    if (!MIRROR_NAME_PATTERN.test(namePart)) {
+      throw new LauncherOpError('internal', 'mirror_path の名前が不正です');
     }
-    repositoriesReal.push(real);
+    if (entry.mirror_path !== path.join(mirrorsReal, base)) {
+      throw new LauncherOpError('internal', 'mirror_path は <作業の根>/mirrors/<名前>.git の実パスで指定してください');
+    }
+
+    if (mirrors.some((m) => m.mirrorPath === entry.mirror_path)) {
+      throw new LauncherOpError('internal', 'mirror_path が重複しています');
+    }
+
+    const src = entry.source_repo_path;
+    if (src.endsWith('/') || path.normalize(src) !== src) {
+      throw new LauncherOpError('internal', 'source_repo_path は正規の絶対パスで指定してください');
+    }
+    if (
+      isSameOrInside(workRootReal, src) ||
+      isSameOrInside(src, workRootReal) ||
+      isSameOrInside(cfg.work_root, src) ||
+      isSameOrInside(src, cfg.work_root)
+    ) {
+      throw new LauncherOpError('internal', 'source_repo_path と作業の根は別の領域に置いてください');
+    }
+
+    mirrors.push({
+      mirrorPath: entry.mirror_path,
+      sourceRepoPath: src,
+    });
   }
 
   assertExecutableFile(cfg.git_path, 'git_path');
@@ -231,7 +286,7 @@ export function validateLauncherConfigObject(input: unknown): ValidatedLauncherC
     clonesRoot: path.join(workRootReal, 'clones'),
     launchesRoot: path.join(workRootReal, 'launches'),
     checksRoot: path.join(workRootReal, 'checks'),
-    repositoriesReal,
+    mirrors,
     gitPath: cfg.git_path,
     pathEntries: cfg.path,
     checkExecutables: cfg.check_executables,

@@ -1,10 +1,24 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  realpathSync,
+  rmdirSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs';
 import path from 'node:path';
 import { type Commit, type GitAuthor, WorkNo } from '../contracts/common.ts';
 import type { CliKind } from '../contracts/domain.ts';
 import type {
+  AccessProbe,
   CheckCommandResult,
   CloneStatusRequest,
   CloneStatusResult,
@@ -18,6 +32,8 @@ import type {
   MakeDeliveryCommitResult,
   RunChecksRequest,
   RunChecksResult,
+  VerifyAccessRequest,
+  VerifyAccessResult,
   VerifyInstructionsRequest,
   VerifyInstructionsResult,
   WriteFileRequest,
@@ -51,7 +67,7 @@ import {
   readFileNoFollow,
   resolveExistingClonePath,
   resolveNewClonePath,
-  resolveRegisteredRepoPath,
+  resolveRegisteredMirrorPath,
   verifyNoSymlinkFromBase,
   writeFileExclusiveNoFollow,
 } from './paths.ts';
@@ -77,10 +93,10 @@ export interface LauncherDeps {
 // 1. create-clone
 export async function opCreateClone(deps: LauncherDeps, req: CreateCloneRequest): Promise<CreateCloneResult> {
   validateAuthor(req.author);
-  const repoReal = resolveRegisteredRepoPath(deps.config, req.repo_path);
+  const mirrorReal = resolveRegisteredMirrorPath(deps.config, req.mirror_path);
   const cloneTarget = resolveNewClonePath(deps.config, req.clone_path);
   const workRef = await validateWorkBranch(deps.gitRunner, deps.config, deps.userInfo, req.work_branch);
-  const safeDirs = [repoReal, path.join(repoReal, '.git')];
+  const safeDirs = [mirrorReal];
 
   let cloneCreated = false;
   try {
@@ -96,7 +112,7 @@ export async function opCreateClone(deps: LauncherDeps, req: CreateCloneRequest)
         '--no-tags',
         '--template=',
         '--',
-        repoReal,
+        mirrorReal,
         cloneTarget,
       ],
       'クローン作成に失敗しました',
@@ -123,7 +139,7 @@ export async function opCreateClone(deps: LauncherDeps, req: CreateCloneRequest)
           '--no-auto-maintenance',
           '--refmap=',
           '--',
-          repoReal,
+          mirrorReal,
           req.base_commit,
         ],
         '基底コミットの取得に失敗しました',
@@ -1113,7 +1129,7 @@ export async function opRunChecks(deps: LauncherDeps, req: RunChecksRequest): Pr
   if (!Number.isSafeInteger(req.run_id) || req.run_id <= 0) {
     throw new LauncherOpError('invalid_input', 'run_id が不正です');
   }
-  const repoReal = resolveRegisteredRepoPath(deps.config, req.repo_path);
+  const mirrorReal = resolveRegisteredMirrorPath(deps.config, req.mirror_path);
 
   // 全コマンドの argv[0] を許可一覧と照合する
   for (const cmd of req.commands) {
@@ -1164,7 +1180,7 @@ export async function opRunChecks(deps: LauncherDeps, req: RunChecksRequest): Pr
   }
 
   const checkoutPath = path.join(runDir, 'checkout');
-  const safeDirs = [repoReal, path.join(repoReal, '.git')];
+  const safeDirs = [mirrorReal];
   const baseEnv = buildBaseEnv(deps.config, deps.userInfo);
   const activeGroups: { readonly pgid: number; readonly startedAt: string }[] = [];
   let unverifiedGroupLeft = false;
@@ -1183,7 +1199,7 @@ export async function opRunChecks(deps: LauncherDeps, req: RunChecksRequest): Pr
         '--no-tags',
         '--template=',
         '--',
-        repoReal,
+        mirrorReal,
         checkoutPath,
       ],
       '検査用クローンの作成に失敗しました',
@@ -1205,7 +1221,7 @@ export async function opRunChecks(deps: LauncherDeps, req: RunChecksRequest): Pr
           '--no-auto-maintenance',
           '--refmap=',
           '--',
-          repoReal,
+          mirrorReal,
           req.target_commit,
         ],
         '検査対象コミットの取得に失敗しました',
@@ -1434,4 +1450,144 @@ export async function opVerifyInstructions(
   }
 
   return { mismatches };
+}
+
+function isAccessDeniedErrno(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'EACCES' || code === 'EPERM';
+}
+
+function probeCreateUnderDir(dirPath: string, name: AccessProbe['name']): AccessProbe {
+  const probePath = path.join(dirPath, `.noraneko-access-probe-${randomBytes(8).toString('hex')}`);
+  let fd: number;
+  try {
+    fd = openSync(
+      probePath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,
+      0o600,
+    );
+  } catch (err) {
+    if (isAccessDeniedErrno(err)) {
+      return { name, outcome: 'denied' };
+    }
+    throw new LauncherOpError('internal', `アクセス確認 (${name}) に失敗しました`);
+  }
+  try {
+    closeSync(fd);
+  } catch {
+    // クローズ失敗は後の unlink 結果で扱う
+  }
+  try {
+    unlinkSync(probePath);
+  } catch {
+    throw new LauncherOpError('internal', `確認用ファイルの削除に失敗しました: ${probePath}`);
+  }
+  return { name, outcome: 'allowed' };
+}
+
+function probeOpenConfigWrite(mirrorReal: string): AccessProbe {
+  const configPath = path.join(mirrorReal, 'config');
+  let fd: number;
+  try {
+    fd = openSync(configPath, fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW);
+  } catch (err) {
+    if (isAccessDeniedErrno(err)) {
+      return { name: 'mirror_open_config_write', outcome: 'denied' };
+    }
+    throw new LauncherOpError('internal', 'アクセス確認 (mirror_open_config_write) に失敗しました');
+  }
+  closeSync(fd);
+  return { name: 'mirror_open_config_write', outcome: 'allowed' };
+}
+
+function probeSourceList(sourceRepoPath: string): AccessProbe {
+  try {
+    readdirSync(sourceRepoPath);
+    return { name: 'source_list', outcome: 'allowed' };
+  } catch (err) {
+    if (isAccessDeniedErrno(err)) {
+      return { name: 'source_list', outcome: 'denied' };
+    }
+    if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+      throw new LauncherOpError('not_found', '監督のリポジトリが見つかりません');
+    }
+    throw new LauncherOpError('internal', 'アクセス確認 (source_list) に失敗しました');
+  }
+}
+
+function probeSourceOpenHead(sourceRepoPath: string): AccessProbe {
+  const tryOpenReadOnly = (target: string): 'opened' | 'denied' | 'enoent' => {
+    try {
+      const fd = openSync(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+      closeSync(fd);
+      return 'opened';
+    } catch (err) {
+      if (isAccessDeniedErrno(err)) {
+        return 'denied';
+      }
+      if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+        return 'enoent';
+      }
+      throw new LauncherOpError('internal', 'アクセス確認 (source_open_head) に失敗しました');
+    }
+  };
+
+  const dotGitRes = tryOpenReadOnly(path.join(sourceRepoPath, '.git', 'HEAD'));
+  if (dotGitRes === 'opened') {
+    return { name: 'source_open_head', outcome: 'allowed' };
+  }
+  if (dotGitRes === 'denied') {
+    return { name: 'source_open_head', outcome: 'denied' };
+  }
+
+  // .git/HEAD が ENOENT のときだけ bare リポジトリの HEAD を試す
+  const bareRes = tryOpenReadOnly(path.join(sourceRepoPath, 'HEAD'));
+  if (bareRes === 'opened') {
+    return { name: 'source_open_head', outcome: 'allowed' };
+  }
+  if (bareRes === 'denied') {
+    return { name: 'source_open_head', outcome: 'denied' };
+  }
+  throw new LauncherOpError('not_found', '監督のリポジトリの HEAD が見つかりません');
+}
+
+// 9. verify-access
+export async function opVerifyAccess(deps: LauncherDeps, req: VerifyAccessRequest): Promise<VerifyAccessResult> {
+  const pairMatched = deps.config.mirrors.some(
+    (m) => m.mirrorPath === req.mirror_path && m.sourceRepoPath === req.source_repo_path,
+  );
+  if (!pairMatched) {
+    throw new LauncherOpError('path_not_allowed', 'mirror_path と source_repo_path の組が設定と一致しません');
+  }
+
+  const mirrorReal = resolveRegisteredMirrorPath(deps.config, req.mirror_path);
+
+  const lsRes = await runGit(deps.gitRunner, deps.config, deps.userInfo, ['ls-remote', '--refs', '--', mirrorReal], {
+    transferSafeDirs: [mirrorReal],
+  });
+
+  const probes: AccessProbe[] = [
+    { name: 'mirror_read_refs', outcome: lsRes.code === 0 ? 'allowed' : 'denied' },
+    probeCreateUnderDir(mirrorReal, 'mirror_create_top'),
+    probeCreateUnderDir(path.join(mirrorReal, 'objects'), 'mirror_create_objects'),
+    probeCreateUnderDir(path.join(mirrorReal, 'refs', 'heads'), 'mirror_create_refs'),
+    probeOpenConfigWrite(mirrorReal),
+    probeSourceList(req.source_repo_path),
+    probeSourceOpenHead(req.source_repo_path),
+  ];
+
+  const mirrorReadable = probes[0]?.outcome === 'allowed';
+  const mirrorWritable =
+    probes[1]?.outcome === 'allowed' ||
+    probes[2]?.outcome === 'allowed' ||
+    probes[3]?.outcome === 'allowed' ||
+    probes[4]?.outcome === 'allowed';
+  const sourceReadable = probes[5]?.outcome === 'allowed' || probes[6]?.outcome === 'allowed';
+
+  return {
+    mirror_readable: mirrorReadable,
+    mirror_writable: mirrorWritable,
+    source_readable: sourceReadable,
+    probes,
+  };
 }

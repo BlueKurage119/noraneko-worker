@@ -87,6 +87,7 @@ describe('作業番号の形と Damm の表（A-20）', () => {
         {
           name: 'noraneko',
           repo_path: 'repos/noraneko',
+          mirror_path: '/work/mirrors/noraneko.git',
           default_base_branch: 'main',
           supervisor_git: { name: 'Supervisor', email: 'sup@example.invalid' },
           checks: [{ name: 'check', argv: ['npm', 'run', 'check'], required: true, timeout_ms: 60000 }],
@@ -98,5 +99,21 @@ describe('作業番号の形と Damm の表（A-20）', () => {
     assert.equal(config.ui_port, 47101);
     assert.equal(config.worker_user, 'noraneko-worker');
     assert.equal(config.return_limit, 3);
+
+    // 自動02: HubConfigProject が mirror_path のない入力を拒否する
+    assert.throws(() =>
+      HubConfig.parse({
+        ...configInput,
+        projects: [
+          {
+            name: 'noraneko',
+            repo_path: 'repos/noraneko',
+            default_base_branch: 'main',
+            supervisor_git: { name: 'Supervisor', email: 'sup@example.invalid' },
+            checks: [],
+          },
+        ],
+      }),
+    );
   });
 });

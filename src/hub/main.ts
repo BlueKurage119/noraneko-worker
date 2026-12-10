@@ -16,7 +16,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { HubConfig, WorkerRuntimeConfig } from '../contracts/common.ts';
+import { type HubConfig, type WorkerRuntimeConfig, WorkNo } from '../contracts/common.ts';
 import type { CliKind, Phase } from '../contracts/domain.ts';
 import type { HubGitPort, LauncherPort, StampService } from '../contracts/ports.ts';
 import { createHubGitPort, createLauncherPort } from '../hubgit/index.ts';
@@ -269,6 +269,16 @@ function createDefaultGitPort(
   const gitPorts = new Map<string, HubGitPort>();
   const resolvedProjects: HubConfig['projects'] = [];
 
+  const expectedMirrorsDir = path.join(workRootReal, 'mirrors');
+  const mirrorsDirSt = lstatIfExists(expectedMirrorsDir);
+  if (mirrorsDirSt === null || mirrorsDirSt.isSymbolicLink() || !mirrorsDirSt.isDirectory()) {
+    throw new Error(`mirrors ディレクトリが実ディレクトリとして存在しません: ${expectedMirrorsDir}`);
+  }
+  const mirrorsDirReal = realpathSync(expectedMirrorsDir);
+  if (mirrorsDirReal !== expectedMirrorsDir) {
+    throw new Error(`mirrors ディレクトリの実パスが一致しません: ${expectedMirrorsDir}`);
+  }
+
   for (const project of config.projects) {
     const resolvedPath = path.isAbsolute(project.repo_path)
       ? project.repo_path
@@ -277,10 +287,24 @@ function createDefaultGitPort(
     if (gitPorts.has(realRepoPath)) {
       throw new Error(`設定のプロジェクト実パスが重複しています: ${realRepoPath}`);
     }
+    const mirrorParent = path.dirname(project.mirror_path);
+    const mirrorParentSt = lstatIfExists(mirrorParent);
+    if (mirrorParentSt === null || mirrorParentSt.isSymbolicLink() || !mirrorParentSt.isDirectory()) {
+      throw new Error(`mirror_path の親が実ディレクトリではありません: ${project.mirror_path}`);
+    }
+    if (realpathSync(mirrorParent) !== mirrorsDirReal) {
+      throw new Error(`mirror_path の親が作業の根の mirrors/ と一致しません: ${project.mirror_path}`);
+    }
     const port = createHubGitPort({
       gitPath,
       workRoot: workRootReal,
-      repositories: [{ repo_path: realRepoPath, default_base_branch: project.default_base_branch }],
+      repositories: [
+        {
+          repo_path: realRepoPath,
+          mirror_path: project.mirror_path,
+          default_base_branch: project.default_base_branch,
+        },
+      ],
       author: project.supervisor_git,
     });
     gitPorts.set(realRepoPath, port);
@@ -331,6 +355,26 @@ function createDefaultGitPort(
     readFileAt: (req) => {
       const resolved = resolveRepoPort(req.repo_path);
       return resolved.port.readFileAt({ ...req, repo_path: resolved.repoPath });
+    },
+    prepareMirror: (req) => {
+      const resolved = resolveRepoPort(req.repo_path);
+      return resolved.port.prepareMirror({ repo_path: resolved.repoPath });
+    },
+    sendToMirror: (req) => {
+      const resolved = resolveRepoPort(req.repo_path);
+      return resolved.port.sendToMirror({ ...req, repo_path: resolved.repoPath });
+    },
+    deleteMirrorRefs: (req) => {
+      const resolved = resolveRepoPort(req.repo_path);
+      return resolved.port.deleteMirrorRefs({ ...req, repo_path: resolved.repoPath });
+    },
+    deleteMirrorRef: (req) => {
+      const resolved = resolveRepoPort(req.repo_path);
+      return resolved.port.deleteMirrorRef({ ...req, repo_path: resolved.repoPath });
+    },
+    listMirrorRefs: (req) => {
+      const resolved = resolveRepoPort(req.repo_path);
+      return resolved.port.listMirrorRefs({ repo_path: resolved.repoPath });
     },
   };
 
@@ -391,12 +435,11 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
       }
     }
 
-    const needsDefaultLauncher = options.launcher === undefined;
     const needsDefaultGit = options.git === undefined;
     const needsDefaultWorkerRuntime = options.workerRuntime === undefined;
 
     const workerRuntimeCfg: WorkerRuntimeConfig | undefined = parsedConfig.worker_runtime;
-    if ((needsDefaultLauncher || needsDefaultGit || needsDefaultWorkerRuntime) && workerRuntimeCfg === undefined) {
+    if ((needsDefaultGit || needsDefaultWorkerRuntime) && workerRuntimeCfg === undefined) {
       throw new Error('通常起動には hub-config.json の worker_runtime が必須です');
     }
 
@@ -487,6 +530,73 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
     };
 
     try {
+      for (const project of resolvedConfig.projects) {
+        await git.prepareMirror({ repo_path: project.repo_path });
+
+        const refs = await git.listMirrorRefs({ repo_path: project.repo_path });
+        const projRow = hub.db.prepare('SELECT id FROM projects WHERE name = ?').get(project.name) as
+          | { id: number }
+          | undefined;
+        const activeWorkNos = new Set<string>();
+        if (projRow !== undefined) {
+          const rows = hub.db
+            .prepare("SELECT work_no FROM tickets WHERE project_id = ? AND state NOT IN ('done', 'cancelled')")
+            .all(projRow.id) as { work_no: string }[];
+          for (const row of rows) {
+            activeWorkNos.add(row.work_no);
+          }
+        }
+
+        const staleWorkNos = new Set<WorkNo>();
+        const unknownRefs: string[] = [];
+        for (const entry of refs) {
+          const workBranchPrefix = 'refs/heads/noraneko/';
+          const checksPrefix = 'refs/noraneko/checks/';
+          let matchedWorkNo: string | null = null;
+          if (entry.ref.startsWith(workBranchPrefix)) {
+            const candidate = entry.ref.slice(workBranchPrefix.length);
+            if (WorkNo.safeParse(candidate).success) {
+              matchedWorkNo = candidate;
+            }
+          } else if (entry.ref.startsWith(checksPrefix)) {
+            const candidate = entry.ref.slice(checksPrefix.length);
+            if (WorkNo.safeParse(candidate).success) {
+              matchedWorkNo = candidate;
+            }
+          }
+          if (matchedWorkNo !== null) {
+            if (!activeWorkNos.has(matchedWorkNo)) {
+              staleWorkNos.add(matchedWorkNo as WorkNo);
+            }
+          } else {
+            unknownRefs.push(entry.ref);
+          }
+        }
+
+        for (const workNo of staleWorkNos) {
+          await git.deleteMirrorRefs({ repo_path: project.repo_path, work_no: workNo });
+        }
+        for (const ref of unknownRefs) {
+          await git.deleteMirrorRef({ repo_path: project.repo_path, ref });
+        }
+
+        const accessRes = await launcher.verifyAccess({
+          mirror_path: project.mirror_path,
+          source_repo_path: project.repo_path,
+        });
+        if (!accessRes.ok) {
+          throw new Error(`写しと監督のリポジトリの権限確認に失敗しました (${project.name}): ${accessRes.error.code}`);
+        }
+        const { mirror_readable, mirror_writable, source_readable } = accessRes.result;
+        if (!mirror_readable || mirror_writable || source_readable) {
+          const reasons: string[] = [];
+          if (!mirror_readable) reasons.push('写しが読めない');
+          if (mirror_writable) reasons.push('写しに書ける');
+          if (source_readable) reasons.push('監督のリポジトリが読める');
+          throw new Error(`写しと監督のリポジトリの権限が要件を満たしません (${project.name}): ${reasons.join('、')}`);
+        }
+      }
+
       // 付随ファイルの権限も 0600 に保つ
       for (const target of dbFiles) {
         const st = lstatIfExists(target);

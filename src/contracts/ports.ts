@@ -15,6 +15,8 @@ import type {
   MakeDeliveryCommitResult,
   RunChecksRequest,
   RunChecksResult,
+  VerifyAccessRequest,
+  VerifyAccessResult,
   VerifyInstructionsRequest,
   VerifyInstructionsResult,
   WriteFileRequestInput,
@@ -44,6 +46,7 @@ export interface LauncherPort {
   runChecks(req: RunChecksRequest): Promise<LauncherResult<RunChecksResult>>;
   killProcessGroup(req: KillProcessGroupRequest): Promise<LauncherResult<KillProcessGroupResult>>;
   verifyInstructions(req: VerifyInstructionsRequest): Promise<LauncherResult<VerifyInstructionsResult>>;
+  verifyAccess(req: VerifyAccessRequest): Promise<LauncherResult<VerifyAccessResult>>;
 }
 
 // ハブ側の Git 操作（Issue 3 が src/hubgit/ に実装する）
@@ -97,6 +100,8 @@ export interface MergeEvidence {
   commits_after_accept: Commit[];
 }
 
+export type SendToMirrorResult = { ok: true } | { ok: false; reason: 'fetch_failed' | 'ref_mismatch' | 'invalid_ref' };
+
 export interface HubGitPort {
   // ① 納品コミットをハッシュ指定で専用の参照へ取り込む。本線のブランチは動かさない
   fetchDelivery(req: FetchDeliveryRequest): Promise<FetchDeliveryResult>;
@@ -107,6 +112,12 @@ export interface HubGitPort {
   // ③ 完了判定（PR-212、試行時）の材料
   mergeEvidence(req: MergeEvidenceRequest): Promise<MergeEvidence>;
   readFileAt(req: { repo_path: string; commit: Commit; path: string }): Promise<string | null>;
+  // ④ 本線の写し（DD-51）
+  prepareMirror(req: { repo_path: string }): Promise<{ created: boolean }>;
+  sendToMirror(req: { repo_path: string; commit: Commit; ref: string }): Promise<SendToMirrorResult>;
+  deleteMirrorRefs(req: { repo_path: string; work_no: WorkNo }): Promise<void>;
+  deleteMirrorRef(req: { repo_path: string; ref: string }): Promise<void>;
+  listMirrorRefs(req: { repo_path: string }): Promise<{ ref: string; commit: Commit }[]>;
 }
 
 // 判子の画面からハブを呼ぶ接ぎ口（7.5。Issue 2 が実装する）

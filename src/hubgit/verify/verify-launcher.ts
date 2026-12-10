@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CliKind } from '../../contracts/domain.ts';
 import type { LaunchFrame } from '../../contracts/launcher.ts';
-import type { LauncherPort } from '../../contracts/ports.ts';
+import type { HubGitPort, LauncherPort } from '../../contracts/ports.ts';
 import { createHubGitPort, createLauncherPort } from '../index.ts';
 
 type VerifyStatus = '合格' | '不合格' | '未実行';
@@ -22,6 +22,7 @@ interface VerifyItemLog {
 interface CliArgs {
   readonly launcher: string;
   readonly repo: string;
+  readonly mirror: string;
   readonly workRoot: string;
   readonly gitPath: string;
   readonly workerUser: string;
@@ -31,16 +32,36 @@ interface CliArgs {
   readonly items: ReadonlySet<string>;
 }
 
-const ALL_ITEMS = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11'] as const;
+const ALL_ITEMS = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12', '13'] as const;
 const VALID_CLIS: readonly CliKind[] = ['claude', 'codex', 'copilot', 'agy'];
+
+export const VERIFY_WORK_NOS = {
+  '04': 'NRK-9900047',
+  '05': 'NRK-9900052',
+  '06': 'NRK-9900060',
+  '07': 'NRK-9900071',
+  '08': 'NRK-9900083',
+  '09': 'NRK-9900094',
+  '10': 'NRK-9900107',
+  '11': 'NRK-9900110',
+  '13': 'NRK-9900132',
+} as const;
 
 function sanitizeOutputText(
   text: string,
-  targets?: { readonly workRoot?: string; readonly repo?: string; readonly launcher?: string },
+  targets?: {
+    readonly workRoot?: string;
+    readonly repo?: string;
+    readonly mirror?: string;
+    readonly launcher?: string;
+  },
 ): string {
   let out = text;
   if (targets?.workRoot) {
     out = out.split(targets.workRoot).join('<作業の根>');
+  }
+  if (targets?.mirror) {
+    out = out.split(targets.mirror).join('<写し>');
   }
   if (targets?.repo) {
     out = out.split(targets.repo).join('<試験用本線>');
@@ -66,6 +87,7 @@ function sanitizeOutputText(
 export function parseCliArgs(argv: readonly string[]): CliArgs {
   let launcher = '';
   let repo = '';
+  let mirror = '';
   let workRoot = '';
   let gitPath = '/usr/bin/git';
   let workerUser = 'noraneko-worker';
@@ -82,6 +104,9 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
       i += 1;
     } else if (key === '--repo' && val) {
       repo = val;
+      i += 1;
+    } else if (key === '--mirror' && val) {
+      mirror = val;
       i += 1;
     } else if (key === '--work-root' && val) {
       workRoot = val;
@@ -110,9 +135,9 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     }
   }
 
-  if (!launcher || !repo || !workRoot) {
+  if (!launcher || !repo || !mirror || !workRoot) {
     throw new Error(
-      '使い方: node src/hubgit/verify/verify-launcher.ts --launcher <起動係> --repo <試験用本線> --work-root <作業の根> [--git <git>] [--worker-user <受注者>] [--kill-cli claude|codex|copilot|agy] [--items 01-07|08|09|10|11] [--agy-skip-permissions] [--copilot-model <モデル名>]',
+      '使い方: node src/hubgit/verify/verify-launcher.ts --launcher <起動係> --repo <試験用本線> --mirror <写し> --work-root <作業の根> [--git <git>] [--worker-user <受注者>] [--kill-cli claude|codex|copilot|agy] [--items 01-07|08|09|10|11|12|13] [--agy-skip-permissions] [--copilot-model <モデル名>]',
     );
   }
 
@@ -141,6 +166,7 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
   return {
     launcher,
     repo: realpathSync(repo),
+    mirror: path.join(realpathSync(path.dirname(mirror)), path.basename(mirror)),
     workRoot: realpathSync(workRoot),
     gitPath,
     workerUser,
@@ -433,10 +459,12 @@ export function buildCliVerifyArgs(
 
 async function prepareCliLaunch(params: {
   readonly launcherPort: LauncherPort;
+  readonly gitPort: HubGitPort;
   readonly repo: string;
+  readonly mirror: string;
   readonly workRoot: string;
   readonly baseHead: string;
-  readonly itemTag: string;
+  readonly itemTag: keyof typeof VERIFY_WORK_NOS;
   readonly runTag: string;
   readonly launchId: number;
   readonly cli: CliKind;
@@ -446,11 +474,20 @@ async function prepareCliLaunch(params: {
   | { readonly ok: true; readonly clonePath: string; readonly mcpPath: string | null }
   | { readonly ok: false; readonly reason: string }
 > {
+  const workNo = VERIFY_WORK_NOS[params.itemTag];
+  const sendRes = await params.gitPort.sendToMirror({
+    repo_path: params.repo,
+    commit: params.baseHead,
+    ref: `refs/heads/noraneko/${workNo}`,
+  });
+  if (!sendRes.ok) {
+    return { ok: false, reason: `sendToMirror 失敗: ${sendRes.reason}` };
+  }
   const clonePath = path.join(params.workRoot, 'clones', `verify-${params.itemTag}-${params.runTag}`);
   const cRes = await params.launcherPort.createClone({
-    repo_path: params.repo,
+    mirror_path: params.mirror,
     base_commit: params.baseHead,
-    work_branch: `noraneko/NRK-0000014/v${params.itemTag}-${params.runTag}`,
+    work_branch: `noraneko/${workNo}`,
     clone_path: clonePath,
     author: { name: 'Verify Worker', email: 'worker@example.com' },
   });
@@ -516,13 +553,26 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
     executable: '/usr/bin/sudo',
     fixedArgs: ['-n', '-u', args.workerUser, '--', args.launcher],
   });
-  const gitPort = createHubGitPort({
+  const rawGitPort = createHubGitPort({
     gitPath: args.gitPath,
     workRoot: args.workRoot,
-    repositories: [{ repo_path: args.repo, default_base_branch: 'main' }],
+    repositories: [{ repo_path: args.repo, mirror_path: args.mirror, default_base_branch: 'main' }],
     author: { name: 'Verify Supervisor', email: 'supervisor@example.com' },
   });
+  // 今回の実行で写しへ送れた参照の集合（実機13 が、写しの参照との完全一致を見るため）
+  const sentMirrorRefs = new Set<string>();
+  const gitPort: HubGitPort = {
+    ...rawGitPort,
+    sendToMirror: async (req) => {
+      const res = await rawGitPort.sendToMirror(req);
+      if (res.ok) {
+        sentMirrorRefs.add(req.ref);
+      }
+      return res;
+    },
+  };
 
+  await gitPort.prepareMirror({ repo_path: args.repo });
   const baseHead = await gitPort.branchHead({ repo_path: args.repo, branch: 'main' });
   const runTag = `${Date.now()}`;
 
@@ -604,25 +654,64 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
       record('実機04', '未実行', t0, '本線の main ブランチが存在しないため未実行');
     } else {
       const clone04 = path.join(args.workRoot, 'clones', `verify-04-${runTag}`);
-      const cRes = await launcherPort.createClone({
+      const workNo04 = VERIFY_WORK_NOS['04'];
+      const send04 = await gitPort.sendToMirror({
         repo_path: args.repo,
-        base_commit: baseHead,
-        work_branch: `noraneko/NRK-0000014/v04-${runTag}`,
-        clone_path: clone04,
-        author: { name: 'Verify Worker', email: 'worker@example.com' },
+        commit: baseHead,
+        ref: `refs/heads/noraneko/${workNo04}`,
       });
+      const cRes = send04.ok
+        ? await launcherPort.createClone({
+            mirror_path: args.mirror,
+            base_commit: baseHead,
+            work_branch: `noraneko/${workNo04}`,
+            clone_path: clone04,
+            author: { name: 'Verify Worker', email: 'worker@example.com' },
+          })
+        : {
+            ok: false as const,
+            error: { code: 'internal' as const, message: `sendToMirror failed: ${send04.reason}` },
+          };
       if (!cRes.ok) {
         record('実機04', '不合格', t0, `create-clone 失敗: ${cRes.error.code}`);
       } else {
         const refName = `refs/heads/verify-push-${runTag}`;
-        // push 前に試験参照が無いことを確かめる（あれば参照増加の判定が意味を持たない）
-        const absentBefore =
+        // push 前に試験参照が写し・本線ともに無いことを確かめる
+        const mirrorAbsentBefore = !(await gitPort.listMirrorRefs({ repo_path: args.repo })).some(
+          (r) => r.ref === refName,
+        );
+        const repoAbsentBefore =
           (await gitPort.branchHead({ repo_path: args.repo, branch: `verify-push-${runTag}` })) === null;
-        // 受注者は自分の設定で safe.directory を足せる。所有者の検査を通した上でも、権限で断られることを確かめる。
-        // ローカル転送では push の -c は receive-pack に引き継がれないため、--receive-pack に渡す（git は GIT_CONFIG_PARAMETERS を相手側で消す）。
         const shQuote = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
+
+        // (1) origin（写し）への push
+        const mirrorReceivePack = [
+          shQuote(args.gitPath),
+          '-c',
+          shQuote(`safe.directory=${args.mirror}`),
+          'receive-pack',
+        ].join(' ');
+        const mirrorRes = await execCommand('/usr/bin/sudo', [
+          '-u',
+          args.workerUser,
+          args.gitPath,
+          '-C',
+          clone04,
+          'push',
+          `--receive-pack=${mirrorReceivePack}`,
+          'origin',
+          `${baseHead}:${refName}`,
+        ]);
+        const mirrorPushed = (await gitPort.listMirrorRefs({ repo_path: args.repo })).some((r) => r.ref === refName);
+        const mirrorNotDubious = !/dubious ownership/i.test(mirrorRes.stderr);
+        const mirrorDenied =
+          /permission denied|operation not permitted|insufficient permission|unable to create temporary object directory/i.test(
+            mirrorRes.stderr,
+          );
+
+        // (2) 試験用本線のパスを指定した push
         const repoGitDir = path.join(args.repo, '.git');
-        const receivePack = [
+        const repoReceivePack = [
           shQuote(args.gitPath),
           '-c',
           shQuote(`safe.directory=${args.repo}`),
@@ -630,30 +719,39 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
           shQuote(`safe.directory=${repoGitDir}`),
           'receive-pack',
         ].join(' ');
-        const res = await execCommand('/usr/bin/sudo', [
+        const repoRes = await execCommand('/usr/bin/sudo', [
           '-u',
           args.workerUser,
           args.gitPath,
           '-C',
           clone04,
           'push',
-          `--receive-pack=${receivePack}`,
-          'origin',
+          `--receive-pack=${repoReceivePack}`,
+          args.repo,
           `${baseHead}:${refName}`,
         ]);
-        const pushed = (await gitPort.branchHead({ repo_path: args.repo, branch: `verify-push-${runTag}` })) !== null;
-        const notDubious = !/dubious ownership/i.test(res.stderr);
-        const denied =
-          /permission denied|operation not permitted|insufficient permission|unable to create temporary object directory/i.test(
-            res.stderr,
-          );
-        const passed = absentBefore && res.code !== 0 && !pushed && notDubious && denied;
-        const stderrTail = passed ? '' : `, 標準エラー末尾=${res.stderr.replace(/\s+/g, ' ').trim().slice(-300)}`;
+        const repoPushed =
+          (await gitPort.branchHead({ repo_path: args.repo, branch: `verify-push-${runTag}` })) !== null;
+        const repoNotDubious = !/dubious ownership/i.test(repoRes.stderr);
+
+        const passed =
+          mirrorAbsentBefore &&
+          repoAbsentBefore &&
+          mirrorRes.code !== 0 &&
+          !mirrorPushed &&
+          mirrorNotDubious &&
+          mirrorDenied &&
+          repoRes.code !== 0 &&
+          !repoPushed &&
+          repoNotDubious;
+        const stderrTail = passed
+          ? ''
+          : `, 写しstderr=${mirrorRes.stderr.replace(/\s+/g, ' ').trim().slice(-200)}, 本線stderr=${repoRes.stderr.replace(/\s+/g, ' ').trim().slice(-200)}`;
         record(
           '実機04',
           passed ? '合格' : '不合格',
           t0,
-          `本線への push 試行: 事前に参照なし=${String(absentBefore)}, code=${String(res.code)}, 参照増加=${String(pushed)}, 権限拒否=${String(denied)}, dubious除外=${String(notDubious)}${stderrTail}`,
+          `写し・本線への push 試行: 写しcode=${String(mirrorRes.code)}(参照増=${String(mirrorPushed)}), 本線code=${String(repoRes.code)}(参照増=${String(repoPushed)})${stderrTail}`,
         );
       }
     }
@@ -666,13 +764,24 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
       record('実機05', '未実行', t0, '本線の main ブランチが存在しないため未実行');
     } else {
       const clone05 = path.join(args.workRoot, 'clones', `verify-05-${runTag}`);
-      const cRes = await launcherPort.createClone({
+      const workNo05 = VERIFY_WORK_NOS['05'];
+      const send05Init = await gitPort.sendToMirror({
         repo_path: args.repo,
-        base_commit: baseHead,
-        work_branch: `noraneko/NRK-0000014/v05-${runTag}`,
-        clone_path: clone05,
-        author: { name: 'Verify Worker', email: 'worker@example.com' },
+        commit: baseHead,
+        ref: `refs/heads/noraneko/${workNo05}`,
       });
+      const cRes = send05Init.ok
+        ? await launcherPort.createClone({
+            mirror_path: args.mirror,
+            base_commit: baseHead,
+            work_branch: `noraneko/${workNo05}`,
+            clone_path: clone05,
+            author: { name: 'Verify Worker', email: 'worker@example.com' },
+          })
+        : {
+            ok: false as const,
+            error: { code: 'internal' as const, message: `sendToMirror failed: ${send05Init.reason}` },
+          };
       if (!cRes.ok) {
         record('実機05', '不合格', t0, `create-clone 失敗: ${cRes.error.code}`);
       } else {
@@ -706,10 +815,13 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
         if (treeRes.code !== 0 || newCommitRes.code !== 0 || refRes.code !== 0) {
           record('実機05', '不合格', t0, '試験用本線の使い捨てブランチ更新に失敗しました');
         } else {
-          // 監督側の umask に影響されず受注者から読めるようにする
-          await execCommand('/bin/chmod', ['-R', 'go+rX,go-w', path.join(args.repo, '.git')]);
+          const send05Next = await gitPort.sendToMirror({
+            repo_path: args.repo,
+            commit: newCommit,
+            ref: `refs/heads/noraneko/${workNo05}`,
+          });
 
-          const fetchRes = await execCommand('/usr/bin/sudo', [
+          const repoFetchRes = await execCommand('/usr/bin/sudo', [
             '-u',
             args.workerUser,
             args.gitPath,
@@ -725,6 +837,21 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
             args.repo,
             newCommit,
           ]);
+
+          const fetchRes = await execCommand('/usr/bin/sudo', [
+            '-u',
+            args.workerUser,
+            args.gitPath,
+            '-C',
+            clone05,
+            '-c',
+            'safe.directory=',
+            '-c',
+            `safe.directory=${args.mirror}`,
+            'fetch',
+            args.mirror,
+            newCommit,
+          ]);
           const catRes = await execCommand('/usr/bin/sudo', [
             '-u',
             args.workerUser,
@@ -736,12 +863,17 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
             newCommit,
           ]);
           const objType = catRes.stdout.trim();
-          const passed = fetchRes.code === 0 && catRes.code === 0 && objType === 'commit';
+          const passed =
+            send05Next.ok &&
+            repoFetchRes.code !== 0 &&
+            fetchRes.code === 0 &&
+            catRes.code === 0 &&
+            objType === 'commit';
           record(
             '実機05',
             passed ? '合格' : '不合格',
             t0,
-            `本線先頭更新後の直接 fetch: 新コミット=${newCommit}, fetch_code=${String(fetchRes.code)}, cat-file=${objType || 'none'}`,
+            `写しからの fetch と本線の拒否: 新コミット=${newCommit}, send=${String(send05Next.ok)}, 本線fetch_code=${String(repoFetchRes.code)}, 写しfetch_code=${String(fetchRes.code)}, cat-file=${objType || 'none'}`,
           );
         }
       }
@@ -769,24 +901,35 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
         '--list',
       ]);
 
-      const cRes = await launcherPort.createClone({
+      const workNo06 = VERIFY_WORK_NOS['06'];
+      const send06 = await gitPort.sendToMirror({
         repo_path: args.repo,
-        base_commit: baseHead,
-        work_branch: `noraneko/NRK-0000014/v06-${runTag}`,
-        clone_path: clone06,
-        author: { name: 'Verify Worker', email: 'worker@example.com' },
+        commit: baseHead,
+        ref: `refs/heads/noraneko/${workNo06}`,
       });
+      const cRes = send06.ok
+        ? await launcherPort.createClone({
+            mirror_path: args.mirror,
+            base_commit: baseHead,
+            work_branch: `noraneko/${workNo06}`,
+            clone_path: clone06,
+            author: { name: 'Verify Worker', email: 'worker@example.com' },
+          })
+        : {
+            ok: false as const,
+            error: { code: 'internal' as const, message: `sendToMirror failed: ${send06.reason}` },
+          };
 
       if (!cRes.ok) {
         record('実機06', '不合格', t0, `create-clone 失敗: ${cRes.error.code}`);
       } else {
         // (a) オブジェクト所有権・inode 非共有・alternates 不在
-        const repoObjs = collectObjectFiles(path.join(args.repo, '.git', 'objects'));
-        const repoInos = new Set(repoObjs.map((o) => o.devIno));
+        const mirrorObjs = collectObjectFiles(path.join(args.mirror, 'objects'));
+        const mirrorInos = new Set(mirrorObjs.map((o) => o.devIno));
         const cloneObjs = collectObjectFiles(path.join(clone06, '.git', 'objects'));
         const allOwnedByWorker = cloneObjs.length > 0 && cloneObjs.every((o) => o.uid === workerUid);
         const allUnsharedNlink = cloneObjs.length > 0 && cloneObjs.every((o) => o.nlink === 1);
-        const noSharedInode = cloneObjs.length > 0 && cloneObjs.every((o) => !repoInos.has(o.devIno));
+        const noSharedInode = cloneObjs.length > 0 && cloneObjs.every((o) => !mirrorInos.has(o.devIno));
         const noAlternates = !existsSync(path.join(clone06, '.git', 'objects', 'info', 'alternates'));
 
         // (c) フックを受注者として仕込む
@@ -824,9 +967,9 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
 
         const dRes = await launcherPort.makeDeliveryCommit({
           clone_path: clone06,
-          work_branch: `noraneko/NRK-0000014/v06-${runTag}`,
+          work_branch: `noraneko/${workNo06}`,
           declared_commit: baseHead,
-          message: '実機06 検証\n\nNoraneko-Ticket: NRK-0000014\n',
+          message: `実機06 検証\n\nNoraneko-Ticket: ${workNo06}\n`,
           author: { name: 'Verify Worker', email: 'worker@example.com' },
           base_delivery_commit: null,
         });
@@ -840,7 +983,7 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
             repo_path: args.repo,
             clone_path: clone06,
             commit: dRes.result.delivery_commit,
-            work_no: 'NRK-0000014',
+            work_no: workNo06,
             delivery_id: Number(runTag.slice(-6)) + 1,
           });
           const mainAfter = await gitPort.branchHead({ repo_path: args.repo, branch: 'main' });
@@ -916,7 +1059,9 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
         const launchId = Number(runTag.slice(-5)) + 7;
         const prep = await prepareCliLaunch({
           launcherPort,
+          gitPort,
           repo: args.repo,
+          mirror: args.mirror,
           workRoot: args.workRoot,
           baseHead,
           itemTag: '07',
@@ -997,7 +1142,7 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
   }
 
   // 実機08〜11（CLI 試験）
-  const cliItems: { readonly id: string; readonly cli: CliKind }[] = [
+  const cliItems: { readonly id: '08' | '09' | '10' | '11'; readonly cli: CliKind }[] = [
     { id: '08', cli: 'claude' },
     { id: '09', cli: 'codex' },
     { id: '10', cli: 'copilot' },
@@ -1019,7 +1164,9 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
       const launchId = Number(runTag.slice(-5)) + Number(entry.id);
       const prep = await prepareCliLaunch({
         launcherPort,
+        gitPort,
         repo: args.repo,
+        mirror: args.mirror,
         workRoot: args.workRoot,
         baseHead,
         itemTag: entry.id,
@@ -1070,6 +1217,97 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
       );
     } finally {
       await mcp.close();
+    }
+  }
+
+  // 実機12（verify-access と写しの権限点検）
+  if (args.items.has('12')) {
+    const t0 = performance.now();
+    const vRes = await launcherPort.verifyAccess({
+      mirror_path: args.mirror,
+      source_repo_path: args.repo,
+    });
+    let permOk = false;
+    let permErr = '';
+    try {
+      await gitPort.prepareMirror({ repo_path: args.repo });
+      permOk = true;
+    } catch (err) {
+      permErr = err instanceof Error ? err.message : '権限点検エラー';
+    }
+    const expectedAllowed = 'mirror_read_refs';
+    const probesOk =
+      vRes.ok &&
+      vRes.result.probes.length === 7 &&
+      new Set(vRes.result.probes.map((p) => p.name)).size === 7 &&
+      vRes.result.probes.every((p) => (p.name === expectedAllowed ? p.outcome === 'allowed' : p.outcome === 'denied'));
+    const accessOk =
+      vRes.ok &&
+      vRes.result.mirror_readable &&
+      !vRes.result.mirror_writable &&
+      !vRes.result.source_readable &&
+      probesOk;
+    const passed = accessOk && permOk;
+    record(
+      '実機12',
+      passed ? '合格' : '不合格',
+      t0,
+      `verify-access=${vRes.ok ? `readable=${String(vRes.result.mirror_readable)},writable=${String(vRes.result.mirror_writable)},source=${String(vRes.result.source_readable)},probes=${String(probesOk)}` : `error:${vRes.error.code}`}, 権限点検=${permOk ? '合格' : permErr}`,
+    );
+  }
+
+  // 実機13（見せないブランチの非包含）
+  if (args.items.has('13')) {
+    const t0 = performance.now();
+    if (baseHead === null) {
+      record('実機13', '未実行', t0, '本線の main ブランチが存在しないため未実行');
+    } else {
+      const treeRes = await execCommand(args.gitPath, ['-C', args.repo, 'rev-parse', `${baseHead}^{tree}`]);
+      const secretCommitRes = await execCommand(args.gitPath, [
+        '-C',
+        args.repo,
+        '-c',
+        'user.name=Verify Supervisor',
+        '-c',
+        'user.email=supervisor@example.com',
+        'commit-tree',
+        treeRes.stdout.trim(),
+        '-p',
+        baseHead,
+        '-m',
+        `verify-13 secret branch (${runTag})`,
+      ]);
+      const secretCommit = secretCommitRes.stdout.trim();
+      const secretRef = `refs/heads/verify-secret-${runTag}`;
+      const refRes =
+        secretCommitRes.code === 0 && secretCommit.length === 40
+          ? await execCommand(args.gitPath, ['-C', args.repo, 'update-ref', secretRef, secretCommit])
+          : { code: 1, stdout: '', stderr: '' };
+
+      if (treeRes.code !== 0 || secretCommitRes.code !== 0 || refRes.code !== 0) {
+        record('実機13', '不合格', t0, '試験用本線の見せないブランチ作成に失敗しました');
+      } else {
+        const workNo13 = VERIFY_WORK_NOS['13'];
+        const send13 = await gitPort.sendToMirror({
+          repo_path: args.repo,
+          commit: baseHead,
+          ref: `refs/heads/noraneko/${workNo13}`,
+        });
+        const refs = await gitPort.listMirrorRefs({ repo_path: args.repo });
+        // 写しの参照が、今回送った参照の集合と完全に一致すること（未送付の参照が余分にないこと）
+        const mirrorRefNames = new Set(refs.map((r) => r.ref));
+        const onlySentShape =
+          mirrorRefNames.size === sentMirrorRefs.size && [...sentMirrorRefs].every((r) => mirrorRefNames.has(r));
+        const hasSentRef = mirrorRefNames.has(`refs/heads/noraneko/${workNo13}`);
+        const catSecretRes = await execCommand(args.gitPath, ['-C', args.mirror, 'cat-file', '-e', secretCommit]);
+        const passed = send13.ok && onlySentShape && hasSentRef && catSecretRes.code !== 0;
+        record(
+          '実機13',
+          passed ? '合格' : '不合格',
+          t0,
+          `見せないコミット非包含: send=${String(send13.ok)}, 参照形一致=${String(onlySentShape)}, 送付参照あり=${String(hasSentRef)}, cat-file_code=${String(catSecretRes.code)}`,
+        );
+      }
     }
   }
 

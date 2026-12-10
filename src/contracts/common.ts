@@ -79,6 +79,7 @@ export const HubConfigProject = z
   .object({
     name: z.string().min(1),
     repo_path: z.string().min(1),
+    mirror_path: z.string().min(1),
     default_base_branch: z.string().min(1),
     supervisor_git: z
       .object({
