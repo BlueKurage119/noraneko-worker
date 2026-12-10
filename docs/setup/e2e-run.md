@@ -34,12 +34,12 @@ export NRK_WORKER="noraneko-worker"
 export NRK_INSTALL_DIR="/opt/noraneko-launcher"
 export NRK_LAUNCHER="${NRK_INSTALL_DIR}/launcher-wrapper"
 export NRK_WORK_ROOT="/opt/noraneko-work"
-export NRK_TEST_REPO="/opt/noraneko-test-repo-e2e"
+export NRK_TEST_REPO="/opt/noraneko-test-repo-e2e2"
 export NRK_NODE="$(command -v node)"
 export NRK_NODE_REAL="$("$NRK_NODE" -e 'process.stdout.write(require("node:fs").realpathSync(process.execPath))')"
 export NRK_GIT="$(command -v git)"
 export NRK_COPILOT_MODEL="NRKAZClaudeWorkers/claude-opus-5-5"
-export NORANEKO_HOME_DIR="/opt/noraneko-hub-e2e"
+export NORANEKO_HOME_DIR="/opt/noraneko-hub-e2e2"
 ```
 
 - `NRK_NODE_REAL` は起動係の `check_executables` と `hub-config.json` の検査 `argv[0]` で完全一致させるため、`realpath` 済みの同じ値を用いる。
@@ -126,7 +126,7 @@ sudo "$NRK_NODE" -e 'const fs=require("node:fs");const [f,model,node,repo]=proce
 
 #### 作業の根の残りの片付け
 
-実機10 の後に、作業の根の残りを片付ける。作業の根には、Issue 3 の実機01〜11 と、いま流した実機10 の残りがある。`clones/` の下はハブが `clones/<6桁の作業番号>/…`、確認スクリプトが `clones/verify-…` を使うので名前はぶつからない。`checks/` の下は、確認スクリプトが検査の操作を使わないので残りはない見込みである。`launches/` の下は、確認スクリプトの起動 ID とハブの起動 ID（新しい台帳では1から）が同じ番号になりうる。残ったファイルがあるとハブの書出しが止まるため、通しの前に監督が残りを確かめて片付ける。`launches/` と `checks/` は 0700 なので、中を見るのも受注者として行う（パスワードを求められる）。
+実機10 の後に、作業の根の残りを片付ける。作業の根には、Issue 3 の実機01〜11 と、いま流した実機10 の残りがある。`clones/` の下はハブが `clones/<作業番号>/<枠>`（例：`clones/NRK-0000013/1`）、確認スクリプトが `clones/verify-…` を使うので名前はぶつからない。`checks/` の下は、確認スクリプトが検査の操作を使わないので残りはない見込みである。`launches/` の下は、確認スクリプトの起動 ID とハブの起動 ID（新しい台帳では1から）が同じ番号になりうる。残ったファイルがあるとハブの書出しが止まるため、通しの前に監督が残りを確かめて片付ける。`launches/` と `checks/` は 0700 なので、中を見るのも受注者として行う（パスワードを求められる）。
 
 ```sh
 sudo -u "$NRK_WORKER" ls -la "${NRK_WORK_ROOT}/launches" "${NRK_WORK_ROOT}/checks"
@@ -144,7 +144,7 @@ sudo -u "$NRK_WORKER" find "${NRK_WORK_ROOT}/checks" -mindepth 1 -depth -delete
 find "${NRK_WORK_ROOT}/clones" -maxdepth 1 -name 'verify-*' -exec sudo rm -rf {} +
 ```
 
-ハブが止まっていること（4.2 の `lsof` で待受けが無いこと）を確かめてから行う。最初のコマンドの表示が、確認スクリプトの残り（数字の名前のフォルダーと、その中の接続設定）だけであることを確かめてから、続く3行を実行する。ほかに見覚えのないものがあれば、消さずに統括へ知らせる。通しをやり直すときに新しいハブ領域（新しい台帳）を使う場合は、作業番号が `000001` から振り直されるので、前回の通しが残した `clones/<6桁の作業番号>` も、4.2 の5.で終了を確かめたうえで片付けてから始める。
+ハブが止まっていること（4.2 の `lsof` で待受けが無いこと）を確かめてから行う。最初のコマンドの表示が、確認スクリプトの残り（数字の名前のフォルダーと、その中の接続設定）だけであることを確かめてから、続く3行を実行する。ほかに見覚えのないものがあれば、消さずに統括へ知らせる。通しをやり直すときに新しいハブ領域（新しい台帳）を使う場合は、作業番号が最初の番号（`NRK-0000013`。`NRK-` に6桁の通番と1桁の検査数字）から振り直されるので、前回の通しが残した `clones/<作業番号>` も、4.2 の5.で終了を確かめたうえで片付けてから始める。
 
 ### 2.4 設定ファイルと統括 MCP 設定の作成
 
@@ -181,9 +181,10 @@ chmod 0600 "${NORANEKO_HOME_DIR}/orchestrator-mcp.json"
 NORANEKO_HOME_DIR="$NORANEKO_HOME_DIR" "$NRK_NODE" src/hub/main.ts
 ```
 
-監督用の別端末で、シェルの展開トレースを止めてから統括の Claude Code セッションを起動する（1 行ずつ実行）。
+監督用の別端末で、1.1 節の変数を設定し直したうえで、試験用本線のフォルダーへ移り、シェルの展開トレースを止めてから統括の Claude Code セッションを起動する（1 行ずつ実行）。統括は、納品された設計書を本線で `git show` を使って読む。統括は監督の OS ユーザーで動くので、本線を書き換えられてしまう。書き換えないことは、3.2 節の指示文で頼む（運用で抑える）。
 
 ```sh
+cd "$NRK_TEST_REPO"
 set +x
 NRK_ORCHESTRATOR_TOKEN="$(cat "${NORANEKO_HOME_DIR}/orchestrator-token")" claude --mcp-config "${NORANEKO_HOME_DIR}/orchestrator-mcp.json" --strict-mcp-config
 ```
@@ -195,20 +196,22 @@ NRK_ORCHESTRATOR_TOKEN="$(cat "${NORANEKO_HOME_DIR}/orchestrator-token")" claude
 統括セッションへ、次の指示文をそのまま貼って始める（秘密は含まない。モデル名は 1.1 の `NRK_COPILOT_MODEL` と同じ値）。
 
 ```text
-あなたは「のらねこ建設」の統括担当です。MCP サーバー hub（のらねこハブ）の道具だけを使って、プロジェクト e2e-demo のチケットを1件、通常ルートで完了まで進めます。日本語で書きます。
+あなたは「のらねこ建設」の統括担当です。MCP サーバー hub（のらねこハブ）の道具を使って、プロジェクト e2e-demo のチケットを1件、通常ルートで完了まで進めます。ハブの道具のほかに使ってよいのは、いまいるフォルダー（試験用本線）で設計書を読むための `git show <コミット>:<パス>` だけです。本線は読むだけにし、作業ツリー・ブランチ・設定を変えないこと（マージは監督が行う）。日本語で書きます。
 
 題材：試験用本線に src/hello.js を作り、引数の名前に「こんにちは、<名前>さん」と返す関数 greet をエクスポートする。受け入れ条件は (1) src/hello.js があり greet を名前つきでエクスポートする、(2) greet("のら") が「こんにちは、のらさん」を返す、(3) ほかのファイルを変えない。
 
 進め方：
 1. post_contract で起票する（上の題材と受け入れ条件を本文にする）。
-2. propose_roster で編成表を出す。設計は cli=codex・model=default・vendor=openai、製造は cli=agy・model=default・vendor=google、検収は cli=copilot・model=NRKAZClaudeWorkers/claude-opus-5-5・vendor=anthropic。
-3. 設計担当の納品を待ち、get_board で確かめてから submit_approval_request で設計承認を依頼する。判子は監督が画面で押すので、押されるまで待つ。
+2. propose_roster で編成表を出す。設計は cli=codex・model=default、製造は cli=agy・model=default、検収は cli=copilot・model=NRKAZClaudeWorkers/claude-opus-5-5。提供元（ベンダー）は入力しない。ハブがモデル表から決める。
+3. 設計担当の納品を待ち、get_board で確かめる。納品の投稿にある設計書のパスとハブの納品コミットを、そのまま design_doc_path と design_commit に使う。`git show <納品コミット>:<パス>` で設計書を読んでから、key_points・open_questions・deferred_points を書き、submit_approval_request で設計承認を依頼する。判子は監督が画面で押すので、押されるまで待つ。
 4. 製造担当の納品と検査、検収担当の判定を get_board で見守る。検収が不合格なら、内容を確かめて decide_return で製造へ戻す。
 5. 検収が合格したら declare_mergeable を出し、監督にマージを頼んで止まる。マージは監督が手で行う。
 各段階で、何をしたか・次に何を待つかを短く報告し、監督の指示を待つ場面では止まること。チケットの作業番号は、起票の結果から必ず報告すること。
 ```
 
 **統括への声かけ（大事）**：ハブは、担当の納品・検査・判定を統括のセッションへ通知しない。統括の Claude Code は対話セッションなので、監督が話しかけるまで動かない。判子の画面か掲示板に納品・判定が出たら、監督が統括のセッションへ「get_board で確かめて、次へ進めて」と声をかける。所要の目安は、設計（Codex）の起動から納品まで約40秒（初回の通しの実測）。数分たっても画面に何も出ないときは、まず統括に get_board を頼んで状態を確かめる。
+
+担当が引き受ける（`claim_contract`）たびに、掲示板に「製造中から製造中へ遷移しました（遷移 No.29）」のような投稿が出る。これは遷移表どおりの引受けの記録で、再送や異常ではない。
 
 納品・判定が済んだ起動は、台帳の `launches` で `revoke_reason=delivered`（判定なら `verdict`）、`end_reason=killed`、`exit_code` が0以外（例：1）と記録される。これは仕様どおりである。ハブは納品・判定を受け付けると起動識別子を失効させ、その CLI のプロセスグループを終了させる（`src/hub/jobs.ts` の `killLaunch`）。終了させられた CLI の終了コードが残るだけで、失敗ではない。失敗かどうかは `revoke_reason` と掲示板の納品の投稿で見る。
 
