@@ -1,17 +1,21 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { CheckItemView, CheckRunView, RosterSlotView, RosterView } from '../contracts/common.ts';
-import { type Role, stateLabel } from '../contracts/domain.ts';
+import type { CheckItemView, CheckRunView, Commit, RosterSlotView, RosterView } from '../contracts/common.ts';
+import { type Phase, type Role, stateLabel } from '../contracts/domain.ts';
 import type { ExternalItem } from '../contracts/envelope.ts';
 import {
   ApprovalRequestRow,
   AssigneeRow,
   CheckItemRow,
   CheckRunRow,
+  DeliveryReportJson,
+  DeliveryRow,
+  FindingsJson,
   LedgerTransitionRow,
   OpenQuestionOptionsJson,
   OpenQuestionRow,
   PostRow,
   ProjectRow,
+  RefsJson,
   TicketRow,
   ToJson,
 } from '../contracts/ledger-schema.ts';
@@ -147,6 +151,96 @@ function selectPagedPosts(
   return { rows: page, nextAfterPostId };
 }
 
+interface PostJoin {
+  phase?: Phase;
+  delivery_commit: Commit;
+  verdict?: 'pass' | 'fail';
+  proposed_return?: 'building' | 'designing';
+  findings?: FindingsJson;
+  verification_done?: string[];
+  not_verified?: string[];
+}
+
+// 納品・判定の投稿を、確定した納品行へ結び付ける（投稿ID → 結合内容）。
+// 結び付けられない・候補が一意でない投稿は結果に含めない。
+function buildPostJoins(db: DatabaseSync, ticketId: number): Map<number, PostJoin> {
+  const joins = new Map<number, PostJoin>();
+  const posts = db
+    .prepare('SELECT * FROM posts WHERE ticket_id = ? ORDER BY id ASC')
+    .all(ticketId)
+    .map((r) => PostRow.parse(r));
+  const deliveries = db
+    .prepare('SELECT * FROM deliveries WHERE ticket_id = ? ORDER BY id ASC')
+    .all(ticketId)
+    .map((r) => DeliveryRow.parse(r));
+
+  // 納品：author_ref の ID が同じチケットの deliverable 行の id と一致するものに限る
+  for (const post of posts) {
+    if (post.kind !== 'delivery' || post.author_kind !== 'hub') {
+      continue;
+    }
+    const m = /^delivery:([1-9]\d*)$/.exec(post.author_ref);
+    if (m === null || m[1] === undefined) {
+      continue;
+    }
+    const id = Number(m[1]);
+    const row = deliveries.find((d) => d.id === id && d.kind === 'deliverable');
+    if (row === undefined || row.delivery_commit === null || row.report_json === null) {
+      continue;
+    }
+    const report = DeliveryReportJson.parse(JSON.parse(row.report_json));
+    joins.set(post.id, {
+      phase: row.phase,
+      delivery_commit: row.delivery_commit,
+      verification_done: report.verification_done,
+      not_verified: report.not_verified,
+    });
+  }
+
+  // 判定：投稿側の候補と行側の候補が、互いに1件だけ対応するときに限る
+  const verdictPosts = posts.filter(isVerdictCandidatePost);
+  const verdictRows = deliveries.filter((d) => d.kind === 'verdict' && d.delivery_commit !== null);
+  const matches = (post: PostRow, row: DeliveryRow): boolean =>
+    post.ticket_id === row.ticket_id &&
+    post.author_ref === String(row.assignee_id) &&
+    post.at === row.at &&
+    refCommitOf(post) === row.delivery_commit;
+  for (const post of verdictPosts) {
+    const rowsMatched = verdictRows.filter((row) => matches(post, row));
+    const row = rowsMatched[0];
+    if (rowsMatched.length !== 1 || row === undefined || row.delivery_commit === null || row.verdict === null) {
+      continue;
+    }
+    if (verdictPosts.filter((other) => matches(other, row)).length !== 1) {
+      continue;
+    }
+    joins.set(post.id, {
+      delivery_commit: row.delivery_commit,
+      verdict: row.verdict,
+      ...(row.proposed_return !== null ? { proposed_return: row.proposed_return } : {}),
+      ...(row.findings_json !== null ? { findings: FindingsJson.parse(JSON.parse(row.findings_json)) } : {}),
+    });
+  }
+  return joins;
+}
+
+function refCommitOf(post: PostRow): Commit | undefined {
+  const refs = RefsJson.parse(JSON.parse(post.refs_json));
+  const only = refs[0];
+  if (refs.length !== 1 || only === undefined || only.path !== undefined) {
+    return undefined;
+  }
+  return only.commit;
+}
+
+function isVerdictCandidatePost(post: PostRow): boolean {
+  if (post.kind !== 'verdict' || post.author_kind !== 'assignee' || !/^[1-9]\d*$/.test(post.author_ref)) {
+    return false;
+  }
+  const to = ToJson.parse(JSON.parse(post.to_json));
+  return to.length === 1 && to[0] === 'orchestrator' && refCommitOf(post) !== undefined;
+}
+
 export function projectBoardTickets(
   db: DatabaseSync,
   projectName?: string,
@@ -196,6 +290,9 @@ export function projectBoardThreadOrQueue(
   const checks = buildCheckRunViews(db, ticket.id);
   const { rows: postRows, nextAfterPostId } = selectPagedPosts(db, ticket.id, afterPostId, limit, filterRole);
 
+  // 納品・判定の結合は、宛先フィルタやページ切出し前の同一チケット全体で一意性を確かめる
+  const joins = buildPostJoins(db, ticket.id);
+
   const posts: BoardPostSummary[] = postRows.map((p) => {
     const extIdx = external.length;
     external.push({
@@ -211,6 +308,63 @@ export function projectBoardThreadOrQueue(
       at: p.at,
       external_index: extIdx,
     };
+  });
+
+  // ページ内の投稿順に、追加の外部項目（参照・指摘・確認済み・未確認）を後ろへ並べる
+  postRows.forEach((p, i) => {
+    const summary = posts[i];
+    if (summary === undefined) {
+      return;
+    }
+    const join = joins.get(p.id);
+    const refs = RefsJson.parse(JSON.parse(p.refs_json));
+    if (join !== undefined) {
+      if (join.phase !== undefined) {
+        summary.phase = join.phase;
+      }
+      summary.delivery_commit = join.delivery_commit;
+      if (join.verdict !== undefined) {
+        summary.verdict = join.verdict;
+      }
+      if (join.proposed_return !== undefined) {
+        summary.proposed_return = join.proposed_return;
+      }
+    }
+    if (refs.length > 0) {
+      summary.refs_external_index = external.length;
+      external.push({
+        author_kind: join !== undefined ? 'assignee' : p.author_kind,
+        source: `post:${p.id}:refs`,
+        untrusted_text: JSON.stringify(refs),
+      });
+    }
+    if (join === undefined) {
+      return;
+    }
+    if (join.findings !== undefined) {
+      summary.findings_external_index = external.length;
+      external.push({
+        author_kind: 'assignee',
+        source: `post:${p.id}:findings`,
+        untrusted_text: JSON.stringify(join.findings),
+      });
+    }
+    if (join.verification_done !== undefined) {
+      summary.verification_done_external_index = external.length;
+      external.push({
+        author_kind: 'assignee',
+        source: `post:${p.id}:verification_done`,
+        untrusted_text: JSON.stringify(join.verification_done),
+      });
+    }
+    if (join.not_verified !== undefined) {
+      summary.not_verified_external_index = external.length;
+      external.push({
+        author_kind: 'assignee',
+        source: `post:${p.id}:not_verified`,
+        untrusted_text: JSON.stringify(join.not_verified),
+      });
+    }
   });
 
   const hub: GetBoardHubOutput = {

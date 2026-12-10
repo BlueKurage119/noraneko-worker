@@ -60,6 +60,9 @@ function commonGitArgs(): string[] {
   ];
 }
 
+// 書込み系の Git 呼出し専用。ハブの umask 077 を変えず、その子プロセスだけ受注者が読める権限で作らせる
+const SHARED_WRITE_CONFIG_ARGS: readonly string[] = ['-c', 'core.sharedRepository=0644'];
+
 function runHubGit(
   gitPath: string,
   repoDir: string,
@@ -582,10 +585,20 @@ export function createHubGitPort(options: {
           cloneReal,
           `${req.commit}:${tmpRef}`,
         ],
-        ['-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always', '-c', 'safe.directory='],
+        [
+          ...SHARED_WRITE_CONFIG_ARGS,
+          '-c',
+          'protocol.allow=never',
+          '-c',
+          'protocol.file.allow=always',
+          '-c',
+          'safe.directory=',
+        ],
       );
       if (fetchRes.code !== 0) {
-        await runHubGit(gitPath, repoReal, ['update-ref', '-d', tmpRef], undefined, authorEnv).catch(() => undefined);
+        await runHubGit(gitPath, repoReal, ['update-ref', '-d', tmpRef], SHARED_WRITE_CONFIG_ARGS, authorEnv).catch(
+          () => undefined,
+        );
         return {
           ok: false,
           reason: 'fetch_failed',
@@ -621,7 +634,7 @@ export function createHubGitPort(options: {
           gitPath,
           repoReal,
           ['update-ref', '--no-deref', finalRef, req.commit, ZERO_OID],
-          undefined,
+          SHARED_WRITE_CONFIG_ARGS,
           authorEnv,
         );
         if (updateRes.code !== 0) {
@@ -638,7 +651,9 @@ export function createHubGitPort(options: {
 
         return toSuccessResult(shape);
       } finally {
-        await runHubGit(gitPath, repoReal, ['update-ref', '-d', tmpRef], undefined, authorEnv).catch(() => undefined);
+        await runHubGit(gitPath, repoReal, ['update-ref', '-d', tmpRef], SHARED_WRITE_CONFIG_ARGS, authorEnv).catch(
+          () => undefined,
+        );
       }
     },
 
@@ -701,7 +716,7 @@ export function createHubGitPort(options: {
         gitPath,
         repoReal,
         ['update-ref', '--no-deref', fullRef, req.new_commit, actualOld ?? ZERO_OID],
-        undefined,
+        SHARED_WRITE_CONFIG_ARGS,
         authorEnv,
       );
       if (updateRes.code !== 0) {

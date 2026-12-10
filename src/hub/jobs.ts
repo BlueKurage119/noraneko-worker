@@ -49,10 +49,17 @@ export interface LaunchReservation {
   triggerSeq: number;
 }
 
+const GET_BOARD_INSTRUCTION =
+  '盤面を読むときは get_board を scope=thread か scope=my_queue で呼び、work_no と project は渡さないでください。';
+
 const PHASE_TASK_INSTRUCTIONS: Record<Phase, string> = {
-  design: '設計担当として仕様と設計書を作成し、submit_deliverable で納品してください。',
-  build: '製造担当として設計書に基づき実装・テストを行い、submit_deliverable で納品してください。',
-  accept: '検収担当として成果物と検査結果を検証し、submit_verdict で判定してください。',
+  design: `設計担当として仕様と設計書を作成し、submit_deliverable で納品してください。${GET_BOARD_INSTRUCTION}`,
+  build: `製造担当として設計書に基づき実装・テストを行い、submit_deliverable で納品してください。${GET_BOARD_INSTRUCTION}`,
+  accept:
+    '検収担当として成果物と検査結果を検証し、submit_verdict で判定してください。' +
+    GET_BOARD_INSTRUCTION +
+    'submit_verdict は idempotency_key と verdict が共通で必須です。' +
+    'pass では target_commit と summary、fail では findings（title と detail を持つ1件以上の配列）と proposed_return（building か designing）を渡し、他方の項目は入れないでください。',
 };
 
 export interface JobsDeps {
@@ -887,6 +894,7 @@ export class JobCoordinator {
     });
     if (!createRes.ok || createRes.result.head !== startCommit) {
       const now = this.deps.now();
+      const condition = !createRes.ok ? `create_clone_${createRes.error.code}` : 'clone_head_mismatch';
       withImmediateTransaction(this.deps.db, () => {
         recordOperationLog(this.deps.db, {
           at: now,
@@ -897,8 +905,19 @@ export class JobCoordinator {
           result: 'rejected',
           rejectCategory: 'transient',
           detail: {
-            condition: !createRes.ok ? `create_clone_${createRes.error.code}` : 'clone_head_mismatch',
+            condition,
           },
+        });
+        // 外部エラーの生文は入れず、操作記録上の失敗条件だけを知らせる
+        insertPost(this.deps.db, {
+          ticketId: ticket.id,
+          kind: 'notice',
+          authorKind: 'hub',
+          authorRef: 'hub',
+          to: ['orchestrator', 'supervisor'],
+          summary: `作業クローンの作成に失敗したため、枠 ${slotId} の起動を行いませんでした（${condition}）`,
+          refs: [],
+          at: now,
         });
       });
       return null;
