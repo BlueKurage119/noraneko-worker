@@ -17,11 +17,13 @@ import {
   type SubmitApprovalRequestInput,
   type SubmitDeliverableInput,
   type SubmitVerdictInput,
+  type WaitForEventInput,
 } from '../contracts/mcp-tools.ts';
 import { type AuthenticatedCaller, isRoleAllowed, type LaunchCaller } from './auth.ts';
 import { computeIdempotencyDigest } from './chain.ts';
 import { lookupIdempotencyForRevoked, recordOperationLog } from './ledger.ts';
 import {
+  answerOnlyRejection,
   handleClaimContract,
   handleDecideReturn,
   handleDeclareMergeable,
@@ -33,6 +35,8 @@ import {
   handleSubmitApprovalRequest,
   handleSubmitDeliverable,
   handleSubmitVerdict,
+  handleWaitForEvent,
+  isAnswerOnlyLaunch,
   makeRejectedEnvelope,
   type OperationContext,
 } from './operations.ts';
@@ -81,8 +85,10 @@ export function createHubMcpServer(ctx: OperationContext, resolveCaller: () => A
       });
     }
 
+    // 回答のためだけの起動には、get_board と post_message だけを見せる（2.5.4）
     const visibleTools = mcpTools
       .filter((t) => isRoleAllowed(t.roles, caller.role))
+      .filter((t) => !isAnswerOnlyLaunch(caller) || t.name === 'get_board' || t.name === 'post_message')
       .map((t) => ({
         name: t.name,
         description: t.name,
@@ -109,6 +115,13 @@ export function createHubMcpServer(ctx: OperationContext, resolveCaller: () => A
         'role_forbidden',
         `役割 ${caller.role} は ${toolName} を呼び出せません`,
       );
+      logEarlyReject(ctx, caller, toolName, env);
+      return toMcpToolResult(env, toolDef.hubOutput);
+    }
+
+    // 1b. 回答のためだけの起動は、get_board と post_message 以外を拒否する（2.5.4）
+    if (isAnswerOnlyLaunch(caller) && toolName !== 'get_board' && toolName !== 'post_message') {
+      const env = answerOnlyRejection<unknown>(toolName);
       logEarlyReject(ctx, caller, toolName, env);
       return toMcpToolResult(env, toolDef.hubOutput);
     }
@@ -248,6 +261,9 @@ export function createHubMcpServer(ctx: OperationContext, resolveCaller: () => A
         break;
       case 'declare_mergeable':
         env = await handleDeclareMergeable(ctx, caller, validatedInput as DeclareMergeableInput);
+        break;
+      case 'wait_for_event':
+        env = await handleWaitForEvent(ctx, caller, validatedInput as WaitForEventInput);
         break;
       default:
         throw new McpError(ErrorCode.InvalidParams, `未知のツールです: ${toolName}`);

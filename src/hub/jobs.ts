@@ -1,7 +1,7 @@
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Commit, HubConfig, HubConfigProject, IsoTime, WorkNo } from '../contracts/common.ts';
-import type { CliKind, Phase } from '../contracts/domain.ts';
+import { type CliKind, type Phase, phaseLabel } from '../contracts/domain.ts';
 import type { ExternalItem } from '../contracts/envelope.ts';
 import type { LaunchFrame } from '../contracts/launcher.ts';
 import {
@@ -18,9 +18,23 @@ import { runChecksAndSaveLogs } from '../hubgit/index.ts';
 import { generateTokenPair, type RandomBytesFn } from './auth.ts';
 import { buildCheckRunViews } from './board.ts';
 import { sha256Hex } from './chain.ts';
+import type { HubEvents } from './events.ts';
+import { insertSupervisorNotice } from './events.ts';
 import { recordOperationLog, withImmediateTransaction } from './ledger.ts';
 import { getLatestRosterWithSlots, isRosterApprovalValid } from './roster.ts';
 import { applyTransition, insertPost } from './state-machine.ts';
+import {
+  buildWakeReservation,
+  closeWakeRequests,
+  findTenureAssignee,
+  isTicketWorkable,
+  listPendingWakes,
+  PHASE_STATES,
+  slotHasOpenLaunch,
+  slotMaxGeneration,
+  slotOwesDeliverable,
+  unansweredQuestionsOfAssignee,
+} from './wake.ts';
 
 export interface WorkerRuntime {
   readonly home: string;
@@ -47,6 +61,10 @@ export interface LaunchReservation {
   slotId: number;
   expectedMaxGen: number;
   triggerSeq: number;
+  // 起動の種別。省略時は work（状態遷移による起動はすべて work。2.5.1）
+  purpose?: 'work' | 'answer';
+  // この予約が起こす wake_requests の行。省略時は空（状態遷移による予約）
+  wakeRequestIds?: readonly number[];
 }
 
 const GET_BOARD_INSTRUCTION =
@@ -73,6 +91,17 @@ export interface JobsDeps {
   hubHomeDir: string;
   minAcceptTicketWorkSeq: number;
   isAccepting: () => boolean;
+  events: HubEvents;
+}
+
+// 回答のためだけの起動の指示（2.5.3）
+const ANSWER_TASK_INSTRUCTION =
+  'あなたは、このチケットの在任中の担当です。納品は済んでいるか、まだ番が来ていません。盤面の質問に答えるためだけに起動されました。`get_board` を `scope=thread` で呼んで、`hub.questions` の投稿と、その前後を読み、作業クローンと `hub.deliveries` のコミットを読んで、`post_message` で種類 `answer`、`reply_to_post_id` に質問の `post_id` を入れて回答を投稿し、終了してください。納品・判定・コミットはしないでください。この起動では、`get_board` と、種類 `answer` の `post_message` だけを使えます。';
+
+interface LaunchRunState {
+  launched: boolean;
+  parked: boolean;
+  reason: string;
 }
 
 export class JobCoordinator {
@@ -155,7 +184,7 @@ export class JobCoordinator {
       if (this.launchQueue.length > 0) {
         const next = this.launchQueue.shift();
         if (next !== undefined) {
-          this.queuedKeys.delete(`${next.ticketId}:${next.slotId}`);
+          this.queuedKeys.delete(this.reservationKey(next));
           await this.processLaunchReservation(next);
         }
       }
@@ -199,12 +228,18 @@ export class JobCoordinator {
     }
   }
 
+  // 待ち行列の重複判定の鍵。起こす仕事（wake）の予約は、同じ枠の遷移による予約と別に積む
+  private reservationKey(r: LaunchReservation): string {
+    const wake = r.wakeRequestIds ?? [];
+    return wake.length > 0 ? `${r.ticketId}:${r.slotId}:w${wake.join(',')}` : `${r.ticketId}:${r.slotId}`;
+  }
+
   // 起動予約を積む（§7.1.1）
   scheduleLaunch(reservation: LaunchReservation, autoStart = true): void {
     if (this.stopped || !this.deps.isAccepting()) {
       return;
     }
-    const key = `${reservation.ticketId}:${reservation.slotId}`;
+    const key = this.reservationKey(reservation);
     if (this.queuedKeys.has(key)) {
       return;
     }
@@ -215,10 +250,12 @@ export class JobCoordinator {
       const task = (async () => {
         // 同一 tick の後続処理を先に通すためマイクロタスクを1つ挟む
         await Promise.resolve();
-        const item = this.launchQueue.shift();
-        if (item !== undefined) {
-          this.queuedKeys.delete(`${item.ticketId}:${item.slotId}`);
-          await this.processLaunchReservation(item);
+        // 積んだ予約そのものを取り出す（ほかの予約が先に取り出されていれば何もしない）
+        const idx = this.launchQueue.indexOf(reservation);
+        if (idx >= 0) {
+          this.launchQueue.splice(idx, 1);
+          this.queuedKeys.delete(key);
+          await this.processLaunchReservation(reservation);
         }
       })();
       this.trackTask(task);
@@ -289,7 +326,7 @@ export class JobCoordinator {
 
     // killed または already_gone の場合、起動がまだ終了通知を返していなければ end_reason を記録する
     const now = this.deps.now();
-    withImmediateTransaction(this.deps.db, () => {
+    this.finalizeLaunchRecord(launchId, () => {
       const current = LaunchRow.parse(this.deps.db.prepare('SELECT * FROM launches WHERE id = ?').get(launchId));
       const endReason = reason === 'timeout' ? 'timeout' : 'killed';
       if (current.ended_at === null) {
@@ -529,9 +566,43 @@ export class JobCoordinator {
     });
   }
 
-  // 起動予約の実行（§7.1）
+  // 起動予約の実行（§7.1）。起こす仕事（wake）の予約は、起動に至らなかったとき、行を superseded にする
   private async processLaunchReservation(res: LaunchReservation): Promise<void> {
+    const state: LaunchRunState = { launched: false, parked: false, reason: 'launch_aborted' };
+    try {
+      await this.processLaunchReservationBody(res, state);
+    } finally {
+      const ids = res.wakeRequestIds ?? [];
+      if (ids.length > 0 && !state.launched && !state.parked) {
+        try {
+          withImmediateTransaction(this.deps.db, () => {
+            closeWakeRequests(this.deps.db, ids, 'superseded', this.deps.now(), state.reason);
+          });
+        } catch {
+          // 台帳が閉じられた後などは、起動し直しの記録を諦める
+        }
+      }
+    }
+  }
+
+  // 枠に起動中のプロセスがある間は、起こす仕事を pending に戻して待たせる（終了のときに起動し直す。2.6.3）
+  private parkWakeReservation(res: LaunchReservation, state: LaunchRunState): void {
+    const ids = res.wakeRequestIds ?? [];
+    withImmediateTransaction(this.deps.db, () => {
+      const stmt = this.deps.db.prepare(
+        "UPDATE wake_requests SET status = 'pending' WHERE id = ? AND status = 'reserved'",
+      );
+      for (const id of ids) {
+        stmt.run(id);
+      }
+    });
+    state.parked = true;
+  }
+
+  private async processLaunchReservationBody(res: LaunchReservation, state: LaunchRunState): Promise<void> {
+    const isWake = (res.wakeRequestIds ?? []).length > 0;
     if (this.stopped || !this.deps.isAccepting()) {
+      state.reason = 'hub_stopping';
       return;
     }
     if (this.blockedSlots.has(res.slotId)) {
@@ -541,10 +612,18 @@ export class JobCoordinator {
       return;
     }
 
-    // 同じ枠の未終了起動があれば終了完了を待つ
-    const runningPromise = this.runningLaunchPromises.get(res.slotId);
-    if (runningPromise !== undefined) {
-      await runningPromise.catch(() => undefined);
+    if (isWake) {
+      // 起こす仕事は、起動中のプロセスを止めず、終了を待つ側に回す
+      if (slotHasOpenLaunch(this.deps.db, res.slotId)) {
+        this.parkWakeReservation(res, state);
+        return;
+      }
+    } else {
+      // 同じ枠の未終了起動があれば終了完了を待つ
+      const runningPromise = this.runningLaunchPromises.get(res.slotId);
+      if (runningPromise !== undefined) {
+        await runningPromise.catch(() => undefined);
+      }
     }
 
     while (!this.tryAcquireTicketLock(res.ticketId)) {
@@ -553,11 +632,22 @@ export class JobCoordinator {
     }
 
     try {
-      const precheck = this.verifyLaunchPreconditions(res);
-      if (precheck === null) {
+      if (isWake && slotHasOpenLaunch(this.deps.db, res.slotId)) {
+        this.parkWakeReservation(res, state);
         return;
       }
+      const check = this.checkLaunchPreconditions(res);
+      if (!check.ok) {
+        if (isWake) {
+          // 起こせなかった。監督へ知らせる（2.5.2）
+          state.reason = check.reason;
+          this.notifyWakeFailed(res, check.reason);
+        }
+        return;
+      }
+      const precheck = check;
       const { ticket, project, slot, roster } = precheck;
+      const purpose = res.purpose ?? 'work';
 
       // 未終了の旧起動行があれば終了させる
       const openPrev = this.deps.db
@@ -593,8 +683,8 @@ export class JobCoordinator {
         return;
       }
 
-      // クローン作成・D-2 再起動時新クローン（§7.1.3）
-      const nextGen = res.expectedMaxGen + 1;
+      // クローン作成・D-2 再起動時新クローン（§7.1.3）。世代は起動の直前の最大値から数える
+      const nextGen = precheck.maxGen + 1;
       const cloneResult = await this.ensureCloneForLaunch(ticket, project, slot.id, nextGen, startCommit, assignee);
       if (cloneResult === null) {
         return;
@@ -611,7 +701,7 @@ export class JobCoordinator {
         const currentTicket = TicketRow.parse(
           this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id),
         );
-        if (currentTicket.last_transition_seq !== res.triggerSeq) {
+        if (!isWake && currentTicket.last_transition_seq !== res.triggerSeq) {
           return null;
         }
         const maxLaunchRow = this.deps.db.prepare('SELECT COALESCE(MAX(id), 0) AS max_id FROM launches').get() as {
@@ -645,7 +735,14 @@ export class JobCoordinator {
       }
 
       // brief.json の作成と writeFile（§7.1.6）
-      const briefContent = this.buildBriefJson(ticket, slot.id, res.phase, startCommit);
+      const briefContent = this.buildBriefJson(
+        ticket,
+        slot.id,
+        res.phase,
+        startCommit,
+        purpose,
+        res.wakeRequestIds ?? [],
+      );
       const writeRes = await this.deps.launcher.writeFile({
         target: { kind: 'launch_dir', launch_id: launchId, rel_path: 'brief.json' },
         content: briefContent,
@@ -734,8 +831,8 @@ export class JobCoordinator {
 
       // 状態・枠・世代・遷移通番を再照合し、DT-07 へ INSERT
       const inserted = withImmediateTransaction(this.deps.db, () => {
-        const recheck = this.verifyLaunchPreconditions(res);
-        if (recheck === null || recheck.roster.id !== roster.id) {
+        const recheck = this.checkLaunchPreconditions(res);
+        if (!recheck.ok || recheck.roster.id !== roster.id || recheck.maxGen !== precheck.maxGen) {
           return false;
         }
         this.deps.db
@@ -743,8 +840,9 @@ export class JobCoordinator {
             `INSERT INTO launches (
               id, assignee_id, ticket_id, slot_id, generation, token_hash,
               os_user, cli, args_json, home, path_env, clone_id, start_commit,
-              pgid, pg_started_at, deadline_at, started_at, ended_at, end_reason, exit_code, revoked_at, revoke_reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, NULL, NULL, NULL, NULL)`,
+              pgid, pg_started_at, deadline_at, started_at, ended_at, end_reason, exit_code, revoked_at, revoke_reason,
+              purpose
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, NULL, NULL, NULL, NULL, ?)`,
           )
           .run(
             launchId,
@@ -762,12 +860,16 @@ export class JobCoordinator {
             startCommit,
             deadlineAt,
             startedAt,
+            purpose,
           );
+        // 起こす仕事は、起動記録の作成と同じトランザクションで launched にする（2.4.1）
+        closeWakeRequests(this.deps.db, res.wakeRequestIds ?? [], 'launched', startedAt, null, launchId);
         return true;
       });
       if (!inserted) {
         return;
       }
+      state.launched = true;
 
       // タイムアウト監視を設定
       const timer = setTimeout(() => {
@@ -798,39 +900,76 @@ export class JobCoordinator {
     }
   }
 
-  private verifyLaunchPreconditions(res: LaunchReservation) {
-    const rawTicket = this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(res.ticketId);
-    if (rawTicket === undefined) return null;
-    const ticket = TicketRow.parse(rawTicket);
-    if (ticket.work_seq <= this.deps.minAcceptTicketWorkSeq) return null;
-    if (ticket.last_transition_seq !== res.triggerSeq) return null;
+  // 起動の前の確かめ（2.5.2 の表）。通らなければ理由の符号を返す
+  private checkLaunchPreconditions(res: LaunchReservation):
+    | { ok: false; reason: string }
+    | {
+        ok: true;
+        ticket: TicketRow;
+        project: ProjectRow;
+        slot: NonNullable<ReturnType<typeof getLatestRosterWithSlots>>['slots'][number];
+        roster: NonNullable<ReturnType<typeof getLatestRosterWithSlots>>['roster'];
+        maxGen: number;
+      } {
+    const purpose = res.purpose ?? 'work';
+    const isWake = (res.wakeRequestIds ?? []).length > 0;
+    const fail = (reason: string) => ({ ok: false as const, reason });
 
-    const allowedStates: Record<Phase, readonly string[]> = {
-      design: ['opened', 'designing'],
-      build: ['building'],
-      accept: ['accepting'],
-    };
-    if (!allowedStates[res.phase].includes(ticket.state)) return null;
+    const rawTicket = this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(res.ticketId);
+    if (rawTicket === undefined) return fail('ticket_not_found');
+    const ticket = TicketRow.parse(rawTicket);
+    if (ticket.work_seq <= this.deps.minAcceptTicketWorkSeq) return fail('existing_ticket_frozen');
+    // 遷移の通番は、状態遷移による起動だけが確かめる
+    if (!isWake && ticket.last_transition_seq !== res.triggerSeq) return fail('transition_changed');
+
+    if (purpose === 'answer') {
+      if (!isTicketWorkable(ticket.state)) return fail('ticket_not_workable');
+    } else if (!PHASE_STATES[res.phase].includes(ticket.state)) {
+      return fail(isWake && !isTicketWorkable(ticket.state) ? 'ticket_not_workable' : 'state_mismatch');
+    }
 
     const latestRoster = getLatestRosterWithSlots(this.deps.db, ticket.id);
-    if (latestRoster === null || latestRoster.roster.version !== res.rosterVersion) return null;
-    if (latestRoster.roster.independence_ok !== 1) return null;
-    if (res.phase !== 'design' && !isRosterApprovalValid(this.deps.db, latestRoster.roster)) return null;
+    if (latestRoster === null || latestRoster.roster.version !== res.rosterVersion) return fail('roster_changed');
+    if (latestRoster.roster.independence_ok !== 1) return fail('independence_violation');
+    if (res.phase !== 'design' && !isRosterApprovalValid(this.deps.db, latestRoster.roster)) {
+      return fail('roster_unapproved');
+    }
 
     const slot = latestRoster.slots.find((s) => s.id === res.slotId && s.phase === res.phase);
-    if (slot === undefined) return null;
+    if (slot === undefined) return fail('slot_inactive');
 
-    const maxGenRow = this.deps.db
-      .prepare('SELECT COALESCE(MAX(generation), 0) AS max_gen FROM launches WHERE slot_id = ?')
-      .get(slot.id) as { max_gen: number };
-    if (maxGenRow.max_gen !== res.expectedMaxGen) return null;
+    if (isWake && findTenureAssignee(this.deps.db, slot.id) === null) return fail('no_tenure_assignee');
+
+    const maxGen = slotMaxGeneration(this.deps.db, slot.id);
+    if (!isWake && maxGen !== res.expectedMaxGen) {
+      // 増えた分の起動記録がすべて回答のためだけの起動なら、今の世代で予約し直す
+      const worker = this.deps.db
+        .prepare("SELECT COUNT(*) AS n FROM launches WHERE slot_id = ? AND generation > ? AND purpose != 'answer'")
+        .get(slot.id, res.expectedMaxGen) as { n: number };
+      if (maxGen < res.expectedMaxGen || worker.n > 0) return fail('generation_changed');
+    }
 
     const project = ProjectRow.parse(
       this.deps.db.prepare('SELECT * FROM projects WHERE id = ?').get(ticket.project_id),
     );
-    if (!this.deps.config.projects.some((p) => p.name === project.name)) return null;
+    if (!this.deps.config.projects.some((p) => p.name === project.name)) return fail('project_not_configured');
 
-    return { ticket, project, slot, roster: latestRoster.roster };
+    return { ok: true, ticket, project, slot, roster: latestRoster.roster, maxGen };
+  }
+
+  // 起こす仕事の起動の前の確かめが通らなかった。監督へ知らせる（2.5.2）
+  private notifyWakeFailed(res: LaunchReservation, reason: string): void {
+    try {
+      withImmediateTransaction(this.deps.db, () => {
+        insertSupervisorNotice(this.deps.db, {
+          ticketId: res.ticketId,
+          summary: `作業番号 ${res.workNo}：${phaseLabel[res.phase]}の担当を起こせませんでした（${reason}）`,
+          at: this.deps.now(),
+        });
+      });
+    } catch {
+      // 台帳が閉じられた後などは、通知を諦める
+    }
   }
 
   private ensureAssignee(
@@ -1134,7 +1273,14 @@ export class JobCoordinator {
     });
   }
 
-  private buildBriefJson(ticket: TicketRow, slotId: number, phase: Phase, startCommit: Commit): string {
+  private buildBriefJson(
+    ticket: TicketRow,
+    slotId: number,
+    phase: Phase,
+    startCommit: Commit,
+    purpose: 'work' | 'answer' = 'work',
+    wakeRequestIds: readonly number[] = [],
+  ): string {
     const checks =
       phase === 'accept'
         ? buildCheckRunViews(this.deps.db, ticket.id).filter((c) => c.target_commit === startCommit)
@@ -1151,22 +1297,66 @@ export class JobCoordinator {
         untrusted_text: ticket.acceptance_json,
       },
     ];
-    return JSON.stringify({
-      hub: {
-        work_no: ticket.work_no,
-        phase,
-        slot_id: slotId,
-        start_commit: startCommit,
-        task: PHASE_TASK_INSTRUCTIONS[phase],
-        checks,
-      },
-      external,
-    });
+
+    // 起こした元の投稿（質問・回答など）。要約は外部のデータの側にだけ入れる
+    const wakePosts: Array<{ post_id: number; thread_seq: number; cause: string }> = [];
+    for (const id of wakeRequestIds) {
+      const row = this.deps.db
+        .prepare(
+          `SELECT w.cause AS cause, p.id AS post_id, p.thread_seq AS thread_seq, p.author_kind AS author_kind, p.summary AS summary
+           FROM wake_requests w JOIN posts p ON p.id = w.post_id WHERE w.id = ?`,
+        )
+        .get(id) as
+        | {
+            cause: string;
+            post_id: number;
+            thread_seq: number;
+            author_kind: 'supervisor' | 'orchestrator' | 'assignee' | 'hub';
+            summary: string;
+          }
+        | undefined;
+      if (row === undefined) continue;
+      wakePosts.push({ post_id: row.post_id, thread_seq: row.thread_seq, cause: row.cause });
+      external.push({ author_kind: row.author_kind, source: `post:${row.post_id}`, untrusted_text: row.summary });
+    }
+
+    const hub: Record<string, unknown> = {
+      work_no: ticket.work_no,
+      phase,
+      slot_id: slotId,
+      start_commit: startCommit,
+      task: PHASE_TASK_INSTRUCTIONS[phase],
+      checks,
+    };
+
+    if (purpose === 'answer') {
+      hub.purpose = 'answer';
+      hub.task = ANSWER_TASK_INSTRUCTION;
+      hub.questions = wakePosts.map((w) => ({ post_id: w.post_id, thread_seq: w.thread_seq }));
+      const deliveries = this.deps.db
+        .prepare(
+          `SELECT d.id AS delivery_id, d.phase AS phase, d.kind AS kind, d.delivery_commit AS delivery_commit
+           FROM deliveries d JOIN assignees a ON a.id = d.assignee_id
+           WHERE d.ticket_id = ? AND a.slot_id = ? AND d.delivery_commit IS NOT NULL
+           ORDER BY d.id ASC`,
+        )
+        .all(ticket.id, slotId);
+      hub.deliveries = deliveries;
+    } else if (wakePosts.length > 0) {
+      const answered = wakePosts.filter((w) => w.cause === 'answer');
+      const lead =
+        answered.length > 0
+          ? `盤面に、あなたの質問への回答（投稿 ${answered.map((w) => `#${w.thread_seq}`).join('、')}）が付きました。読んでから作業を続けてください。`
+          : `盤面に、あなた宛ての投稿（投稿 ${wakePosts.map((w) => `#${w.thread_seq}`).join('、')}）が付きました。読んでから作業を続けてください。`;
+      hub.task = `${lead}${PHASE_TASK_INSTRUCTIONS[phase]}`;
+    }
+
+    return JSON.stringify({ hub, external });
   }
 
   private recordLaunchFailure(ticketId: number, launchId: number, condition: string): void {
     const now = this.deps.now();
-    withImmediateTransaction(this.deps.db, () => {
+    this.finalizeLaunchRecord(launchId, () => {
       const existing = this.deps.db.prepare('SELECT * FROM launches WHERE id = ?').get(launchId);
       if (existing !== undefined) {
         const launch = LaunchRow.parse(existing);
@@ -1204,6 +1394,180 @@ export class JobCoordinator {
     });
   }
 
+  // 起動記録の終了を記録する。ended_at が NULL から変わる1回だけ、同じトランザクションで終了の見分けをする（2.6.2）
+  private finalizeLaunchRecord(launchId: number, mutate: () => void): void {
+    let reservations: LaunchReservation[] = [];
+    withImmediateTransaction(this.deps.db, () => {
+      const beforeRaw = this.deps.db.prepare('SELECT * FROM launches WHERE id = ?').get(launchId);
+      const before = beforeRaw === undefined ? null : LaunchRow.parse(beforeRaw);
+      mutate();
+      if (before === null || before.ended_at !== null) return;
+      const after = LaunchRow.parse(this.deps.db.prepare('SELECT * FROM launches WHERE id = ?').get(launchId));
+      if (after.ended_at === null) return;
+      reservations = this.classifyLaunchEnd(after);
+    });
+    for (const r of reservations) {
+      this.scheduleLaunch(r);
+    }
+  }
+
+  // 起動中に届いた仕事を起動し直す予約にする（行は reserved にし、予約は確定の後に積む）
+  private reservePendingWakes(ticket: TicketRow, slotId: number): LaunchReservation[] {
+    const pending = listPendingWakes(this.deps.db, slotId);
+    if (pending.length === 0) return [];
+    const latest = getLatestRosterWithSlots(this.deps.db, ticket.id);
+    const slot = latest?.slots.find((sl) => sl.id === slotId);
+    if (latest === null || slot === undefined || !isTicketWorkable(ticket.state)) {
+      closeWakeRequests(
+        this.deps.db,
+        pending.map((w) => w.id),
+        'superseded',
+        this.deps.now(),
+        !isTicketWorkable(ticket.state) ? 'ticket_not_workable' : 'slot_inactive',
+      );
+      return [];
+    }
+    const ids = pending.map((w) => w.id);
+    const stmt = this.deps.db.prepare(
+      "UPDATE wake_requests SET status = 'reserved' WHERE id = ? AND status = 'pending'",
+    );
+    for (const id of ids) {
+      stmt.run(id);
+    }
+    return [buildWakeReservation(this.deps.db, ticket, latest.roster, slot, ids)];
+  }
+
+  private supersedePendingWakes(slotId: number, reason: string): void {
+    const pending = listPendingWakes(this.deps.db, slotId);
+    closeWakeRequests(
+      this.deps.db,
+      pending.map((w) => w.id),
+      'superseded',
+      this.deps.now(),
+      reason,
+    );
+  }
+
+  // 担当の終了の見分け方（2.6.2）。上から順に見て、最初に当たった行の処理をする
+  private classifyLaunchEnd(launch: LaunchRow): LaunchReservation[] {
+    if (this.stopped || !this.deps.isAccepting()) return [];
+    const rawTicket = this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(launch.ticket_id);
+    if (rawTicket === undefined) return [];
+    const ticket = TicketRow.parse(rawTicket);
+    if (ticket.work_seq <= this.deps.minAcceptTicketWorkSeq) return [];
+
+    // 1: 納品・判定で失効済み。正常
+    if (launch.revoke_reason === 'delivered' || launch.revoke_reason === 'verdict') {
+      return this.reservePendingWakes(ticket, launch.slot_id);
+    }
+    // 2: 監督・ハブが止めた。止めた側の処理が通知を出す
+    if (launch.end_reason === 'killed') {
+      this.supersedePendingWakes(
+        launch.slot_id,
+        isTicketWorkable(ticket.state) ? 'slot_inactive' : 'ticket_not_workable',
+      );
+      return [];
+    }
+    // 3: 期限切れ・起動の失敗（起動の失敗の通知は recordLaunchFailure が出している）
+    if (launch.end_reason === 'timeout' || launch.end_reason === 'launch_failed') {
+      this.supersedePendingWakes(launch.slot_id, 'failure_pause');
+      this.pauseForFailure(
+        ticket,
+        launch,
+        launch.end_reason === 'timeout' ? '期限切れ' : '起動の失敗',
+        launch.end_reason === 'launch_failed',
+      );
+      return [];
+    }
+    // 4: 終了コードが0でない
+    if (launch.exit_code !== 0) {
+      this.supersedePendingWakes(launch.slot_id, 'failure_pause');
+      this.pauseForFailure(ticket, launch, `終了コード ${launch.exit_code ?? 'なし'} の終了`, false);
+      return [];
+    }
+    // 5: 終了コード0で、起動中に届いた仕事がある。判定はしない
+    if (listPendingWakes(this.deps.db, launch.slot_id).length > 0) {
+      return this.reservePendingWakes(ticket, launch.slot_id);
+    }
+    // 6: 出すべき成果があるのに出さずに終わった
+    const slotRaw = this.deps.db.prepare('SELECT * FROM roster_slots WHERE id = ?').get(launch.slot_id) as
+      | { id: number; phase: Phase }
+      | undefined;
+    if (slotRaw !== undefined && launch.purpose === 'work' && slotOwesDeliverable(this.deps.db, ticket, slotRaw)) {
+      this.pauseForFailure(ticket, launch, '納品なしでの終了', false);
+      return [];
+    }
+    // 7: 待機。一時停止にしない
+    this.deps.db.prepare("UPDATE launches SET end_reason = 'waiting' WHERE id = ?").run(launch.id);
+    this.notifyUndeliverableQuestions(ticket, launch);
+    return [];
+  }
+
+  // 待機に入った担当の、回答のない質問の宛先に起こせない相手があれば、監督へ通知する（決定の③）
+  private notifyUndeliverableQuestions(ticket: TicketRow, launch: LaunchRow): void {
+    const questions = unansweredQuestionsOfAssignee(this.deps.db, ticket.id, launch.assignee_id).filter(
+      (q) => q.at >= launch.started_at,
+    );
+    for (const q of questions) {
+      if (this.deps.events.wasQuestionNotified(q.id)) continue;
+      const to = JSON.parse(q.to_json) as string[];
+      const undeliverable =
+        to.includes('supervisor') || (to.includes('orchestrator') && !this.deps.events.isOrchestratorWaiting());
+      if (!undeliverable) continue;
+      this.deps.events.markQuestionNotified(q.id);
+      insertSupervisorNotice(this.deps.db, {
+        ticketId: ticket.id,
+        summary: `作業番号 ${ticket.work_no}：担当が質問（投稿 #${q.thread_seq}）の回答を待って待機に入りましたが、宛先の相手には届いていません。監督の確認が要ります`,
+        at: this.deps.now(),
+      });
+    }
+  }
+
+  // 障害での一時停止（2.6.4）。終了の記録と同じトランザクションの中で行う
+  private pauseForFailure(ticket: TicketRow, launch: LaunchRow, cause: string, noticeAlreadyPosted: boolean): void {
+    const now = this.deps.now();
+    if (ticket.state === 'done' || ticket.state === 'cancelled') return;
+    if (ticket.state === 'paused') {
+      const reasons = JSON.parse(ticket.pause_reasons_json) as string[];
+      if (!reasons.includes('cli_failure')) {
+        reasons.push('cli_failure');
+        this.deps.db
+          .prepare('UPDATE tickets SET pause_reasons_json = ?, updated_at = ? WHERE id = ?')
+          .run(JSON.stringify(reasons), now, ticket.id);
+      }
+    } else {
+      applyTransition(this.deps.db, {
+        ticketId: ticket.id,
+        transitionNo: 20,
+        operation: 'hub_pause',
+        actor: 'hub',
+        toState: 'paused',
+        actorKind: 'hub',
+        actorRef: 'hub',
+        evidenceKind: null,
+        evidenceRef: null,
+        at: now,
+        pauseReasons: ['cli_failure'],
+      });
+    }
+    if (noticeAlreadyPosted) return;
+    insertPost(this.deps.db, {
+      ticketId: ticket.id,
+      kind: 'notice',
+      authorKind: 'hub',
+      authorRef: 'hub',
+      to: ['orchestrator', 'supervisor'],
+      summary: `起動 #${launch.id}（${phaseLabel[this.phaseOfSlot(launch.slot_id)]}）が${cause}で終わったため、チケットを一時停止しました（理由：cli_failure）`,
+      refs: [],
+      at: now,
+    });
+  }
+
+  private phaseOfSlot(slotId: number): Phase {
+    const row = this.deps.db.prepare('SELECT phase FROM roster_slots WHERE id = ?').get(slotId) as { phase: Phase };
+    return row.phase;
+  }
+
   private async runLaunchCli(
     launchId: number,
     ticketId: number,
@@ -1227,7 +1591,7 @@ export class JobCoordinator {
           const now = this.deps.now();
           const reqReason = this.requestedEndReasons.get(launchId);
           const resolvedEndReason = reqReason === 'timeout' ? 'timeout' : reqReason !== undefined ? 'killed' : 'exited';
-          withImmediateTransaction(this.deps.db, () => {
+          this.finalizeLaunchRecord(launchId, () => {
             this.deps.db
               .prepare(
                 `UPDATE launches
@@ -1257,7 +1621,7 @@ export class JobCoordinator {
         const now = this.deps.now();
         const reqReason = this.requestedEndReasons.get(launchId);
         const resolvedEndReason = reqReason === 'timeout' ? 'timeout' : reqReason !== undefined ? 'killed' : 'exited';
-        withImmediateTransaction(this.deps.db, () => {
+        this.finalizeLaunchRecord(launchId, () => {
           this.deps.db
             .prepare(
               `UPDATE launches

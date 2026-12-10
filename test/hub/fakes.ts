@@ -59,6 +59,9 @@ export function makeTestConfig(overrides: Partial<HubConfig> = {}): HubConfig {
     worker_user: 'noraneko-worker',
     launch_timeout_ms: 60000,
     return_limit: 3,
+    wait_for_event_timeout_ms: 50000,
+    orchestrator_waiting_window_ms: 60000,
+    wake_limit: { count: 5, window_minutes: 60 },
     model_table: [
       { cli: 'claude', model: 'claude-sonnet', model_vendor: 'anthropic' },
       { cli: 'codex', model: 'gpt-5', model_vendor: 'openai' },
@@ -315,6 +318,8 @@ export interface LaunchedWorkerRecord {
 export class FakeLauncherPort implements LauncherPort {
   readonly calls: PortCallRecord[] = [];
   readonly launched: LaunchedWorkerRecord[] = [];
+  // 書き出したファイルの内容（brief.json の確かめ用。Issue 16）
+  readonly writtenFiles: Array<{ target: WriteFileRequestInput['target']; content: string }> = [];
   readonly clones = new Map<string, { head: Commit; branch: string; dirty: boolean }>();
   readonly deliveryCommits = new Map<string, { deliveryCommit: Commit; parents: Commit[]; trailer: string }>();
   readonly git: FakeHubGitPort;
@@ -362,6 +367,7 @@ export class FakeLauncherPort implements LauncherPort {
 
   async writeFile(req: WriteFileRequestInput): Promise<LauncherResult<WriteFileResult>> {
     this.calls.push({ port: 'launcher', op: 'writeFile', detail: { target: req.target } });
+    this.writtenFiles.push({ target: req.target, content: req.content });
     const filePath =
       req.target.kind === 'launch_dir'
         ? `/tmp/launch/${req.target.launch_id}/${req.target.rel_path}`
