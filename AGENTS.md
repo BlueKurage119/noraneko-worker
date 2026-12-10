@@ -14,7 +14,7 @@
 
 | 文書 | 位置づけ |
 |---|---|
-| `docs/requirements/noraneko-requirements-1.0.md` | 要件定義書（確定版1.1。ファイル名は 1.0 のまま）。監督の指示なく書き換えない |
+| `docs/requirements/noraneko-requirements-1.0.md` | 要件定義書（ファイル名は 1.0 のまま）。監督の指示なく書き換えない |
 | `docs/design/noraneko-basic-design-0.1.md` | 基本設計書（版0.2。確定していない。ファイル名は 0.1 のまま。第11章が、最初に作る範囲の実装で分かったこと）。【確定】【設計案】【未決】の印で確度を分けている |
 | `docs/design/first-build-scope-0.1.md` | 最初に作る範囲 |
 | `docs/design/issue-N-<slug>.md` | Issue ごとの設計書（このリポジトリの中） |
