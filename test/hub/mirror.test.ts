@@ -822,8 +822,9 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
       const sharedCalls: PortCallRecord[] = [];
       const git = new FakeHubGitPort(sharedCalls);
       const launcher = new FakeLauncherPort(git, sharedCalls);
+      const dbPath = path.join(tmpRoot, 'ledger.db');
       const hub = createHub({
-        dbPath: path.join(tmpRoot, 'ledger.db'),
+        dbPath,
         config: makeTestConfig(),
         orchestratorTokenHash: hashToken('orch-secret-token-auto19'),
         hubHomeDir: tmpRoot,
@@ -860,17 +861,23 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
 
         // 呼ばれた時点の台帳を、テストの変数に控える（本番のコードには口を足さない）
         const observed: { work_no: string; state: string | null; transitions: { transition_no: number }[] }[] = [];
+        // ハブの書込みとは別の読取り専用の接続で読む（WAL なので、コミット済みの値だけが見える）
         git.onDeleteMirrorRefs = (req) => {
-          const row = hub.db.prepare('SELECT id, state FROM tickets WHERE work_no = ?').get(req.work_no) as
-            | { id: number; state: string }
-            | undefined;
-          const trs =
-            row === undefined
-              ? []
-              : (hub.db
-                  .prepare("SELECT transition_no FROM transitions WHERE ticket_id = ? AND to_state = 'done'")
-                  .all(row.id) as { transition_no: number }[]);
-          observed.push({ work_no: req.work_no, state: row?.state ?? null, transitions: trs });
+          const reader = new DatabaseSync(dbPath, { readOnly: true });
+          try {
+            const row = reader.prepare('SELECT id, state FROM tickets WHERE work_no = ?').get(req.work_no) as
+              | { id: number; state: string }
+              | undefined;
+            const trs =
+              row === undefined
+                ? []
+                : (reader
+                    .prepare("SELECT transition_no FROM transitions WHERE ticket_id = ? AND to_state = 'done'")
+                    .all(row.id) as { transition_no: number }[]);
+            observed.push({ work_no: req.work_no, state: row?.state ?? null, transitions: trs });
+          } finally {
+            reader.close();
+          }
         };
 
         // 1. 正常
@@ -903,7 +910,10 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
   it('自動20: 起動を止める途中で startHttp・startUi が一度も呼ばれない（4つの場合）', async () => {
     const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'nrk-auto20-hub-'));
     try {
-      const runFailBoot = async (setup: (git: FakeHubGitPort, launcher: FakeLauncherPort) => void) => {
+      const runFailBoot = async (
+        setup: (git: FakeHubGitPort, launcher: FakeLauncherPort) => void,
+        expected: RegExp,
+      ) => {
         const home = path.join(tmpRoot, `hub-fail-${Math.random().toString(16).slice(2, 8)}`);
         mkdirSync(home, { mode: 0o700 });
         chmodSync(home, 0o700);
@@ -924,35 +934,37 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         let hubRef: ReturnType<typeof createHub> | null = null;
         let startHttpCount = 0;
         let startUiCount = 0;
-        await assert.rejects(() =>
-          startMain({
-            env: { ...process.env, NORANEKO_HOME_DIR: home },
-            git,
-            launcher,
-            workerRuntime: createTestWorkerRuntime(tmpRoot),
-            startUi: async () => {
-              startUiCount += 1;
-              return async () => undefined;
-            },
-            startPeriodicMergeCheck: false,
-            createHub: (opts) => {
-              const h = createHub(opts);
-              hubRef = h;
-              const origClose = h.close.bind(h);
-              const origStartHttp = h.startHttp.bind(h);
-              return {
-                ...h,
-                startHttp: async (port?: number) => {
-                  startHttpCount += 1;
-                  return origStartHttp(port);
-                },
-                close: async () => {
-                  await origClose();
-                  closeDone = true;
-                },
-              };
-            },
-          }),
+        await assert.rejects(
+          () =>
+            startMain({
+              env: { ...process.env, NORANEKO_HOME_DIR: home },
+              git,
+              launcher,
+              workerRuntime: createTestWorkerRuntime(tmpRoot),
+              startUi: async () => {
+                startUiCount += 1;
+                return async () => undefined;
+              },
+              startPeriodicMergeCheck: false,
+              createHub: (opts) => {
+                const h = createHub(opts);
+                hubRef = h;
+                const origClose = h.close.bind(h);
+                const origStartHttp = h.startHttp.bind(h);
+                return {
+                  ...h,
+                  startHttp: async (port?: number) => {
+                    startHttpCount += 1;
+                    return origStartHttp(port);
+                  },
+                  close: async () => {
+                    await origClose();
+                    closeDone = true;
+                  },
+                };
+              },
+            }),
+          expected,
         );
         assert.equal(closeDone, true, '台帳の close() が正常に戻っていること');
         assert.ok(hubRef !== null);
@@ -968,18 +980,18 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
           ok: true,
           result: { mirror_readable: true, mirror_writable: true, source_readable: false, probes: [] },
         });
-      });
+      }, /権限が要件を満たしません/);
       await runFailBoot((g) => {
         g.failPrepareMirror = true;
-      });
+      }, /prepareMirror 強制失敗/);
       await runFailBoot((g) => {
         g.mirrorRefs.set('refs/heads/unknown-ref', COMMIT_BASE);
         g.failDeleteMirrorRef = true;
-      });
+      }, /deleteMirrorRef 強制失敗/);
       await runFailBoot((g) => {
         g.mirrorRefs.set('refs/heads/noraneko/NRK-0000099', COMMIT_BASE);
         g.failDeleteMirrorRefs = true;
-      });
+      }, /deleteMirrorRefs 強制失敗/);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
