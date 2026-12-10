@@ -2130,6 +2130,334 @@ if (phase === 'design') {
   });
 });
 
+// Issue 5 の通しの1回目を受けた修正（クローン失敗の通知、担当の固定指示）
+describe('Issue 5 通しの1回目を受けた修正（A-11〜A-13）', () => {
+  it('Issue5-A-11: クローン作成の失敗と HEAD の不一致で、操作記録と統括・監督宛ての notice が1件ずつ残り、外部エラー生文は含まれない', async () => {
+    const cases: {
+      name: string;
+      condition: string;
+      makeCreate: (base: FakeLauncherPort) => LauncherPort['createClone'];
+    }[] = [
+      {
+        name: 'create_clone_error',
+        condition: 'create_clone_internal',
+        makeCreate: () => async () => ({
+          ok: false,
+          error: { code: 'internal', message: 'RAW-EXTERNAL-ERROR-TEXT /path/leak' },
+        }),
+      },
+      {
+        name: 'head_mismatch',
+        condition: 'clone_head_mismatch',
+        makeCreate: (base) => async (req) => {
+          const res = await base.createClone(req);
+          if (!res.ok) return res;
+          return { ok: true, result: { head: '9'.repeat(40) } };
+        },
+      },
+    ];
+    for (const c of cases) {
+      const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'nrk-i5-a11-'));
+      try {
+        const clock = new FakeClock();
+        const git = new FakeHubGitPort();
+        const baseLauncher = new FakeLauncherPort(git);
+        const launcher = wrapLauncher(baseLauncher, { createClone: c.makeCreate(baseLauncher) });
+        const orchToken = 'orch-token-i5-a11';
+        const hub = createHub({
+          dbPath: ':memory:',
+          config: makeTestConfig(),
+          orchestratorTokenHash: hashToken(orchToken),
+          hubHomeDir: tmpDir,
+          launcher,
+          git,
+          workerRuntime: createTestWorkerRuntime(tmpDir),
+          now: clock.now,
+        });
+        const orchConn = await connectInMemoryMcp(hub, orchToken, orchToken);
+        try {
+          const post = await callMcpTool<{ work_no: string }>(orchConn.client, 'post_contract', {
+            idempotency_key: `i5a11_post_${c.name}`,
+            project: 'demo',
+            requirement: 'クローン失敗',
+            acceptance: ['条件'],
+          });
+          if (post.outcome !== 'accepted') throw new Error('unexpected');
+          const roster = await callMcpTool(orchConn.client, 'propose_roster', {
+            idempotency_key: `i5a11_roster_${c.name}`,
+            work_no: post.hub.work_no,
+            slots: [
+              { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+              { phase: 'build', cli: 'codex', model: 'gpt-5' },
+              { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+            ],
+          });
+          assert.equal(roster.outcome, 'accepted');
+          await hub.jobs.drainJobs();
+
+          // 担当 CLI は起動しない
+          assert.equal(baseLauncher.launched.length, 0, c.name);
+
+          const logs = hub.db.prepare("SELECT * FROM operation_log WHERE operation = 'create_clone'").all() as {
+            result: string;
+            detail: string;
+          }[];
+          assert.equal(logs.length, 1, c.name);
+          assert.equal(logs[0]?.result, 'rejected');
+          assert.equal((JSON.parse(logs[0]?.detail ?? 'null') as { condition: string }).condition, c.condition);
+
+          const notices = hub.db
+            .prepare(
+              `SELECT p.* FROM posts p JOIN tickets t ON p.ticket_id = t.id
+               WHERE t.work_no = ? AND p.kind = 'notice' AND p.summary LIKE '%クローン%'`,
+            )
+            .all(post.hub.work_no) as { author_kind: string; to_json: string; summary: string; refs_json: string }[];
+          assert.equal(notices.length, 1, c.name);
+          const notice = notices[0];
+          assert.ok(notice !== undefined);
+          assert.equal(notice.author_kind, 'hub');
+          assert.deepEqual((JSON.parse(notice.to_json) as string[]).sort(), ['orchestrator', 'supervisor']);
+          assert.equal(notice.refs_json, '[]');
+          assert.ok(notice.summary.includes(c.condition), notice.summary);
+          assert.ok(!notice.summary.includes('RAW-EXTERNAL-ERROR-TEXT'));
+          assert.ok(!notice.summary.includes('/path/leak'));
+        } finally {
+          await orchConn.close();
+          await hub.close();
+        }
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  interface PhaseHandle {
+    phase: 'design' | 'build' | 'accept';
+    launchIndex: number;
+    brief: { hub: { task: string; work_no: string } };
+    client: Client;
+  }
+
+  // 実 HTTP の MCP と偽の起動ポートで、設計→製造→（不合格→差し戻し→製造→）検収を通す。各担当の起動中に callback を呼ぶ
+  async function driveHttpFlow(opts: {
+    onPhase: (h: PhaseHandle, ctx: { workNo: string; buildDeliveryCommit: string }) => Promise<void>;
+  }): Promise<void> {
+    const tmpHome = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'nrk-i5-a12-')));
+    try {
+      chmodSync(tmpHome, 0o700);
+      const mcpPort = await allocateFreePort();
+      const uiPort = await allocateFreePort();
+      const git = new FakeHubGitPort();
+      const baseLauncher = new FakeLauncherPort(git);
+      const briefs = new Map<number, string>();
+      const launcher = wrapLauncher(baseLauncher, {
+        async writeFile(req) {
+          if (req.target.kind === 'launch_dir' && req.target.rel_path === 'brief.json') {
+            briefs.set(req.target.launch_id, req.content);
+          }
+          return await baseLauncher.writeFile(req);
+        },
+      });
+      const configPath = path.join(tmpHome, 'hub-config.json');
+      writeFileSync(configPath, JSON.stringify(makeTestConfig({ mcp_port: mcpPort, ui_port: uiPort })), {
+        mode: 0o600,
+      });
+      chmodSync(configPath, 0o600);
+      const handle = await startMain({
+        env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
+        launcher,
+        git,
+        workerRuntime: createTestWorkerRuntime(tmpHome),
+        startUi: async () => async () => undefined,
+        startPeriodicMergeCheck: false,
+      });
+      const clients: Client[] = [];
+      try {
+        const orchToken = readFileSync(path.join(tmpHome, 'orchestrator-token'), 'utf8').trim();
+        const orchConn = await connectInMemoryMcp(handle.hub, orchToken, orchToken);
+        const post = await callMcpTool<{ work_no: string }>(orchConn.client, 'post_contract', {
+          idempotency_key: 'i5a12_post_001',
+          project: 'demo',
+          requirement: '固定指示の確認',
+          acceptance: ['条件'],
+        });
+        if (post.outcome !== 'accepted') throw new Error('unexpected');
+        const workNo = post.hub.work_no;
+        await callMcpTool(orchConn.client, 'propose_roster', {
+          idempotency_key: 'i5a12_roster_01',
+          work_no: workNo,
+          slots: [
+            { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+            { phase: 'build', cli: 'codex', model: 'gpt-5' },
+            { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+          ],
+        });
+        await handle.hub.jobs.drainJobs();
+
+        const open = async (launchIndex: number, phase: PhaseHandle['phase']): Promise<PhaseHandle> => {
+          const rec = baseLauncher.launched[launchIndex];
+          assert.ok(rec !== undefined, `起動 ${launchIndex} がありません`);
+          const transport = new StreamableHTTPClientTransport(new URL(handle.mcpUrl), {
+            requestInit: { headers: { Authorization: `Bearer ${rec.token}` } },
+          });
+          const client = new Client({ name: `i5a12-${phase}`, version: '1.0.0' });
+          await client.connect(transport);
+          clients.push(client);
+          const raw = briefs.get(rec.launchId);
+          assert.ok(raw !== undefined, 'brief.json が書き出されていません');
+          return { phase, launchIndex, brief: JSON.parse(raw), client };
+        };
+        const claim = async (h: PhaseHandle, key: string): Promise<void> => {
+          assert.equal(
+            (await callMcpTool(h.client, 'register', { display_name: `担当${h.launchIndex}` })).outcome,
+            'accepted',
+          );
+          assert.equal((await callMcpTool(h.client, 'claim_contract', { idempotency_key: key })).outcome, 'accepted');
+        };
+        const deliver = async (h: PhaseHandle, key: string, commit: string, deliv: string, design?: string) => {
+          const rec = baseLauncher.launched[h.launchIndex];
+          assert.ok(rec !== undefined);
+          baseLauncher.setCloneHead(rec.clonePath, commit as never);
+          baseLauncher.nextDeliveryMap.set(commit as never, deliv as never);
+          if (design !== undefined) git.files.set(`${deliv}:${design}`, '# 設計書\n');
+          const res = await callMcpTool<{ delivery_commit: string }>(h.client, 'submit_deliverable', {
+            idempotency_key: key,
+            target_commit: commit,
+            report: { summary: '納品', refs: [], verification_done: ['確認'], not_verified: [], subagents_used: false },
+            ...(design !== undefined ? { design: { doc_path: design } } : {}),
+          });
+          assert.equal(res.outcome, 'accepted', JSON.stringify(res));
+          await handle.hub.jobs.drainJobs();
+          return res;
+        };
+
+        // 設計
+        const d = await open(0, 'design');
+        await claim(d, 'i5a12_claim_d1');
+        const buildDeliveryCommit = `${'4'.repeat(39)}a`;
+        await opts.onPhase(d, { workNo, buildDeliveryCommit });
+        const dRes = await deliver(d, 'i5a12_deliv_d1', '2'.repeat(40), `${'2'.repeat(39)}a`, 'DESIGN.md');
+        const designCommit = (dRes.outcome === 'accepted' ? dRes.hub.delivery_commit : '') as string;
+        const ar = await callMcpTool<{ request_id: number }>(orchConn.client, 'submit_approval_request', {
+          idempotency_key: 'i5a12_req_0001',
+          work_no: workNo,
+          design_commit: designCommit,
+          design_doc_path: 'DESIGN.md',
+          key_points: '要点',
+          open_questions: [],
+          deferred_points: 'なし',
+        });
+        assert.equal(ar.outcome, 'accepted', JSON.stringify(ar));
+        if (ar.outcome !== 'accepted') throw new Error('unexpected');
+        await handle.hub.stamps.submitDesignApproval(
+          {
+            idempotency_key: 'i5a12_stamp_001',
+            work_no: workNo,
+            decision: 'approve',
+            shown_target: { design_commit: designCommit, roster_version: 1, approval_request_id: ar.hub.request_id },
+            answers: [],
+            post_build_review: false,
+            approval_scope: 'until_merge_declaration',
+          },
+          { session_ref: '0123456789abcdef' },
+        );
+        await handle.hub.jobs.drainJobs();
+
+        // 製造
+        const b = await open(1, 'build');
+        await claim(b, 'i5a12_claim_b1');
+        await opts.onPhase(b, { workNo, buildDeliveryCommit });
+        await deliver(b, 'i5a12_deliv_b1', '4'.repeat(40), buildDeliveryCommit);
+
+        // 検収
+        const a = await open(2, 'accept');
+        await claim(a, 'i5a12_claim_a1');
+        await opts.onPhase(a, { workNo, buildDeliveryCommit });
+      } finally {
+        for (const c of clients) {
+          await c.close().catch(() => undefined);
+        }
+        await handle.close();
+      }
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  }
+
+  it('Issue5-A-12: 設計・製造・検収の固定指示に get_board の呼び方があり、担当として thread と my_queue を取得でき、統括用の入力は拒否される', async () => {
+    const seen: string[] = [];
+    await driveHttpFlow({
+      onPhase: async (h, { workNo }) => {
+        seen.push(h.phase);
+        const task = h.brief.hub.task;
+        assert.ok(task.includes('`get_board` は `scope=thread` か `scope=my_queue` で呼び'), task);
+        assert.ok(task.includes('`work_no` と `project` は渡さない'), task);
+        for (const scope of ['thread', 'my_queue']) {
+          const res = await callMcpTool<{ tickets: { work_no: string }[] }>(h.client, 'get_board', { scope });
+          assert.equal(res.outcome, 'unchanged', `${h.phase}:${scope}:${JSON.stringify(res)}`);
+          if (res.outcome === 'unchanged') assert.equal(res.hub.tickets[0]?.work_no, workNo);
+        }
+        const forbidden = await callMcpTool(h.client, 'get_board', { scope: 'thread', work_no: workNo });
+        assert.equal(forbidden.outcome, 'rejected');
+        if (forbidden.outcome === 'rejected') {
+          assert.equal(forbidden.rejection.category, 'forbidden');
+          assert.equal(forbidden.rejection.condition, 'orchestrator_scope_forbidden');
+        }
+        const forbiddenTickets = await callMcpTool(h.client, 'get_board', { scope: 'tickets' });
+        assert.equal(forbiddenTickets.outcome, 'rejected');
+        if (forbiddenTickets.outcome === 'rejected') {
+          assert.equal(forbiddenTickets.rejection.condition, 'orchestrator_scope_forbidden');
+        }
+      },
+    });
+    assert.deepEqual(seen, ['design', 'build', 'accept']);
+  });
+
+  it('Issue5-A-13: 検収の固定指示に submit_verdict の必須項目と分岐があり、記載どおりの pass・fail の入力が invalid_input にならず判定が成立する', async () => {
+    for (const verdict of ['pass', 'fail'] as const) {
+      let acceptSeen = 0;
+      await driveHttpFlow({
+        onPhase: async (h, { buildDeliveryCommit }) => {
+          if (h.phase !== 'accept') {
+            // 設計・製造の指示には検収用の判定入力の説明を入れない
+            assert.ok(!h.brief.hub.task.includes('submit_verdict'), h.brief.hub.task);
+            return;
+          }
+          acceptSeen += 1;
+          const task = h.brief.hub.task;
+          for (const text of [
+            '`submit_verdict` は `idempotency_key` と `verdict` が共通で必須です',
+            '`pass` では `target_commit` と `summary`',
+            '`fail` では `findings`（`title` と `detail` を持つ1件以上の配列）と `proposed_return`（`building` か `designing`）',
+            '他方の項目は入れないでください',
+          ]) {
+            assert.ok(task.includes(text), `${text} が指示にありません: ${task}`);
+          }
+          const res = await callMcpTool<{ delivery_id: number }>(
+            h.client,
+            'submit_verdict',
+            verdict === 'pass'
+              ? {
+                  idempotency_key: 'i5a13_verdict_pass',
+                  verdict: 'pass',
+                  target_commit: buildDeliveryCommit,
+                  summary: '指示どおりの合格入力',
+                }
+              : {
+                  idempotency_key: 'i5a13_verdict_fail',
+                  verdict: 'fail',
+                  findings: [{ title: '指摘', detail: '詳細' }],
+                  proposed_return: 'building',
+                },
+          );
+          assert.equal(res.outcome, 'accepted', `${verdict}: ${JSON.stringify(res)}`);
+        },
+      });
+      assert.equal(acceptSeen, 1);
+    }
+  });
+});
+
 async function hubWait(jobs: { drainJobs(): Promise<void> }): Promise<void> {
   await jobs.drainJobs();
 }

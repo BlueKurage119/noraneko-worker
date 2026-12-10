@@ -50,16 +50,15 @@ export interface LaunchReservation {
 }
 
 const GET_BOARD_INSTRUCTION =
-  '盤面を読むときは get_board を scope=thread か scope=my_queue で呼び、work_no と project は渡さないでください。';
+  '`get_board` は `scope=thread` か `scope=my_queue` で呼び、`work_no` と `project` は渡さないでください。';
+
+const SUBMIT_VERDICT_INSTRUCTION =
+  '`submit_verdict` は `idempotency_key` と `verdict` が共通で必須です。`pass` では `target_commit` と `summary`、`fail` では `findings`（`title` と `detail` を持つ1件以上の配列）と `proposed_return`（`building` か `designing`）を渡し、他方の項目は入れないでください。';
 
 const PHASE_TASK_INSTRUCTIONS: Record<Phase, string> = {
   design: `設計担当として仕様と設計書を作成し、submit_deliverable で納品してください。${GET_BOARD_INSTRUCTION}`,
   build: `製造担当として設計書に基づき実装・テストを行い、submit_deliverable で納品してください。${GET_BOARD_INSTRUCTION}`,
-  accept:
-    '検収担当として成果物と検査結果を検証し、submit_verdict で判定してください。' +
-    GET_BOARD_INSTRUCTION +
-    'submit_verdict は idempotency_key と verdict が共通で必須です。' +
-    'pass では target_commit と summary、fail では findings（title と detail を持つ1件以上の配列）と proposed_return（building か designing）を渡し、他方の項目は入れないでください。',
+  accept: `検収担当として成果物と検査結果を検証し、submit_verdict で判定してください。${GET_BOARD_INSTRUCTION}${SUBMIT_VERDICT_INSTRUCTION}`,
 };
 
 export interface JobsDeps {
