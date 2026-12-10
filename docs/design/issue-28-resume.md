@@ -7,6 +7,7 @@
 | 0.1 | 2026-12-11 | 初版。監督の決定（2026-12-10、2026-12-11）を反映 |
 | 0.2 | 2026-12-11 | 設計書の独立レビュー（Codex GPT Sol）の指摘のうち、統括担当が真と評価した13件を反映（末尾「レビューの反映（版0.2）」） |
 | 0.3 | 2026-12-11 | 監督の条件つきの設計承認（2026-12-11）を記録した。条件2・3 に合わせて 3.4 に実機の題材と編成を書いた。#16 の確認スクリプトの通しで起きた不具合3つを踏まない形を 3.4.1 に書き、B-23 に⑥〜⑧を足した。2.2〜2.7 と B-02〜B-21 は変えていない（条件1 の再レビュー中） |
+| 0.4 | 2026-12-11 | 監督の伝達（2026-12-11）により、実機の検収の編成を Copilot 経由の Gemini（`GeminiAPI/gemini-4-neon`、提供元 google。監督の決定）に替えた（3.4、0.2） |
 
 ---
 
@@ -25,6 +26,8 @@ Issue #16 で、担当の障害（成果を出さない終了、終了コード�
 | 首席統括担当の中継 | 「#28の編成は検収と実装レビューを逆にして起動お願いします。」 | 編成の指定。設計の中身には関わらない |
 | 2026-12-11。ヒアリングへの答え（首席統括担当の中継。首席が質問1〜6の表を示し「質問1〜4と6は A、質問5は B で進めてよいですか？」と尋ねたことへの答え） | 「5だけBで進める」 | 下の表のとおり、質問1〜4・6 は推す案 A、質問5 は B |
 | 2026-12-11。設計承認（首席統括担当の中継。首席が、設計書の要点、レビューの結果、判断1〜10 と推す案、今回の未充足、首席の足したい点3つを示し、「判断1〜10 を推す案のとおりとし、上の3点を条件にして、設計を承認しますか？」と尋ねたことへの答え） | 「条件つきで承認」 | 判断1〜10 はすべて推す案のとおり。下の条件3つを満たすことを前提に、設計を承認する |
+| 2026-12-11。首席統括担当の中継（監督の伝達） | 「両方の作業に伝達です。CopilotでClaudeを使っているところがありますが、従量課金なのでClaudeはサブスク枠が使えるClaude Codeで呼んでほしいです。Geminiはクレジットが余っているので、Copilotから呼んでもいいです（AGYの週間枠温存にもなります）。ご検討ください。」監督が貼った Copilot の登録の抜粋：`{ "id": "gemini-4-carbon", "provider": "GeminiAPI" }, { "id": "gemini-4-neon", "provider": "GeminiAPI" }, { "id": "gemini-4-hydrogen", "provider": "GeminiAPI" }`。「elementは元素名（例: Hydrogen）です。」「全部小文字です。」 | Claude のモデルは Copilot 経由で呼ばず、Claude Code で呼ぶ。Gemini は Copilot 経由で呼んでよい。実機の検収の編成を、Copilot 経由の Gemini に替えた（3.4）。構成名は「provider/id」の形とする（首席統括担当の読み） |
+| 2026-12-11。首席統括担当の中継（首席が「検収には `GeminiAPI/gemini-4-carbon` を使わせます。軽いほうがよければ neon か hydrogen に替えます」と伝えたことへの答え） | 「検収はNeon・製造で使うならHydrogen希望です。」 | 実機の検収は copilot＋`GeminiAPI/gemini-4-neon`（監督の決定）。製造に Gemini を使う場合は `GeminiAPI/gemini-4-hydrogen` だが、「使うなら」なので、製造を Gemini に替える指示ではない。実機の製造は codex のまま（製造も検収も提供元 google にすると、独立性の判定に通らない） |
 
 承認の条件（首席が監督に示した文のまま）：
 
@@ -458,12 +461,13 @@ Aは、ファイルが4つで、テストを書いて流してから納品する
 |---|---|---|---|
 | 設計 | `codex` | `default` | `openai` |
 | 製造 | `codex` | `default` | `openai` |
-| 検収 | `copilot` | `M12.copilotModel` と同じ値（`m12-common.ts` に書いてある値。`m28-common.ts` は import して使い、値を写さない） | `anthropic` |
+| 検収 | `copilot` | `GeminiAPI/gemini-4-neon`（`m28-common.ts` の定数 `M28.copilotModel` の1か所に置く。`M12.copilotModel` は import しない） | `google` |
 
-- 独立性の判定に通る根拠：`src/hub/roster.ts` の `evaluateIndependence` が見るのは、検収の枠の提供元が、設計の枠・製造の枠の提供元、及び同じチケットの過去の編成表・担当の設計・製造の提供元と同じでないことだけである（設計と製造の提供元が同じであることは見ない）。上の編成は、検収が `anthropic`、設計・製造が `openai` なので通る。m12 の編成（設計 codex、製造 agy、検収 copilot）から、製造だけを codex に替えたもの。
-- ハブの設定のモデル表（1本目が書く）：m12 の1本目の表から `agy` の行を外し、`{ cli: 'codex', model: 'default', model_vendor: 'openai' }` と `{ cli: 'copilot', model: <M12.copilotModel>, model_vendor: 'anthropic' }` の2行にする。
-- 起動係の設定（`/opt/noraneko-launcher/launcher-config.json`。1本目が sudo の行として表示し、監督が流す）に要る項目は、m12 の1本目と同じ形で、`write_file.launch_dir` に `brief.json`、`clis.copilot.models` に `M12.copilotModel` の値、`check_executables` に node、`mirrors` に m28 の本線の写しと試験用のリポジトリの組（`/opt/noraneko-work/mirrors/noraneko-test-repo-m28.git` と `/opt/noraneko-test-repo-m28`）を足す。m12 で足し済みの項目は、足し済みなら変えない（m12 の1行と同じく、重ねて足さない書き方）。1本目の点検は、`clis.codex.executable` と `clis.copilot.executable` があること（`agy` は見ない）。
-- Copilot の構成ファイル・認証情報は、設計でも製造でも読まない。使う値は `m12-common.ts` に書いてあるものだけ。
+- 独立性の判定に通る根拠：判定に使う提供元は、ハブの設定のモデル表の `model_vendor` である。`propose_roster`（`src/hub/operations.ts` 814〜832行付近）は、枠ごとに `findModelEntry(model_table, cli, model)`（`src/hub/roster.ts` 6行）でモデル表の行を引き、`vendorByPhase[phase] = entry.model_vendor` として `evaluateIndependence` に渡す。CLI の提供元（`vendorByCli`。`src/contracts/domain.ts` 181行。copilot は `github`）は、枠の `vendor` として記録されるだけで、判定には使われない。`evaluateIndependence`（`src/hub/roster.ts` 60〜116行付近）が見るのは、検収の枠の提供元が、設計の枠・製造の枠の提供元、及び同じチケットの過去の設計・製造の提供元と同じでないことだけである（設計と製造が同じ提供元であることは見ない）。上の編成は、検収が `google`、設計・製造が `openai` なので通る。
+- ハブの設定のモデル表（1本目が書く）：`{ cli: 'codex', model: 'default', model_vendor: 'openai' }` と `{ cli: 'copilot', model: M28.copilotModel, model_vendor: 'google' }` の2行。
+- 起動係の設定（`/opt/noraneko-launcher/launcher-config.json`。1本目が sudo の行として表示し、監督が流す）に要る項目は、m12 の1本目と同じ形で、`write_file.launch_dir` に `brief.json`、`clis.copilot.models` に `M28.copilotModel` の値（`GeminiAPI/gemini-4-neon`。今の設定には `NRKAZClaudeWorkers/claude-opus-5-5` の1件だけがある、と首席統括担当が確かめた。足し済みなら足さない形の sudo の行にする）、`check_executables` に node、`mirrors` に m28 の本線の写しと試験用のリポジトリの組（`/opt/noraneko-work/mirrors/noraneko-test-repo-m28.git` と `/opt/noraneko-test-repo-m28`）を足す。m12 で足し済みの項目は、足し済みなら変えない（m12 の1行と同じく、重ねて足さない書き方）。1本目の点検は、`clis.codex.executable` と `clis.copilot.executable` があること（`agy` は見ない）と、`clis.copilot.models` に `M28.copilotModel` の値があること。
+- Copilot の構成ファイル・認証情報は、設計でも製造でも読まない。構成名は、監督が貼った登録の抜粋と監督の決定（0.2、「検収はNeon」）による。
+- 確かめていないこと：構成名 `GeminiAPI/gemini-4-neon` で Copilot が実際に起動できるかは、誰も確かめていない（1回目の実機の通しで分かる。違えば `M28.copilotModel` の1か所を替える）。
 スクリプトに残る監督の操作：sudo の行、統括の起動と指示文の貼付け、道具の許可、設計承認・一時停止・再開・取消しの判子（合言葉）、マージ。
 
 **スクリプトの製造に AGY を使うか**：推す案は「使わない」（製造は Claude Sonnet の1本で、ハブ側と同じ文脈で作るほうが、台帳の列名・条件名の食い違いが出にくい）。使う利点は、スクリプト4本がハブ側の差分と独立に書けるので並行で進められることだけで、量（ハブ側に比べて小さい）を考えると利点は小さい。レビューには使わない（監督の意向）。
