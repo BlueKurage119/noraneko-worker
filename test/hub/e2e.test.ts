@@ -2209,11 +2209,17 @@ describe('Issue 5 通しの1回目を受けた修正（A-11〜A-13）', () => {
           const notices = hub.db
             .prepare(
               `SELECT p.* FROM posts p JOIN tickets t ON p.ticket_id = t.id
-               WHERE t.work_no = ? AND p.kind = 'notice' AND p.summary LIKE '%クローン%'`,
+               WHERE t.work_no = ? AND p.kind = 'notice'`,
             )
             .all(post.hub.work_no) as { author_kind: string; to_json: string; summary: string; refs_json: string }[];
-          assert.equal(notices.length, 1, c.name);
-          const notice = notices[0];
+          // 当該チケットの notice を全件数える。起票時の遷移通知（統括宛て）と、クローン失敗の通知（統括・監督宛て）だけ
+          assert.equal(notices.length, 2, `${c.name}: ${JSON.stringify(notices.map((n) => n.summary))}`);
+          const creation = notices.filter((n) => n.summary.includes('起票しました（遷移 No.1）'));
+          assert.equal(creation.length, 1, c.name);
+          assert.deepEqual(JSON.parse(creation[0]?.to_json ?? 'null'), ['orchestrator']);
+          const failureNotices = notices.filter((n) => !creation.includes(n));
+          assert.equal(failureNotices.length, 1, c.name);
+          const notice = failureNotices[0];
           assert.ok(notice !== undefined);
           assert.equal(notice.author_kind, 'hub');
           assert.deepEqual((JSON.parse(notice.to_json) as string[]).sort(), ['orchestrator', 'supervisor']);
@@ -2272,9 +2278,11 @@ describe('Issue 5 通しの1回目を受けた修正（A-11〜A-13）', () => {
         startPeriodicMergeCheck: false,
       });
       const clients: Client[] = [];
+      const orchClosers: (() => Promise<void>)[] = [];
       try {
         const orchToken = readFileSync(path.join(tmpHome, 'orchestrator-token'), 'utf8').trim();
         const orchConn = await connectInMemoryMcp(handle.hub, orchToken, orchToken);
+        orchClosers.push(() => orchConn.close());
         const post = await callMcpTool<{ work_no: string }>(orchConn.client, 'post_contract', {
           idempotency_key: 'i5a12_post_001',
           project: 'demo',
@@ -2376,6 +2384,9 @@ describe('Issue 5 通しの1回目を受けた修正（A-11〜A-13）', () => {
       } finally {
         for (const c of clients) {
           await c.close().catch(() => undefined);
+        }
+        for (const close of orchClosers) {
+          await close().catch(() => undefined);
         }
         await handle.close();
       }
