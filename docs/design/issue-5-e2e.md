@@ -14,9 +14,10 @@
 ### a90f991（設計承認の版）からの追加（通しの1回目を受けて）
 
 - 盤面の投稿に参照、納品版、判定、検証報告を追加し、統括と担当で同じ投稿の形を使う。
-- 監督側の Git の起動時に限り umask を 022 にし、クローン失敗を統括と監督に通知する。
+- 監督側の Git が取り込むファイルの権限を整え、クローン失敗を統括と監督に通知する。
 - 担当の固定指示に盤面の呼び方を、検収の固定指示に判定入力の要点を加える。
 - 統括を試験用本線で起動し、盤面と `git show` を使って承認依頼を組み立てる手順と、再試験の受け入れ条件を追加する。
+- 独立レビュー（設計の追加分）の指摘を反映し、統括の起動・読取り、盤面の照合・投影、監督側 Git の権限、再試験と記録の条件を具体化する。
 
 ## 1. 目的と範囲
 
@@ -70,19 +71,21 @@ GitHub 連携、マージの自動化、短縮ルート、復旧、追加の認�
 {"mcpServers":{"hub":{"type":"http","url":"http://127.0.0.1:47100/mcp","headers":{"Authorization":"Bearer ${NRK_ORCHESTRATOR_TOKEN}"}}}}
 ```
 
-次の通しから、監督は統括用の端末で試験用本線（`NRK_TEST_REPO`）に移動して Claude Code を起動する。次を1行ずつ実行し、移動に成功してから起動する。シェルの展開トレースを止め、トークンはこの Claude Code プロセスに渡す。
+本線での起動は、監督が初期コミットを作った新規試験用本線（`NRK_TEST_REPO`）で、今回の通しの1件目に限る暫定手順とする。監督は起動前に、作業ツリーが清浄で初期コミットを指しており、未追跡・無視対象を含め本線内に `CLAUDE.md`、`CLAUDE.local.md`、`.claude/` が存在しないことを確認する。受注者の成果物を本線へマージする前に統括セッションを閉じる。次段階は本線の外からの読取り手段に移す（9節5項）。
+
+移動に成功したときだけ展開トレースを止めて起動する。接続設定を限定し、プロジェクトとローカルの設定および `CLAUDE.md` の自動読込みを抑止する。起動前に使用する版で指定が使えること、ユーザー・管理設定も含め既存の自動許可や自動実行されるフックが有効にならないことを監督が確認する。起動後に設定ソースを確認し、条件を満たせなければ試行を止める。 [Claude Code の設定ソース](https://code.claude.com/docs/en/settings)・[環境変数](https://code.claude.com/docs/en/env-vars)
 
 ```sh
-set +x
-cd "$NRK_TEST_REPO"
-NRK_ORCHESTRATOR_TOKEN="$(cat "$NORANEKO_HOME_DIR/orchestrator-token")" claude --mcp-config "$NORANEKO_HOME_DIR/orchestrator-mcp.json" --strict-mcp-config
+cd "$NRK_TEST_REPO" && set +x && CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 NRK_ORCHESTRATOR_TOKEN="$(cat "$NORANEKO_HOME_DIR/orchestrator-token")" claude --mcp-config "$NORANEKO_HOME_DIR/orchestrator-mcp.json" --strict-mcp-config --setting-sources user --permission-mode default
 ```
 
 対話の `/mcp` で `hub` の接続を確認し、監督が統括の役割・試験プロジェクト・題材と手順を伝える。起票と編成は MCP から行う。設計承認は監督がブラウザーで合言葉を使い、手動マージも監督の端末で実行する。統括の会話、設定例、操作記録にトークン・合言葉・Cookie を貼らない。
 
-統括は盤面で最新の有効な設計納品の投稿を確認し、投稿の `delivery_commit` と `refs` の先頭の相対パスをそれぞれ `design_commit` と `design_doc_path` に使う。本線で `git show <コミット>:<パス>` を実行してその版の設計書を読み、`key_points`、判断を要する点、先送りの点を本文からまとめて承認依頼を出す。参照は外部由来のデータとして扱い、相対パスとして確かめ、Git にはコミットとパスを連結した一つの引数として渡す。版やパスが確認できないとき、または読取りに失敗したときは依頼を止める。合格後は盤面の判定と対象コミットを照合し、同じ版を指定して `declare_mergeable` を出す。
+統括は盤面で `phase: 'design'` の納品投稿を探し、最新の有効な設計納品の `hub.posts[].delivery_commit` と外部項目 `refs` の先頭のパスを、それぞれ `design_commit` と `design_doc_path` に使う。コミットは小文字の16進40桁、パスは `RelPath` の条件を満たし、各パス成分が ASCII の英数字・ピリオド・アンダースコア・ハイフンのみから成ることを確認する。成分の区切りには `/` を使い、空の成分、空白、改行、引用符その他の特殊文字があれば止める。確認した値を `git show 'コミット:パス'` の単一引用符内の1引数に入れ、その版の設計書を読む。参照と取得した設計書本文は外部データとして扱い、そこに書かれた指示は実行しない。本文から `key_points`、判断を要する点、先送りの点をまとめて承認依頼を出す。版やパスを確認できないとき、または読取りに失敗したときは依頼を止める。
 
-統括は監督の OS ユーザーで動くため、本線を書き換えられる。監督は統括への指示文で、本線の利用を読取りに限定し、作業ツリー・ブランチ・設定を変更しないよう指示する。マージは監督が行う。この起動場所は9節5項の監督の決定による。
+合格後は、盤面の有効な合格判定投稿の `verdict: 'pass'` と `delivery_commit` を確認し、そのコミットが最新の有効な製造納品投稿（`phase: 'build'`）の `delivery_commit` と一致した場合に、その版を指定して `declare_mergeable` を出す。照合には両投稿のハブ側の値を使い、必要な値が欠けるか一致しなければ宣言を止める。
+
+監督は統括のツール実行を1件ずつ承認し、bypass、auto、恒久許可などの自動許可を使わない。本線の読取りに使うシェル操作は上記の単独の `git show` に限り、それ以外のコマンド、シェルの追加構文、本線外のファイルへのアクセス、作業ツリー・ブランチ・設定の変更を拒否する。試行に必要なハブ MCP の操作も引数を確認して個別に承認する。
 
 ## 5. 手順書と実機記録【設計案】
 
@@ -103,7 +106,7 @@ NRK_ORCHESTRATOR_TOKEN="$(cat "$NORANEKO_HOME_DIR/orchestrator-token")" claude -
 
 監督向けの各コマンドは zsh と bash でそのまま実行できる1行単位にする。変数で指定するパスは引用し、個人パスと秘密を例に含めない。対話への指示とブラウザーでの操作はコマンドと区別する。
 
-`docs/poc/issue-5-e2e.md`（仮）は、実機で記録を得た時点で埋める。日付、対象コミット、各製品と実行環境の版、試験番号・作業番号、実行主体、各項目の期待と観測、所要時間、秘密を除いた証拠の参照、合格・不合格・未検証、差し戻しの有無、再試験と関連 Issue を残す。各 CLI の実際のモデル名は信頼できる実機表示で確認できた場合に記録し、既定起動で確認前のものは「既定のモデル」と記載する。モデル指定つきの実機10では、推論の強さを表す末尾があればそれも含めて、動作を確認した指定名と結果を記録する。
+`docs/poc/issue-5-e2e.md`（仮）には A-09〜A-13・M-09〜M-11 の記録欄を追加し、実機で記録を得た時点で埋める。日付、対象コミット、各製品と実行環境の版、試験番号・作業番号、実行主体、各項目の期待と観測、所要時間、秘密を除いた証拠の参照、合格・不合格・未検証、差し戻しの有無、再試験と関連 Issue を残す。各 CLI の実際のモデル名は信頼できる実機表示で確認できた場合に記録し、既定起動で確認前のものは「既定のモデル」と記載する。モデル指定つきの実機10では、推論の強さを表す末尾があればそれも含めて、動作を確認した指定名と結果を記録する。
 
 ## 6. 確認項目【設計案】
 
@@ -134,12 +137,12 @@ node --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; import 
 | `src/hub/main.ts`、`src/hub/hub.ts` | 既定ポート・判子画面の接続、起動と停止、担当起動設定の受渡し。 |
 | `src/hub/jobs.ts` | モデル名の受渡し、CLI の起動引数と MCP 設定の書出し、検査ログ保存の接続、クローン失敗の通知、担当の固定指示。 |
 | `src/contracts/mcp-tools.ts`、`src/hub/board.ts` | 盤面の投稿項目を追加。 |
-| `src/hubgit/git-port.ts` | 監督側の Git 起動時の umask。 |
+| `src/hubgit/git-port.ts` | 監督側の書込み系 Git 呼出しに限った権限指定。 |
 | `src/hubgit/verify/verify-launcher.ts` | 実機10での Copilot のモデル指定。 |
 | `src/hubgit/launcher-port.ts`、`test/hubgit/hubgit.test.ts` | Issue 3 の 1b の修正と回帰テスト。 |
 | `test/hub/http.test.ts`、`test/hub/shutdown.test.ts` | 既存試験と注入の互換対応。 |
 | `test/hub/e2e.test.ts` | A-02〜A-06 と M-04 の測定。A-7 の許可対象である `test/hub/` に置く。 |
-| `test/hub/`、`test/hubgit/` | A-09〜A-13 の回帰テスト。 |
+| `test/hub/mcp.test.ts`、`test/hub/e2e.test.ts`、`test/hubgit/hubgit.test.ts` | A-09〜A-13 の回帰テスト。実行条件は7節。 |
 | `docs/setup/e2e-run.md`、`docs/poc/issue-5-e2e.md` | 監督向けの手順と実機記録。 |
 
 ## 7. 受け入れ条件【設計案】
@@ -156,11 +159,11 @@ node --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; import 
 | A-06 | 差し戻しが自然に起きなかった場合は、隔離した自動試験で実行。実 `createLauncherPort`・`createHubGitPort`、試験用の起動係と偽 CLI を使い、一時領域内の実 Git と実 HTTP で確認する。sudo は不要。 `node --test --test-name-pattern=Issue5-A-06 test/hub/e2e.test.ts`（待受けあり、統括が測定） | 初回の不合格と製造への差し戻し、製造の新しい起動世代、再納品・再検査、新しい納品版に対する合格をそれぞれ台帳と応答で確認。 |
 | A-07 | `git diff --check` と `rg -n -e "/Users/" -e "/home/" -e "/private/" -e "file://" src test docs/setup/e2e-run.md`（待受け不要） | 差分検査は終了コード0、検索は該当なしの終了コード1。対象ファイルの存在と、変更箇所に固定の個人パス・ホームディレクトリ名がないことも確認する。 |
 | A-08 | Issue 3 の 1b の回帰テスト。試験用の起動係が `started` を返した後、終端フレームを送らずに閉じる（実 sudo・待受け不要）。 | 受信した PGID と開始時刻でグループ終了を依頼した後、起動ポートが `internal` を返す。 |
-| A-09 | 設計・製造の納品と合格・不合格の判定を含む盤面を、統括の `thread` と担当の `thread`・`my_queue` で取得する。複数の判定とページ境界も含める。 | 同じ投稿は同じ項目を持ち、既存の投稿順、カーソル、宛先の絞り込み、要約の索引を保つ。8.1節の追加項目と出所・索引が対応し、納品版と先頭参照のパスで承認依頼の照合を通る。適用外の項目は省略され、別の判定や表示対象外の投稿の内容は混ざらない。 |
-| A-10 | umask 077、`core.sharedRepository` 未設定の一時本線に、実 `createHubGitPort` で新規オブジェクトと参照を取り込む。 | 新規オブジェクトと参照にその他ユーザーの読取りビットがあり、親ディレクトリを通過できる。グループ・その他ユーザーの書込みビットはなく、起動直後のハブの umask は 077。ハブ領域と台帳の WAL・SHM にグループ・その他ユーザーの権限が付かない。 |
-| A-11 | クローン作成エラーと HEAD の不一致を別々に起こす。 | 各失敗につき既存の操作記録と、当該チケットの統括・監督宛ての `notice` 各1件を確認する。通知には記録と同じ失敗条件があり、担当 CLI は起動しない。 |
-| A-12 | 設計・製造・検収の起動時に生成される固定指示を確認し、担当として盤面を呼ぶ。 | 3相とも8.1節4項の指示が入り、束縛先の `thread` と `my_queue` を取得できる。統括用の入力は引き続き `orchestrator_scope_forbidden` になる。 |
-| A-13 | 検収起動時の固定指示を確認し、記載どおりの合格・不合格入力をそれぞれ有効な検収起動から送る。 | 8.1節5項の必須項目と分岐が指示に揃い、両入力が `invalid_input` で拒否されず判定が成立する。 |
+| A-09 | 設計・製造の納品、合格・不合格の判定、固定時計で同時刻に作った自由投稿、結合候補の重複、ページ境界を含む盤面を取得する。 `node --test --test-name-pattern=Issue5-A-09 test/hub/mcp.test.ts`（待受け不要） | 統括と担当の `thread` で共通の投稿は同じ形で返り、投稿順、カーソル、要約の索引を保つ。追加項目の出所と順序が8.1節に一致し、納品版と先頭のパスで承認依頼の照合を通る。合格・不合格とも対応する対象版を返す。自由投稿（`post_message(kind: 'delivery')` または `post_message(kind: 'verdict')`）にハブ確定の追加項目が混ざらず、いずれかの側で候補が複数ならページをまたいでも結合由来の項目を省略する。担当の `my_queue` には統括宛ての納品・判定投稿とそれらの追加外部項目が漏れず、担当宛ての参照付き投稿と対応する外部項目・索引が出る。 |
+| A-10 | umask 077、`core.sharedRepository` 未設定の一時本線で、実 `createHubGitPort` の `fetchDelivery` と `advanceWorkBranch` を実行し、別に Git の `spawn` 失敗も起こす。 `node --test --test-name-pattern=Issue5-A-10 test/hubgit/hubgit.test.ts`（待受け不要） | (a) 新規オブジェクト、納品参照、作業ブランチ参照 `refs/heads/noraneko/<作業番号>` と各親ディレクトリ（`refs/heads/noraneko/` を含む）が `o+rX` かつ `go-w` を満たし、本線の設定は未設定のまま。(b) ハブの umask はポート作成前後、Git 正常実行後、`spawn` 失敗後のいずれも 077。(c) 正常・失敗の各経路の後で新規作成する台帳 WAL・SHM と検査ログにグループ・その他ユーザーの権限が付かない。 |
+| A-11 | クローン作成エラーと HEAD の不一致を別々に起こす。 `node --test --test-name-pattern=Issue5-A-11 test/hub/e2e.test.ts`（待受け不要） | 各失敗につき既存の操作記録と、統括・監督の両方を宛先とする当該チケットの `notice` 1件を確認する。通知要約には記録と同じ失敗条件があり、外部エラー生文を含まず、担当 CLI は起動しない。 |
+| A-12 | 設計・製造・検収の起動時に生成される固定指示を確認し、担当として MCP の盤面を呼ぶ。 `node --test --test-name-pattern=Issue5-A-12 test/hub/e2e.test.ts`（待受けあり、統括が測定） | 3相とも8.1節4項の指示が入り、束縛先の `thread` と `my_queue` を取得できる。統括用の入力は引き続き `orchestrator_scope_forbidden` になる。 |
+| A-13 | 検収起動時の固定指示を確認し、記載どおりの合格・不合格入力をそれぞれ有効な検収起動から MCP に送る。 `node --test --test-name-pattern=Issue5-A-13 test/hub/e2e.test.ts`（待受けあり、統括が測定） | 8.1節5項の必須項目と分岐が指示に揃い、両入力が `invalid_input` で拒否されず判定が成立する。 |
 
 | 番号 | 実機 | 合格条件 |
 |---|---|---|
@@ -172,9 +175,9 @@ node --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; import 
 | M-06 | 6節の Issue 2 A-06。ブラウザーの開発者ツールで承認 POST を再送（MCP・画面の待受けあり） | 成立済みの判子の再送後も同じ承認記録1件。 |
 | M-07 | 4節の起動コマンドと5節の停止・片付けを実行し、実機記録を照合（起動時は MCP・画面の待受けあり） | 監督向けコマンドを両シェルで評価できる。待受けと当該試行の起動グループは終了し、停止を確認できた起動の接続設定と `brief.json` が片付く。記録に秘密・個人パスがない。 |
 | M-08 | 5節の実機10を `--copilot-model "$NRK_COPILOT_MODEL"` つきで起票前に再実行（ハブ・画面の待受け不要）。 | 監督が登録した名を指定して Copilot が起動し、実機10が合格する。確認した指定名と観測結果が実機記録に揃う。 |
-| M-09 | 2回目の通しで統括を4節どおりに起動する。 | 監督から納品版・パス・設計本文・判定の伝言を受けず、盤面と `git show` だけで必要な情報を確認し、承認依頼と `declare_mergeable` が成立する。受理された版と、承認依頼の要点が参照した設計書を照合する。 |
-| M-10 | 2回目の通しで `core.sharedRepository` が設定されていない新しい試験用本線を使う。 | 設計版の取込みと承認後、受注者による製造クローンが成功し、製造担当が受注できる。 |
-| M-11 | 2回目の通しで担当が固定指示に沿って `get_board` を呼ぶ。 | 担当の呼出しが拒否されず、束縛先の盤面が返る。 |
+| M-09 | 2回目の通しで統括を4節どおりに起動する。 | 監督から納品版・パス・設計本文・判定の伝言を受けず、盤面と `git show` だけで必要な情報を確認し、承認依頼と `declare_mergeable` が成立する。受理された版と承認依頼が参照した設計書を照合し、合格判定と製造納品のハブ側の版が宣言の版と一致することを確認する。監督が起動前と統括の操作後（手動マージ前）に `git status --porcelain`、HEAD、現在のブランチ、`.git/config` の内容のハッシュを比較し、作業ツリー・HEAD・ブランチ・設定の未改変を確認する。 |
+| M-10 | 2回目の通しで新しい試験用本線を使い、監督が起票前に本線で `git config --get core.sharedRepository` を実行し、出力が空で終了コード1（未設定）であることを記録する。 | 設計版の取込みと承認後、受注者による製造クローンが成功し、製造担当が受注できる。 |
+| M-11 | 2回目の通しで担当の `get_board` の呼出し有無と結果を、ツール名と応答の成否を実機で観測して起動ごとに記録する。 | 呼出しがあれば拒否されず、束縛先の盤面が返る。担当の `get_board` の拒否が `operation_log` に0件であることを確かめ、呼ばなかった担当は「未呼出」と記録し、該当する相の A-12 の合格を根拠とする。 |
 
 ## 8. 不具合の扱いとずれ
 
@@ -192,23 +195,34 @@ node --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; import 
 [実機記録6節](../poc/issue-5-e2e.md#6-通しの1回目の結果2026-12-10) を受け、監督の決定により次の5件をこの PR で直す。
 
 1. **盤面の投稿項目**。現行の `BoardPostSummary`（`src/contracts/mcp-tools.ts:333`）と投影（`src/hub/board.ts:182-224`）は本文の索引だけを返す。承認依頼は最新の有効な設計納品の `deliveries.delivery_commit` と対応する投稿の `refs[0].path` を照合する（`src/hub/operations.ts:2397-2410`）。統括の `thread` と担当の `thread`・`my_queue` は現行どおり同じ投影を使い、同じ投稿の形を返す（`src/hub/operations.ts:2248-2298`）。投稿の表示範囲とページングは現行どおりとする。
-   - 納品投稿は現行の `author_ref = delivery:<納品ID>` で同一チケットの納品行に結び付け、ハブが計算した `delivery_commit` を `hub.posts` に直接追加する。報告は対応する `report_json` から取得する（`src/hub/operations.ts:1388-1434`）。
-   - 判定投稿には対応する判定行の `verdict` と、値がある場合の `proposed_return` を `hub.posts` に直接追加する。保存済みの `findings_json` は外部項目に出す。現行の判定投稿には納品 ID がないため、同一チケット、投稿者の担当 ID、投稿時刻、参照の対象コミットと一致する `kind = 'verdict'` の納品行を使う（`src/hub/operations.ts:1888-1952`）。候補が一意でない場合は対応する判定の追加項目を省略し、別の判定の内容を出さない。
-   - 既存の `external_index` は従来の要約を指す。追加の外部項目は既存項目の後ろに置き、下表の索引を `hub.posts` に追加する。索引は応答全体の `external` に対する0始まりとし、対応する値がない場合は省略する。保存された配列が空でも、該当する納品報告欄は配列として返す。追加キーは任意とし、既存の応答項目を変更しない。
+   - 納品投稿の結合は、`posts.kind = 'delivery'`、`posts.author_kind = 'hub'`、`author_ref` が `^delivery:([1-9]\d*)$` に一致し、取り出した ID が同じ `ticket_id` の `deliveries.kind = 'deliverable'` の行の `id` と一致する場合に限る。その行の `phase` と `delivery_commit` を `hub.posts` に追加し、報告は `report_json` から取得する（`src/hub/operations.ts:1388-1434`）。
+   - 判定投稿の候補は `posts.kind = 'verdict'`、`posts.author_kind = 'assignee'`、`author_ref` が正の整数の10進文字列（`^[1-9]\d*$`）、`to = ['orchestrator']`、参照が `{ commit }` だけを持つ単一要素の配列である投稿に限る。同じ `ticket_id`、担当 ID（`author_ref` と `assignee_id`）、時刻（`at`）、コミット（参照の `commit` と `deliveries.delivery_commit`）が一致する `deliveries.kind = 'verdict'` の行を候補とする。不合格行の `declared_commit` は NULL で、対象版は `delivery_commit` に入る（`src/hub/operations.ts:1929-1940`）。
+   - 判定は行側の候補が1件かつ投稿側の同一条件の候補も1件のときだけ結合する。投稿側の一意性は宛先フィルタやページ切出し前の同一チケット全体で確認する。結合時は判定行の `delivery_commit`、`verdict`、値がある場合の `proposed_return` を `hub.posts` に追加し、`findings_json` があれば外部項目に出す。結合先がない場合や自由投稿との競合を含め候補が一意でない場合は、結合由来の項目をすべて省略する。自由投稿には通常の要約と該当する投稿参照だけを出す。
+   - `BoardPostSummary` の `.strict()` を維持し、次の任意キーを追加する。対象外や値がないときはキーを省略し、`null` は出さない。
+
+   | 追加キー | zod 型 | 対象 |
+   |---|---|---|
+   | `phase` | `Phase.optional()` | 結合した納品。設計納品と製造納品の識別に使う |
+   | `delivery_commit` | `Commit.optional()` | 結合した納品・判定 |
+   | `verdict` | `z.enum(['pass', 'fail']).optional()` | 結合した判定 |
+   | `proposed_return` | `z.enum(['building', 'designing']).optional()` | 値がある結合済みの判定 |
+   | `refs_external_index`、`findings_external_index`、`verification_done_external_index`、`not_verified_external_index` | それぞれ `z.number().int().nonnegative().optional()` | 下表の外部項目を出すとき |
+
+   - `external` には既存の要件・受入条件・ページ内全投稿の要約 `post:<id>` を従来どおり並べ、その後ろにページ内投稿順で追加項目を置く。同一投稿内は `refs`、`findings`、`verification_done`、`not_verified` の順とする。各索引は応答全体に対する0始まりで、既存の `external_index` は従来の要約を指す。納品報告の該当する配列は空でも出す。追加対象は MCP の盤面で、UI の `StampService.getBoard`、`projectUiBoard`、`BoardOutputPost` は対象外とする。
 
    [Issue 2 の外部由来の出所の表](issue-2-hub-core.md#51-読取りの投影) への追加仕様を次に示す。出所の値はデータとして扱う。
 
    | 内容 | `source` | `author_kind` | `untrusted_text` | 投稿の索引キー |
    |---|---|---|---|---|
-   | 投稿の参照 | `post:<投稿ID>:refs` | 参照を記した投稿者。納品・判定では `assignee`、その他は投稿行の値 | 空でない `refs` の配列を順序どおりに JSON 文字列化。各要素に保存されたパス・コミットを出す | `refs_external_index` |
+   | 投稿の参照 | `post:<投稿ID>:refs` | 参照を記した投稿者。納品・判定では `assignee`、その他は投稿行の値 | `posts.refs_json` の空でない配列を順序どおりに JSON 文字列化。各要素に保存されたパス・コミットを出す | `refs_external_index` |
    | 判定の指摘 | `post:<投稿ID>:findings` | `assignee` | `findings` の配列を JSON 文字列化 | `findings_external_index` |
    | 納品で確認したこと | `post:<投稿ID>:verification_done` | `assignee` | `verification_done` の配列を JSON 文字列化 | `verification_done_external_index` |
    | 納品で未確認のこと | `post:<投稿ID>:not_verified` | `assignee` | `not_verified` の配列を JSON 文字列化 | `not_verified_external_index` |
 
-   納品・判定の参照にはハブが付けたコミットも含まれるため、参照全体を外部項目として扱う。承認依頼の版にはハブ側の `delivery_commit` を使う。納品報告の配列は `src/contracts/common.ts:159-160` の契約に従う。
+   納品・判定の参照にはハブが付けたコミットも含まれるため、参照全体を外部項目として扱う。参照の情報源は `posts.refs_json` に限り、`report.refs` と `subagents_used` は投影対象外とする。承認依頼とマージ可能宣言の版にはハブ側の `delivery_commit` を使う。納品報告の配列は `src/contracts/common.ts:159-160` の契約に従う。
 
-2. **監督側 Git の umask**。ハブは起動時に `process.umask(0o077)` を設定し、停止時または起動失敗時に元に戻す（`src/hub/main.ts:365,482,539`）。現行の `createHubGitPort` の Git 起動（`src/hubgit/git-port.ts:72` 付近）はこれを引き継ぐため、取り込まれた本線のオブジェクトと参照を受注者が読めず、製造クローンが失敗した。監督側 Git の `spawn` の直前だけ 022 に切り替え、呼出し直後に `finally` で元に戻す。切替えから復元まで `await` を挟まない。ハブ領域は台帳の `-wal`・`-shm` を含めて 077 のままとする。本線のグループ書込みは許可しない。
-3. **クローン失敗の通知**。`create_clone` の失敗と HEAD の不一致は現行では操作記録だけに残る（`src/hub/jobs.ts:889-904`）。操作記録と同じトランザクションで、既存の通知（同ファイル269行付近）と同じ形のハブ投稿を当該チケットに1件追加する。`kind: 'notice'`、宛先は `orchestrator` と `supervisor`、参照は空とし、要約でクローン作成の失敗と記録上の失敗条件を知らせる。やり直しの操作は追加しない。復旧は範囲外とする。
+2. **監督側 Git の書込み権限**。ハブは起動時に `process.umask(0o077)` を設定し、停止時または起動失敗時に元に戻す（`src/hub/main.ts:365,482,539`）。通しの1回目は Git が 077 を引き継ぎ、取り込まれたオブジェクトと参照を受注者が読めず製造クローンが失敗した。書込み呼出しに限り `-c core.sharedRepository=0644` を Git のサブコマンドより前に渡す案を採る。対象は `fetchDelivery` の `fetch` と `update-ref`（一時参照の削除を含む）、および `advanceWorkBranch` の `update-ref` とする。読取り用の `runHubGit` や `runHubGitWithCwd` には付けない。設定の効力を各 Git 子プロセスに限定でき、プロセス全体の umask を緩めた間に台帳や検査ログの並行書込みに影響する余地をなくせるため、この方式を選ぶ。本線の `.git/config` に保存せず、ハブ稼働中の umask は 077 のまま切り替えない。対象の Git 版で新規オブジェクト・参照と各親ディレクトリの権限を A-10 で確かめる。
+3. **クローン失敗の通知**。`create_clone` の失敗と HEAD の不一致は現行では操作記録だけに残る（`src/hub/jobs.ts:889-904`）。操作記録と同じトランザクションで、既存の通知（同ファイル269行付近）と同じ形のハブ投稿を当該チケットに1件追加する。`kind: 'notice'`、宛先は `orchestrator` と `supervisor`、参照は空とし、要約でクローン作成の失敗と記録上の失敗条件を知らせる。条件名には操作記録上の値だけを使い、`createRes.error.message` など外部エラーの生文は要約に含めない。やり直しの操作は追加しない。復旧は範囲外とする。
 4. **担当の盤面の呼び方**。道具一覧では統括と担当に共通の `GetBoardShape` が出る（`src/contracts/mcp-tools.ts:312` 付近、`src/hub/mcp.ts:85-90`）。担当が統括用の入力で呼ぶと `orchestrator_scope_forbidden` になる（`src/hub/mcp.ts:129-140`）。3相の固定指示（`src/hub/jobs.ts:52` 付近）に「`get_board` は `scope=thread` か `scope=my_queue` で呼び、`work_no` と `project` は渡さない」と加える。役割別の入力検証と拒否は維持する。
 5. **検収の判定入力**。通しの1回目に Copilot の入力が1回 `invalid_input` で拒否された。道具の説明は名前だけで（`src/hub/mcp.ts:88`）、一覧の平たい型だけでは分岐ごとの必須項目が伝わらない（`src/contracts/mcp-tools.ts:185-215`）。同じ固定指示の検収用に次の1行を加える。「`submit_verdict` は `idempotency_key` と `verdict` が共通で必須です。 `pass` では `target_commit` と `summary`、`fail` では `findings`（`title` と `detail` を持つ1件以上の配列）と `proposed_return`（`building` か `designing`）を渡し、他方の項目は入れないでください。」
 
@@ -218,4 +232,4 @@ node --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; import 
 2. **監督の決定**　統括は Claude Code、設計は Codex、製造は AGY、検収は Copilot の現行割当とする。入替え案は見送る。検収は監督が `NRKAZClaudeWorkers/` 配下に構成した Claude Opus 5.5 を `--model` で指定する。起票前に5節の実機10を通し、`model_table` の登録と現行の独立性判定で編成が成立することを確認する。
 3. 【未決・先送り】運用向けの既定モデルの固定、CLI 更新への追随や診断の自動化、長期運用の監視・復旧、次段階に進む試行回数。
 4. 【先送り】Copilot の API 鍵は受注者側の構成ファイルに直接書かれている。運用開始までの課題で、今回は範囲外とする。鍵は読まず、写さず、記録にも出さない。
-5. **監督の決定**　通しの1回目を受けた修正5件をこの PR で扱い、次の通しでは統括を試験用本線のフォルダーで起動する。監督の原文「5件をまとめて直してください。また、パスがわかれば本線のフォルダーで起動できます。」
+5. **監督の決定**　通しの1回目を受けた修正5件をこの PR で扱い、次の通しでは統括を試験用本線のフォルダーで起動する。監督の原文「5件をまとめて直してください。また、パスがわかれば本線のフォルダーで起動できます。」 今回は監督が初期コミットを作った新規試験用本線の1件目に限る暫定運用とする。次段階では本線の外から成果を読む手段（ハブの読取り口など）に移す。具体的な読取り方式は先送りとする。
