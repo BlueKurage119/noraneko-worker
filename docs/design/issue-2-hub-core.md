@@ -6,7 +6,7 @@
 
 ### 0.1 位置づけ
 
-[最初に作る範囲](first-build-scope-0.1.md)のハブ本体を対象とする。[Issue 1 の取決め](issue-1-contracts-scaffold.md)とその実体である `src/contracts/` を使う。状態・遷移・役割の根拠は[要件定義書](../requirements/noraneko-requirements-1.0.md)の表4-3・4-4・4-5。処理番号は[基本設計書](noraneko-basic-design-0.1.md)による。本書の実装方法は【設計案】とする。
+[最初に作る範囲](first-build-scope.md)のハブ本体を対象とする。[Issue 1 の取決め](issue-1-contracts-scaffold.md)とその実体である `src/contracts/` を使う。状態・遷移・役割の根拠は[要件定義書](../requirements/noraneko-requirements.md)の表4-3・4-4・4-5。処理番号は[基本設計書](noraneko-basic-design.md)による。本書の実装方法は【設計案】とする。
 
 ### 0.2 監督が決めたこと（ヒアリングの結果）
 

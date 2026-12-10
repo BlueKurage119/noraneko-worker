@@ -1,15 +1,15 @@
 # 基本設計書 版0.1 整合確認・修正報告（Neon、2026-12-09）
 
-- 対象：`docs/design/noraneko-basic-design-0.1.md`（版0.1、査読2巡目の反映後）
-- 参照した文書：`docs/requirements/noraneko-requirements-1.0.md`、`docs/design/review/review2-fable.md`、`review2-astra.md`、`review2-carbon.md`、`review2-response.md`
+- 対象：`docs/design/noraneko-basic-design.md`（版0.1、査読2巡目の反映後）
+- 参照した文書：`docs/requirements/noraneko-requirements.md`、`docs/design/review/review2-fable.md`、`review2-astra.md`、`review2-carbon.md`、`review2-response.md`
 - 作業ブランチ：`neon/consistency`
-- 変更したファイル：`docs/design/noraneko-basic-design-0.1.md`、本書 `docs/design/review/neon-consistency-report.md`（2ファイルのみ）
+- 変更したファイル：`docs/design/noraneko-basic-design.md`、本書 `docs/design/review/neon-consistency-report.md`（2ファイルのみ）
 
 ---
 
 ## 1. 直したもの
 
-行番号は、修正後の `docs/design/noraneko-basic-design-0.1.md` の目安である。
+行番号は、修正後の `docs/design/noraneko-basic-design.md` の目安である。
 
 ### 1.1 番号・参照・日付の訂正
 
@@ -121,8 +121,8 @@
 ## 4. 自己検証の結果
 
 1. **寄せた先の記述の実在確認**：修正した全箇所（コミット3件、計34置換）について、寄せた先の記述が基本設計書または要件定義書に実在することを読み直して確認した。
-2. **変更ファイルの範囲確認**：`git diff main --stat` により、変更が `docs/design/noraneko-basic-design-0.1.md` と `docs/design/review/neon-consistency-report.md` の2ファイルのみであることを確認した。
-3. **未定義の番号参照の確認**：修正後の `docs/design/noraneko-basic-design-0.1.md` に対し、`DD-`、`DQ-`、`PR-`、`DT-`、`IF-`、`UI-`、`表D`、`REQ-`、`BR-`、`AC-`、`Q-`、`T-`、`NFR-`、`GOAL-` の全参照を機械点検した。
+2. **変更ファイルの範囲確認**：`git diff main --stat` により、変更が `docs/design/noraneko-basic-design.md` と `docs/design/review/neon-consistency-report.md` の2ファイルのみであることを確認した。
+3. **未定義の番号参照の確認**：修正後の `docs/design/noraneko-basic-design.md` に対し、`DD-`、`DQ-`、`PR-`、`DT-`、`IF-`、`UI-`、`表D`、`REQ-`、`BR-`、`AC-`、`Q-`、`T-`、`NFR-`、`GOAL-` の全参照を機械点検した。
    - `表D` の未定義参照は 2件（`表D4`、`表D6`）から **0件** になった。
    - `AC-` の未定義参照は 2件（`AC-023`、`AC-034`）から **1件**（`AC-023`：4.10 Q-07 にある要件定義書 付録A Q-07 原文の引用のみ）に減った。
    - その他の番号（`DD-`、`DQ-`、`PR-`、`DT-`、`IF-`、`UI-`、`REQ-`、`BR-`、`Q-`、`T-`、`NFR-`、`GOAL-`）の未定義参照は **0件** で、増加はない。

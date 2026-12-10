@@ -6,8 +6,8 @@
 
 ### 0.1 位置づけ
 
-- 対象は GitHub の Issue 1 である。範囲の正は [first-build-scope-0.1.md](first-build-scope-0.1.md)（以下「範囲書」）による。
-- 節・表・処理・データの番号（3.4、表D6-2、PR-、DT-、DD- など）は、[基本設計書](noraneko-basic-design-0.1.md)（版0.1。以下「基本設計書」）のものである。状態と遷移の番号は、[要件定義書](../requirements/noraneko-requirements-1.0.md)の表4-3・表4-4・表4-5 のものである。
+- 対象は GitHub の Issue 1 である。範囲の正は [first-build-scope.md](first-build-scope.md)（以下「範囲書」）による。
+- 節・表・処理・データの番号（3.4、表D6-2、PR-、DT-、DD- など）は、[基本設計書](noraneko-basic-design.md)（版0.1。以下「基本設計書」）のものである。状態と遷移の番号は、[要件定義書](../requirements/noraneko-requirements.md)の表4-3・表4-4・表4-5 のものである。
 - 今回は PoC である。 **この設計書で決める取決めは、監督の承認の後も【設計案】として扱う。** 「確定」とは書かない。基本設計書の【設計案】【未決】を、ここで確定したものとして扱わない。
 - 目的は、Issue 2（ハブ本体）、Issue 3（起動係・CLI・取込み・検査）、Issue 4（判子の画面）の担当が、この設計書だけを読んで、互いの入出力を決められることである。
 

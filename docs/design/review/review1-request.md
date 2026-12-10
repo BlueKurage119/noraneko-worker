@@ -4,8 +4,8 @@
 
 ## 対象と資料
 
-- 対象：`docs/design/noraneko-basic-design-0.1.md`（基本設計書 版0.1。全10章の初稿）
-- 上位の文書：`docs/requirements/noraneko-requirements-1.0.md`（要件定義書 確定版1.0。こちらは査読の対象ではない。設計書との食い違いを見つけるために読む）
+- 対象：`docs/design/noraneko-basic-design.md`（基本設計書 版0.1。全10章の初稿）
+- 上位の文書：`docs/requirements/noraneko-requirements.md`（要件定義書 確定版1.0。こちらは査読の対象ではない。設計書との食い違いを見つけるために読む）
 - 技術検証の記録：`docs/poc/` の下（必要な場合だけ）
 
 どのファイルも書き換えないでください。読むだけです。CLIの起動、sudo、ネットワークへの接続もしないでください。

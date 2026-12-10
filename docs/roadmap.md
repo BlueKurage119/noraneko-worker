@@ -4,16 +4,16 @@
 
 最初に作る範囲（段階1）の後に、何を、どの順に作るかの案である。順序と範囲は監督が決める。ここに書いた節目は、要件を足したり外したりするものではない。作る順番だけを決める。
 
-- 設計の正は [基本設計書](design/noraneko-basic-design-0.1.md)（版0.2）、要件の正は [要件定義書](requirements/noraneko-requirements-1.0.md) である。この文書は、そこにある番号（DD-、DQ-、Z-、Q-、PR-、表D8-7）を指すだけで、内容は決めない。
-- 進め方の決まりは [AGENTS.md](../AGENTS.md) と [当座の業務標準](standards/work-standard-0.1.md) による。
+- 設計の正は [基本設計書](design/noraneko-basic-design.md)、要件の正は [要件定義書](requirements/noraneko-requirements.md) である。この文書は、そこにある番号（DD-、DQ-、Z-、Q-、PR-、表D8-7）を指すだけで、内容は決めない。
+- 進め方の決まりは [AGENTS.md](../AGENTS.md) と [当座の業務標準](standards/work-standard.md) による。
 - Q-35〜Q-48 の各項目と、いまの状態は、要件定義書の付録Aを参照する。基本設計書の対応する番号は、同書の 10.7 にある。
 
 ## 1. 現在地
 
 | 済んだこと | 根拠 |
 |---|---|
-| 要件定義書　確定版 | `docs/requirements/` |
-| 基本設計書　版0.2（段階1の結果を第11章に反映） | `docs/design/noraneko-basic-design-0.1.md` |
+| 要件定義書の確定 | `docs/requirements/` |
+| 基本設計書の版0.2で段階1の結果を第11章に反映 | `docs/design/noraneko-basic-design.md` |
 | 段階1（Issue 1〜5）：取決め、ハブ本体、起動係・4CLI・納品の取込み・検査、判子の画面、通しの確認 | `main`。実機の通し2回（`docs/poc/issue-5-e2e.md`） |
 
 段階1でできること：試験用の空のリポジトリで、通常ルートの1件を、4つの CLI で起票から完了まで進める。

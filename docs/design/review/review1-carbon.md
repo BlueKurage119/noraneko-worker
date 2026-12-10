@@ -281,7 +281,7 @@
 
 - **CLIの実行・ネットワーク接続・管理者権限を要する挙動**：依頼の制約に従い、4CLI（`claude`、`codex`、`copilot`、`agy`）の起動、`sudo` の実行、ネットワーク接続は一切行っていない。したがって、各 CLI の現行バイナリの実際のオプション挙動、`-i` なし `sudo` での認証可否、Mac 再起動後のキーチェーン挙動は、設計書および `docs/poc/` 内の記録文書の読解と OS・ツールの仕様知識から評価した。
 - **外部 URL 上のアーティファクト**：引継書（`docs/handover-2026-12-04.md`）に記載されている `claude.ai` 上のホワイトボードおよび GUI モックアップ実物は、ネットワーク接続禁止のため閲覧していない（設計書第4章および表D4-8 の記述のみから確認した）。
-- **技術検証の生ログの一部**：`docs/poc/` 直下の手順書・結果記録（`poc-procedure.md`、`poc-worker.sh`、`q27-procedure.md`、`q28-procedure.md`、`q29-procedure.md`、`dq03/*`、`q17/reflog-test.sh`）および `docs/handover-2026-12-04.md`、`docs/design/open-items-research-0.1.md` は全文を読んだ。`docs/poc/q27/` 配下の検証サーバーコードや JSONL 生ログ、`docs/requirements/review/`、`docs/design/basic-design-outline-0.1.md` は今回の査読判断に必須ではなかったため読んでいない。
+- **技術検証の生ログの一部**：`docs/poc/` 直下の手順書・結果記録（`poc-procedure.md`、`poc-worker.sh`、`q27-procedure.md`、`q28-procedure.md`、`q29-procedure.md`、`dq03/*`、`q17/reflog-test.sh`）および `docs/handover-2026-12-04.md`、`docs/design/open-items-research.md` は全文を読んだ。`docs/poc/q27/` 配下の検証サーバーコードや JSONL 生ログ、`docs/requirements/review/`、`docs/design/basic-design-outline.md` は今回の査読判断に必須ではなかったため読んでいない。
 
 ---
 

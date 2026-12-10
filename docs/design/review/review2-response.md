@@ -1,6 +1,6 @@
 # 基本設計書 版0.1 査読2巡目の仕分けと対応（2026-12-09）
 
-対象：`docs/design/noraneko-basic-design-0.1.md` 版0.1（1巡目の反映の後）。F＝Fable（20件：高5、中12、低3。推論は低）、A＝Astra（codex、`gpt-6-astra`、推論 low。18件：高9、中9）、C＝Carbon（agy、`gemini-4-carbon-low`。23件：高7、中12、低4）。依頼文は `review2-request.md`。
+対象：`docs/design/noraneko-basic-design.md` 版0.1（1巡目の反映の後）。F＝Fable（20件：高5、中12、低3。推論は低）、A＝Astra（codex、`gpt-6-astra`、推論 low。18件：高9、中9）、C＝Carbon（agy、`gemini-4-carbon-low`。23件：高7、中12、低4）。依頼文は `review2-request.md`。
 
 - 2巡目の指摘の多くは、1巡目の反映で作成者が足した設計案が原因だった。直し方は、設計案を単純な形へ戻す向きにそろえた。
 - 「対応」は、設計書へ反映した結果である。反映した内容は、監督の確定がない限り【設計案】である。実機では、どれも確かめていない。**この反映の後は、査読を通していない。**
