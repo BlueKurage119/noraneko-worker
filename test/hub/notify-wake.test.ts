@@ -831,6 +831,7 @@ describe('Issue 16 A-07〜A-10b: 質問での担当の起動（回答のため�
       const cross = await orchPost(env, workNo, { kind: 'answer', summary: '取り違え', reply_to_post_id: otherQ });
       assert.equal(cross.outcome, 'rejected');
       if (cross.outcome === 'rejected') {
+        assert.equal(cross.rejection.category, 'invalid_input');
         assert.equal(cross.rejection.condition, 'invalid_reply_to');
       }
       // 回答でない投稿に回答先があれば拒否される
