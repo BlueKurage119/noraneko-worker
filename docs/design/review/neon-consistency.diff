@@ -1,7 +1,7 @@
-diff --git a/docs/design/noraneko-basic-design-0.1.md b/docs/design/noraneko-basic-design-0.1.md
+diff --git a/docs/design/noraneko-basic-design.md b/docs/design/noraneko-basic-design.md
 index ed1805d..b257177 100644
---- a/docs/design/noraneko-basic-design-0.1.md
-+++ b/docs/design/noraneko-basic-design-0.1.md
+--- a/docs/design/noraneko-basic-design.md
++++ b/docs/design/noraneko-basic-design.md
 @@ -32,6 +32,7 @@
  | 版 | 日付 | 変更の根拠 | 変更の概要 |
  |---|---|---|---|

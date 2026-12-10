@@ -4,8 +4,8 @@
 
 ## 対象と資料
 
-- 対象：`docs/design/noraneko-basic-design-0.1.md`（基本設計書 版0.1。査読1巡目の指摘を反映した後のもの）
-- 上位の文書：`docs/requirements/noraneko-requirements-1.0.md`（要件定義書 確定版1.0。査読の対象ではない）
+- 対象：`docs/design/noraneko-basic-design.md`（基本設計書 版0.1。査読1巡目の指摘を反映した後のもの）
+- 上位の文書：`docs/requirements/noraneko-requirements.md`（要件定義書 確定版1.0。査読の対象ではない）
 - 1巡目の記録：`docs/design/review/review1-response.md`（仕分けと、反映の結果。末尾の「9. 反映の結果」に、どの指摘をどこへ反映したかがある）。1巡目の指摘の本文は `review1-fable.md`、`review1-astra.md`、`review1-carbon.md`
 
 どのファイルも書き換えないでください。読むだけです。CLIの起動、sudo、ネットワークへの接続もしないでください。

@@ -1,7 +1,7 @@
 # 基本設計書 版0.1 査読結果（査読1巡目、Fable、2026-12-09）
 
-- 対象：`docs/design/noraneko-basic-design-0.1.md`（全10章と末尾の用語。全行を読んだ）
-- 上位の文書：`docs/requirements/noraneko-requirements-1.0.md`（全行を読んだ）
+- 対象：`docs/design/noraneko-basic-design.md`（全10章と末尾の用語。全行を読んだ）
+- 上位の文書：`docs/requirements/noraneko-requirements.md`（全行を読んだ）
 - 技術検証の記録：`docs/poc/` は、ファイルの一覧と、`poc-procedure.md`・`q27-procedure.md`・`q29-procedure.md` の一部（コミット、sudo、キーチェーンに触れた行）だけを検索して読んだ。
 - 行ったのは、読むことと検索だけである。CLI の起動、sudo、ネットワーク接続はしていない。実機での確認は一切していない。
 

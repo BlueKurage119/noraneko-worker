@@ -1,6 +1,6 @@
 # Issue 5 設計書　通しの確認
 
-状態【設計案】。試行の範囲は [最初に作る範囲](first-build-scope-0.1.md) の1節・5節による。個別の取決めは [Issue 2](issue-2-hub-core.md)、[Issue 3](issue-3-launcher-delivery.md)、[Issue 4](issue-4-stamp-ui.md) を引き継ぐ。
+状態【設計案】。試行の範囲は [最初に作る範囲](first-build-scope.md) の1節・5節による。個別の取決めは [Issue 2](issue-2-hub-core.md)、[Issue 3](issue-3-launcher-delivery.md)、[Issue 4](issue-4-stamp-ui.md) を引き継ぐ。
 
 ## 変更履歴
 

@@ -6,7 +6,7 @@
 
 通常ルートと差し戻し1回を通すため、受注者のユーザーで動く起動係と、監督のユーザーで動くハブ側の Git・検査ログ処理を作る。本書で提案する取決めは承認後も【設計案】とする。節・表・処理番号は、出典を付けたものを除き基本設計書の番号とする。
 
-参照：[最初に作る範囲](first-build-scope-0.1.md)、[Issue 1 設計書](issue-1-contracts-scaffold.md)、[基本設計書](noraneko-basic-design-0.1.md)、[GitHub Issue 3](https://github.com/BlueKurage119/noraneko-worker/issues/3)
+参照：[最初に作る範囲](first-build-scope.md)、[Issue 1 設計書](issue-1-contracts-scaffold.md)、[基本設計書](noraneko-basic-design.md)、[GitHub Issue 3](https://github.com/BlueKurage119/noraneko-worker/issues/3)
 
 | 番号 | 監督の決定 |
 |---|---|

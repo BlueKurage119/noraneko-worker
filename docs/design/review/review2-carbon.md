@@ -1,7 +1,7 @@
 # 基本設計書 版0.1 査読結果（査読2巡目、2026-12-09）
 
-- **査読対象**：`docs/design/noraneko-basic-design-0.1.md`（全1903行を通読）
-- **上位文書**：`docs/requirements/noraneko-requirements-1.0.md`（全1244行を通読）
+- **査読対象**：`docs/design/noraneko-basic-design.md`（全1903行を通読）
+- **上位文書**：`docs/requirements/noraneko-requirements.md`（全1244行を通読）
 - **1巡目記録**：`docs/design/review/review1-response.md`、`review1-fable.md`、`review1-astra.md`、`review1-carbon.md`（全行を通読）
 - **遵守事項**：ファイルの変更・作成、4CLI（`claude`、`codex`、`copilot`、`agy`）の起動、`sudo` の実行、ネットワークへの接続は一切行っていない。
 

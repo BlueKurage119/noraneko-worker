@@ -1,6 +1,6 @@
 # 基本設計書 版0.1 査読1巡目の仕分けと対応（2026-12-09）
 
-対象：`docs/design/noraneko-basic-design-0.1.md` 版0.1。F＝Fable（34件、推論は低）、A＝Astra（codex、`gpt-6-astra`、推論 low。36件）、C＝Carbon（agy、`gemini-4-carbon-low`。38件）。依頼文は `review1-request.md`。
+対象：`docs/design/noraneko-basic-design.md` 版0.1。F＝Fable（34件、推論は低）、A＝Astra（codex、`gpt-6-astra`、推論 low。36件）、C＝Carbon（agy、`gemini-4-carbon-low`。38件）。依頼文は `review1-request.md`。
 
 この表は**仕分けと対応の案**である。「済」と書いた行のほかは、設計書にまだ反映していない。
 
