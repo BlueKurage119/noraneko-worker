@@ -5,6 +5,7 @@ import { type HubConfig, HubConfig as HubConfigSchema, type IsoTime, type Sha256
 import type { HubGitPort, LauncherPort, StampService } from '../contracts/ports.ts';
 import type { AuthenticatedCaller, RandomBytesFn } from './auth.ts';
 import { type ChainCorruptionError, verifyApprovalChain } from './chain.ts';
+import { HubEvents } from './events.ts';
 import { type McpHttpServer, startMcpHttpServer } from './http.ts';
 import { JobCoordinator, type WorkerRuntime } from './jobs.ts';
 import { openLedger, recordOperationLog, syncProjects, withImmediateTransaction } from './ledger.ts';
@@ -94,6 +95,7 @@ export function createHub(options: CreateHubOptions): HubInstance {
   let closed = false;
   let httpServer: McpHttpServer | null = null;
   let mergeTimer: ReturnType<typeof setInterval> | null = null;
+  let eventsTimer: ReturnType<typeof setInterval> | null = null;
 
   try {
     // 1. 連鎖検証（空台帳は成功、不整合時は起動停止）
@@ -121,6 +123,13 @@ export function createHub(options: CreateHubOptions): HubInstance {
              end_reason = COALESCE(end_reason, 'killed')
          WHERE revoked_at IS NULL OR ended_at IS NULL`,
       ).run(bootAt, bootAt);
+
+      // 待ち行列はメモリにだけあるので、予約中の仕事は引き継がない。再起動の扱い（表8-1）に任せる（Issue 16。2.4.1）
+      db.prepare(
+        `UPDATE wake_requests
+         SET status = 'superseded', closed_at = ?, close_reason = 'hub_restart'
+         WHERE status IN ('pending', 'reserved')`,
+      ).run(bootAt);
 
       // 旧プロセスの in_progress を元の主体・操作・キー・要約値を維持して rejected (not_accepting) で確定する
       const interruptedEnv = makeRejectedEnvelope('not_accepting', 'hub_restarted', 'ハブの再起動により中断されました');
@@ -155,6 +164,8 @@ export function createHub(options: CreateHubOptions): HubInstance {
 
     let currentMcpUrl = options.mcpUrl ?? `http://127.0.0.1:${config.mcp_port}/mcp`;
 
+    const events = new HubEvents({ db, config, now });
+
     const jobs = new JobCoordinator({
       db,
       config,
@@ -169,6 +180,7 @@ export function createHub(options: CreateHubOptions): HubInstance {
       hubHomeDir: options.hubHomeDir,
       minAcceptTicketWorkSeq,
       isAccepting: () => accepting,
+      events,
     });
 
     const ctx: OperationContext = {
@@ -178,6 +190,7 @@ export function createHub(options: CreateHubOptions): HubInstance {
       git: options.git,
       launcher: options.launcher,
       jobs,
+      events,
       minAcceptTicketWorkSeq,
       isAccepting: () => accepting,
       onChainCorruption,
@@ -200,12 +213,25 @@ export function createHub(options: CreateHubOptions): HubInstance {
         void jobs.runMergeCheckOnce().catch(() => undefined);
       }, 5000);
       mergeTimer.unref();
+      // 統括が受け取らなかった判子待ち・一時停止の通知を、期限が来たら監督へ出す（2.2）
+      eventsTimer = setInterval(() => {
+        try {
+          events.flushPending();
+        } catch {
+          // 台帳が閉じられた後などは、次の周期に任せる
+        }
+      }, 1000);
+      eventsTimer.unref();
     };
 
     const stopPeriodicTasks = () => {
       if (mergeTimer !== null) {
         clearInterval(mergeTimer);
         mergeTimer = null;
+      }
+      if (eventsTimer !== null) {
+        clearInterval(eventsTimer);
+        eventsTimer = null;
       }
     };
 
@@ -241,6 +267,7 @@ export function createHub(options: CreateHubOptions): HubInstance {
         closed = true;
         accepting = false;
         stopPeriodicTasks();
+        events.close();
         await jobs.shutdown();
         if (httpServer !== null) {
           await httpServer.close();

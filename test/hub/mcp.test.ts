@@ -54,6 +54,7 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
         'post_message',
         'propose_roster',
         'submit_approval_request',
+        'wait_for_event',
       ]);
 
       // 起票 -> 編成 -> 設計起動

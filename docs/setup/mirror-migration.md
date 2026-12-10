@@ -307,8 +307,8 @@ cd "$NRK_TEST_REPO" && set +x && CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 NRK_ORCHESTRAT
 3. 設計担当の納品を待ち、get_board で確かめる。phase が design の最新の納品の投稿にある、ハブの delivery_commit と参照（refs）の先頭のパスを、そのまま design_commit と design_doc_path に使う。`git show <納品コミット>:<パス>` で設計書を読んでから、key_points・open_questions・deferred_points を書き、submit_approval_request で設計承認を依頼する。判子は監督が画面で押すので、押されるまで待つ。
 4. 製造担当の納品と検査、検収担当の判定を get_board で見守る。検収が不合格なら、内容を確かめて decide_return で製造へ戻す。
 5. 検収が合格したら、合格判定の投稿の delivery_commit が、phase が build の最新の納品の delivery_commit と一致することを確かめ、その版で declare_mergeable を出し、監督にマージを頼んで止まる。マージは監督が手で行う。
-納品を終えた担当は終了しているので、担当への質問は届かない。設計書や納品に疑問があれば、担当に質問せず監督に伝え、必要なら差し戻す。
-各段階で、何をしたか・次に何を待つかを短く報告し、監督の指示を待つ場面では止まること。チケットの作業番号は、起票の結果から必ず報告すること。
+起票の後は wait_for_event を呼び続け（応答の last_event_id を次の after_event_id に渡す）、出来事ごとに get_board で盤面を読んで次の手へ進む。担当に確かめたいことがあれば、宛先を付けて質問し、回答を wait_for_event で待つ。担当の質問に答えるときは、reply_to_post_id に質問の投稿の番号を入れる。判子が要る所は、監督に伝えて待つ（判子が押されたことも wait_for_event で受け取る）。
+各段階で、何をしたか・次に何を待つかを短く報告し、判子が要る所と、監督に伝えると決めた所でだけ止まること。チケットの作業番号は、起票の結果から必ず報告すること。
 ```
 
 マージの前に、作業番号 `NRK_WORK_NO` を、台帳の `awaiting_merge` のチケットから取る（手で打たない）。以降の e2e-run.md 3.2 の 5 の手順は、この値を使う。なお、試験用本線でのマージは、ハブの設定の `supervisor_git` と同じ名義で行うため、`git merge` の行に `-c user.name="$NRK_SUPERVISOR" -c user.email="supervisor@example.invalid"` を付ける（e2e-run.md の該当行にも付けてある）：

@@ -14,6 +14,7 @@ import {
   RosterRow,
   RosterSlotRow,
   TicketRow,
+  ToJson,
 } from '../contracts/ledger-schema.ts';
 import type {
   ClaimContractHubOutput,
@@ -39,13 +40,17 @@ import type {
   SubmitDeliverableInput,
   SubmitVerdictHubOutput,
   SubmitVerdictInput,
+  WaitForEventHubOutput,
+  WaitForEventInput,
 } from '../contracts/mcp-tools.ts';
+import { WAIT_FOR_EVENT_MAX_EVENTS } from '../contracts/mcp-tools.ts';
 import type { HubGitPort, LauncherPort } from '../contracts/ports.ts';
 import type { RejectCategory } from '../contracts/rejection.ts';
 import { type AuthenticatedCaller, evaluateLaunchValidity, type LaunchCaller } from './auth.ts';
 import { projectBoardThreadOrQueue, projectBoardTickets } from './board.ts';
 import { appendApprovalRecord, ChainCorruptionError, computeIdempotencyDigest } from './chain.ts';
-import type { JobCoordinator } from './jobs.ts';
+import type { HubEvents } from './events.ts';
+import type { JobCoordinator, LaunchReservation } from './jobs.ts';
 import {
   beginIdempotency,
   finishIdempotency,
@@ -62,6 +67,7 @@ import {
   reevaluateRosterIndependence,
 } from './roster.ts';
 import { applyTransition, insertPost } from './state-machine.ts';
+import { planWake, unansweredQuestions } from './wake.ts';
 
 export interface OperationContext {
   db: DatabaseSync;
@@ -70,9 +76,23 @@ export interface OperationContext {
   git: HubGitPort;
   launcher: LauncherPort;
   jobs: JobCoordinator;
+  events: HubEvents;
   minAcceptTicketWorkSeq: number;
   isAccepting: () => boolean;
   onChainCorruption: (err: ChainCorruptionError) => void;
+}
+
+// 回答のためだけの起動の識別子か（2.5.4。使える道具は get_board と種類 answer の post_message だけ）
+export function isAnswerOnlyLaunch(caller: AuthenticatedCaller): boolean {
+  return caller.kind === 'launch' && caller.launch.purpose === 'answer';
+}
+
+export function answerOnlyRejection<T>(toolName: string): Envelope<T> {
+  return makeRejectedEnvelope(
+    'forbidden',
+    'answer_only_launch',
+    `回答のためだけの起動では ${toolName} を呼び出せません（get_board と、種類 answer の post_message だけ使えます）`,
+  );
 }
 
 export function makeRejectedEnvelope<T>(
@@ -886,6 +906,9 @@ export function handleClaimContract(
   caller: LaunchCaller,
   input: ClaimContractInput,
 ): Envelope<ClaimContractHubOutput> {
+  if (isAnswerOnlyLaunch(caller)) {
+    return answerOnlyRejection('claim_contract');
+  }
   const { idempotency_key: idemKey, ...rest } = input;
   return executeIdempotentSync(ctx, caller, 'claim_contract', idemKey, rest, `launch:${caller.launch.id}`, () => {
     const ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
@@ -988,6 +1011,9 @@ export async function handleSubmitDeliverable(
   caller: LaunchCaller,
   input: SubmitDeliverableInput,
 ): Promise<Envelope<SubmitDeliverableHubOutput>> {
+  if (isAnswerOnlyLaunch(caller)) {
+    return answerOnlyRejection('submit_deliverable');
+  }
   const { idempotency_key: idemKey, ...rest } = input;
   const digest = computeIdempotencyDigest('submit_deliverable', rest);
   const now = ctx.now();
@@ -1518,6 +1544,9 @@ export async function handleSubmitVerdict(
   caller: LaunchCaller,
   input: SubmitVerdictInput,
 ): Promise<Envelope<SubmitVerdictHubOutput>> {
+  if (isAnswerOnlyLaunch(caller)) {
+    return answerOnlyRejection('submit_verdict');
+  }
   const { idempotency_key: idemKey, ...rest } = input;
   const digest = computeIdempotencyDigest('submit_verdict', rest);
   const now = ctx.now();
@@ -2181,67 +2210,254 @@ export function handlePostMessage(
   input: PostMessageInput,
 ): Envelope<PostMessageHubOutput> {
   const { idempotency_key: idemKey, ...rest } = input;
-  return executeIdempotentSync(ctx, caller, 'post_message', idemKey, rest, input.work_no ?? null, () => {
-    if (caller.kind === 'orchestrator' && input.work_no === undefined) {
-      return makeRejectedEnvelope('invalid_input', 'work_no_required', '統括担当からの投稿には作業番号が必要です');
-    }
-    if (caller.kind === 'launch' && input.work_no !== undefined) {
-      return makeRejectedEnvelope('forbidden', 'work_no_forbidden', '担当からの投稿で作業番号は指定できません');
-    }
+  let reservations: LaunchReservation[] = [];
+  const env = executeIdempotentSync<PostMessageHubOutput>(
+    ctx,
+    caller,
+    'post_message',
+    idemKey,
+    rest,
+    input.work_no ?? null,
+    () => {
+      if (caller.kind === 'orchestrator' && input.work_no === undefined) {
+        return makeRejectedEnvelope('invalid_input', 'work_no_required', '統括担当からの投稿には作業番号が必要です');
+      }
+      if (caller.kind === 'launch' && input.work_no !== undefined) {
+        return makeRejectedEnvelope('forbidden', 'work_no_forbidden', '担当からの投稿で作業番号は指定できません');
+      }
+      if (isAnswerOnlyLaunch(caller) && input.kind !== 'answer') {
+        return answerOnlyRejection('post_message（種類 answer 以外）');
+      }
 
-    const allowedKinds = postKindsByRole[caller.role];
-    if (!allowedKinds.includes(input.kind)) {
-      return makeRejectedEnvelope(
-        'forbidden',
-        'post_kind_forbidden',
-        `役割 ${caller.role} は投稿種類 ${input.kind} を送信できません`,
-      );
-    }
+      const allowedKinds = postKindsByRole[caller.role];
+      if (!allowedKinds.includes(input.kind)) {
+        return makeRejectedEnvelope(
+          'forbidden',
+          'post_kind_forbidden',
+          `役割 ${caller.role} は投稿種類 ${input.kind} を送信できません`,
+        );
+      }
 
-    if (input.refs !== undefined) {
-      for (const r of input.refs) {
-        if (r.path !== undefined && !RelPath.safeParse(r.path).success) {
-          return makeRejectedEnvelope('invalid_input', 'invalid_ref_path', '参照パスが安全な相対パスではありません');
+      if (input.refs !== undefined) {
+        for (const r of input.refs) {
+          if (r.path !== undefined && !RelPath.safeParse(r.path).success) {
+            return makeRejectedEnvelope('invalid_input', 'invalid_ref_path', '参照パスが安全な相対パスではありません');
+          }
         }
       }
-    }
 
-    let ticket: TicketRow;
-    if (caller.kind === 'orchestrator') {
-      const workNo = input.work_no as WorkNo;
-      if (!verifyWorkNo(workNo)) {
-        return makeRejectedEnvelope('invalid_input', 'invalid_work_no', '作業番号の検査数字が正しくありません');
+      let ticket: TicketRow;
+      if (caller.kind === 'orchestrator') {
+        const workNo = input.work_no as WorkNo;
+        if (!verifyWorkNo(workNo)) {
+          return makeRejectedEnvelope('invalid_input', 'invalid_work_no', '作業番号の検査数字が正しくありません');
+        }
+        const raw = ctx.db.prepare('SELECT * FROM tickets WHERE work_no = ?').get(workNo);
+        if (raw === undefined) {
+          return makeRejectedEnvelope('precondition', 'ticket_not_found', `チケット ${workNo} が見つかりません`);
+        }
+        ticket = TicketRow.parse(raw);
+      } else {
+        ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
       }
-      const raw = ctx.db.prepare('SELECT * FROM tickets WHERE work_no = ?').get(workNo);
-      if (raw === undefined) {
-        return makeRejectedEnvelope('precondition', 'ticket_not_found', `チケット ${workNo} が見つかりません`);
-      }
-      ticket = TicketRow.parse(raw);
-    } else {
-      ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
+
+      const frozen = checkTicketAcceptable(ctx, ticket);
+      if (frozen !== null) return frozen;
+
+      const authorKind: AuthorKind = caller.kind === 'orchestrator' ? 'orchestrator' : 'assignee';
+      const authorRef = caller.kind === 'orchestrator' ? 'orchestrator' : String(caller.assignee.id);
+
+      // 回答先の質問の決め方（2.3.1）
+      const replyTo = resolveReplyTo(ctx.db, ticket, input, authorKind, authorRef);
+      if (!replyTo.ok) return replyTo.env;
+
+      const { postId, threadSeq } = insertPost(ctx.db, {
+        ticketId: ticket.id,
+        kind: input.kind,
+        authorKind,
+        authorRef,
+        to: input.to ?? [],
+        summary: input.summary,
+        refs: input.refs ?? [],
+        at: ctx.now(),
+        replyToPostId: replyTo.replyToPostId,
+      });
+
+      // 宛先付きの投稿と回答で、在任中の担当を起こす仕事を作る（2.3、2.4）
+      reservations = planWake(ctx, ticket, {
+        postId,
+        threadSeq,
+        kind: input.kind,
+        to: input.to ?? [],
+        authorKind: authorKind === 'orchestrator' ? 'orchestrator' : 'assignee',
+        authorSlotId: caller.kind === 'launch' ? caller.slot.id : null,
+        replyToPostId: replyTo.replyToPostId,
+      });
+
+      return makeAcceptedEnvelope<PostMessageHubOutput>({
+        post_id: postId,
+        thread_seq: threadSeq,
+      });
+    },
+  );
+  if (env.outcome === 'accepted') {
+    for (const r of reservations) {
+      ctx.jobs.scheduleLaunch(r);
     }
+  }
+  return env;
+}
 
-    const frozen = checkTicketAcceptable(ctx, ticket);
-    if (frozen !== null) return frozen;
-
-    const authorKind: AuthorKind = caller.kind === 'orchestrator' ? 'orchestrator' : 'assignee';
-    const authorRef = caller.kind === 'orchestrator' ? 'orchestrator' : String(caller.assignee.id);
-    const { postId, threadSeq } = insertPost(ctx.db, {
-      ticketId: ticket.id,
-      kind: input.kind,
-      authorKind,
-      authorRef,
-      to: input.to ?? [],
-      summary: input.summary,
-      refs: input.refs ?? [],
-      at: ctx.now(),
-    });
-
-    return makeAcceptedEnvelope<PostMessageHubOutput>({
-      post_id: postId,
-      thread_seq: threadSeq,
-    });
+// 回答先の質問を決める（2.3.1）。回答でない投稿に回答先があれば拒否し、回答先がなければ補えるときだけ補う
+function resolveReplyTo(
+  db: DatabaseSync,
+  ticket: TicketRow,
+  input: PostMessageInput,
+  authorKind: AuthorKind,
+  authorRef: string,
+): { ok: true; replyToPostId: number | null } | { ok: false; env: Envelope<PostMessageHubOutput> } {
+  const reject = (condition: string, message: string) => ({
+    ok: false as const,
+    env: makeRejectedEnvelope<PostMessageHubOutput>('invalid_input', condition, message),
   });
+  if (input.kind !== 'answer') {
+    if (input.reply_to_post_id !== undefined) {
+      return reject('reply_to_not_allowed', '回答先（reply_to_post_id）は、種類 answer の投稿でだけ指定できます');
+    }
+    return { ok: true, replyToPostId: null };
+  }
+  if (input.reply_to_post_id !== undefined) {
+    const raw = db.prepare('SELECT * FROM posts WHERE id = ?').get(input.reply_to_post_id);
+    if (raw === undefined) {
+      return reject('invalid_reply_to', '回答先の投稿が見つかりません');
+    }
+    const q = PostRow.parse(raw);
+    if (q.ticket_id !== ticket.id || q.kind !== 'question') {
+      return reject('invalid_reply_to', '回答先は、同じチケットの種類 question の投稿でなければなりません');
+    }
+    return { ok: true, replyToPostId: q.id };
+  }
+  const candidates = unansweredQuestions(db, ticket.id).filter(
+    (q) => !(q.author_kind === authorKind && q.author_ref === authorRef),
+  );
+  if (candidates.length === 0) {
+    return { ok: true, replyToPostId: null };
+  }
+  const only = candidates[0];
+  if (candidates.length === 1 && only !== undefined) {
+    return { ok: true, replyToPostId: only.id };
+  }
+  return reject('reply_to_required', '回答のない質問が複数あるため、回答先（reply_to_post_id）を指定してください');
+}
+
+// 12. wait_for_event（PR-106、PR-C09 の④。Issue 16）
+export async function handleWaitForEvent(
+  ctx: OperationContext,
+  caller: AuthenticatedCaller,
+  input: WaitForEventInput,
+): Promise<Envelope<WaitForEventHubOutput>> {
+  const after = input.after_event_id ?? 0;
+  const startedMs = Date.parse(ctx.now());
+  ctx.events.markWaitStarted(startedMs);
+  ctx.events.flushPending(startedMs);
+
+  const logRejected = (env: Envelope<WaitForEventHubOutput>): Envelope<WaitForEventHubOutput> => {
+    if (env.outcome === 'rejected') {
+      recordOperationLog(ctx.db, {
+        at: ctx.now(),
+        callerKind: caller.callerKind,
+        callerRef: caller.callerRef,
+        operation: 'wait_for_event',
+        target: input.work_no ?? null,
+        result: 'rejected',
+        rejectCategory: env.rejection.category,
+        detail: { condition: env.rejection.condition },
+      });
+    }
+    return env;
+  };
+
+  if (input.work_no !== undefined) {
+    if (!verifyWorkNo(input.work_no)) {
+      return logRejected(
+        makeRejectedEnvelope('invalid_input', 'invalid_work_no', '作業番号の検査数字が正しくありません'),
+      );
+    }
+    if (ctx.db.prepare('SELECT 1 FROM tickets WHERE work_no = ?').get(input.work_no) === undefined) {
+      return logRejected(
+        makeRejectedEnvelope('precondition', 'ticket_not_found', `チケット ${input.work_no} が見つかりません`),
+      );
+    }
+  }
+
+  const query = (): Array<PostRow & { work_no: WorkNo }> => {
+    const sql = `SELECT p.*, t.work_no AS work_no FROM posts p JOIN tickets t ON t.id = p.ticket_id
+       WHERE p.id > ? ${input.work_no !== undefined ? 'AND t.work_no = ?' : ''}
+       ORDER BY p.id ASC LIMIT ${WAIT_FOR_EVENT_MAX_EVENTS + 1}`;
+    const stmt = ctx.db.prepare(sql);
+    const raws = input.work_no !== undefined ? stmt.all(after, input.work_no) : stmt.all(after);
+    return raws.map((r) => {
+      const { work_no, ...cols } = r as Record<string, unknown> & { work_no: WorkNo };
+      return { ...PostRow.parse(cols), work_no };
+    });
+  };
+
+  const deadline = Date.now() + ctx.config.wait_for_event_timeout_ms;
+  let rows: Array<PostRow & { work_no: WorkNo }>;
+  let timedOut = false;
+  for (;;) {
+    const version = ctx.events.currentPostVersion;
+    rows = query();
+    if (rows.length > 0) break;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0 || !ctx.isAccepting()) {
+      timedOut = true;
+      break;
+    }
+    await ctx.events.waitForPost(version, remaining);
+  }
+
+  const hasMore = rows.length > WAIT_FOR_EVENT_MAX_EVENTS;
+  const page = hasMore ? rows.slice(0, WAIT_FOR_EVENT_MAX_EVENTS) : rows;
+  const external: ExternalItem[] = [];
+  const events = page.map((p) => {
+    external.push({ author_kind: p.author_kind, source: `post:${p.id}`, untrusted_text: p.summary });
+    return {
+      event_id: p.id,
+      work_no: p.work_no,
+      thread_seq: p.thread_seq,
+      kind: p.kind,
+      author_kind: p.author_kind,
+      to: ToJson.parse(JSON.parse(p.to_json)),
+      reply_to_post_id: p.reply_to_post_id,
+      at: p.at,
+      external_index: external.length - 1,
+    };
+  });
+  const lastEventId = page.length > 0 ? (page[page.length - 1]?.id ?? after) : after;
+
+  // 統括へ返した最後の出来事を記録する（work_no 指定の呼出しでは更新しない。2.1）
+  // 実際に返した投稿の最大 id だけを渡す。0件なら更新しない（after_event_id で通知を消させない）
+  const lastReturnedPostId = page.length > 0 ? page[page.length - 1]?.id : undefined;
+  if (input.work_no === undefined && lastReturnedPostId !== undefined) {
+    ctx.events.markDelivered(lastReturnedPostId);
+  }
+  const ticketIds = [...new Set(page.map((p) => p.ticket_id))];
+  recordOperationLog(ctx.db, {
+    at: ctx.now(),
+    callerKind: caller.callerKind,
+    callerRef: caller.callerRef,
+    operation: 'wait_for_event',
+    target: input.work_no ?? null,
+    result: 'unchanged',
+    rejectCategory: null,
+    detail: { after_event_id: after, last_event_id: lastEventId, ticket_ids: ticketIds },
+  });
+
+  return makeUnchangedEnvelope<WaitForEventHubOutput>(
+    { events, last_event_id: lastEventId, timed_out: timedOut, has_more: hasMore },
+    external,
+  );
 }
 
 // 9. get_board（PR-302）

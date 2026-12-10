@@ -307,6 +307,7 @@ export function projectBoardThreadOrQueue(
       to: ToJson.parse(JSON.parse(p.to_json)),
       at: p.at,
       external_index: extIdx,
+      ...(p.reply_to_post_id !== null ? { reply_to_post_id: p.reply_to_post_id } : {}),
     };
   });
 
@@ -496,6 +497,7 @@ export function projectUiBoard(
       to: ToJson.parse(JSON.parse(p.to_json)),
       at: p.at,
       external_index: extIdx,
+      ...(p.reply_to_post_id !== null ? { reply_to_post_id: p.reply_to_post_id } : {}),
     };
   });
 

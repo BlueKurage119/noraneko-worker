@@ -17,7 +17,7 @@ import { RejectCategory } from './rejection.ts';
 import { TriggerOp } from './transitions.ts';
 
 // 台帳の版（3.1）
-export const USER_VERSION = 1;
+export const USER_VERSION = 2;
 
 const sqlList = (values: readonly string[]): string => values.map((v) => `'${v}'`).join(',');
 
@@ -85,7 +85,34 @@ export const FindingsJson = z.array(
 );
 export type FindingsJson = z.infer<typeof FindingsJson>;
 
-// 台帳の CREATE 文（17表とインデックス）
+// 起こす仕事の台帳 DT-23（Issue 16）
+export const WAKE_REQUEST_CAUSES = ['mention', 'answer'] as const;
+export const WAKE_REQUEST_STATUSES = [
+  'pending',
+  'reserved',
+  'launched',
+  'rate_limited',
+  'undeliverable',
+  'superseded',
+] as const;
+
+const WAKE_REQUESTS_DDL: readonly string[] = [
+  `CREATE TABLE wake_requests (
+  id           INTEGER PRIMARY KEY,
+  ticket_id    INTEGER NOT NULL REFERENCES tickets(id),
+  slot_id      INTEGER NOT NULL REFERENCES roster_slots(id),
+  cause        TEXT NOT NULL CHECK (cause IN (${sqlList(WAKE_REQUEST_CAUSES)})),
+  post_id      INTEGER NOT NULL REFERENCES posts(id),
+  status       TEXT NOT NULL CHECK (status IN (${sqlList(WAKE_REQUEST_STATUSES)})),
+  created_at   TEXT NOT NULL,
+  launch_id    INTEGER REFERENCES launches(id),
+  closed_at    TEXT,
+  close_reason TEXT
+) STRICT;`,
+  `CREATE INDEX wake_requests_slot ON wake_requests(slot_id, created_at);`,
+];
+
+// 台帳の CREATE 文（17表とインデックス。Issue 16 で DT-23 を足した）
 export const LEDGER_DDL: readonly string[] = [
   // DT-01 projects
   `CREATE TABLE projects (
@@ -251,6 +278,7 @@ export const LEDGER_DDL: readonly string[] = [
   exit_code     INTEGER,
   revoked_at    TEXT,
   revoke_reason TEXT CHECK (revoke_reason IN ('delivered','verdict','exited','hub_restart','killed')),
+  purpose       TEXT NOT NULL DEFAULT 'work' CHECK (purpose IN ('work','answer')),
   UNIQUE (assignee_id, generation)
 ) STRICT;`,
   `CREATE INDEX launches_open ON launches(ended_at) WHERE ended_at IS NULL;`,
@@ -267,6 +295,7 @@ export const LEDGER_DDL: readonly string[] = [
   summary     TEXT NOT NULL,
   refs_json   TEXT NOT NULL DEFAULT '[]',
   at          TEXT NOT NULL,
+  reply_to_post_id INTEGER,
   UNIQUE (ticket_id, thread_seq)
 ) STRICT;`,
 
@@ -369,6 +398,15 @@ export const LEDGER_DDL: readonly string[] = [
   detail          TEXT
 ) STRICT;`,
   `CREATE INDEX operation_log_at ON operation_log(at);`,
+
+  ...WAKE_REQUESTS_DDL,
+];
+
+// 版1の台帳を版2へ移す文（Issue 16。列の追加と DT-23 の作成。ledger.ts が1トランザクションで流す）
+export const MIGRATION_V1_TO_V2_DDL: readonly string[] = [
+  `ALTER TABLE launches ADD COLUMN purpose TEXT NOT NULL DEFAULT 'work' CHECK (purpose IN ('work','answer'));`,
+  `ALTER TABLE posts ADD COLUMN reply_to_post_id INTEGER;`,
+  ...WAKE_REQUESTS_DDL,
 ];
 
 // 各表の行の型（zod スキーマから導く）
@@ -516,6 +554,7 @@ export const LaunchRow = z
     exit_code: z.number().int().nullable(),
     revoked_at: IsoTime.nullable(),
     revoke_reason: z.enum(['delivered', 'verdict', 'exited', 'hub_restart', 'killed']).nullable(),
+    purpose: z.enum(['work', 'answer']),
   })
   .strict();
 export type LaunchRow = z.infer<typeof LaunchRow>;
@@ -545,6 +584,7 @@ export const PostRow = z
     summary: z.string(),
     refs_json: z.string(),
     at: IsoTime,
+    reply_to_post_id: z.number().int().nullable(),
   })
   .strict();
 export type PostRow = z.infer<typeof PostRow>;
@@ -678,3 +718,19 @@ export const OperationLogRow = z
   })
   .strict();
 export type OperationLogRow = z.infer<typeof OperationLogRow>;
+
+export const WakeRequestRow = z
+  .object({
+    id: z.number().int(),
+    ticket_id: z.number().int(),
+    slot_id: z.number().int(),
+    cause: z.enum(WAKE_REQUEST_CAUSES),
+    post_id: z.number().int(),
+    status: z.enum(WAKE_REQUEST_STATUSES),
+    created_at: IsoTime,
+    launch_id: z.number().int().nullable(),
+    closed_at: IsoTime.nullable(),
+    close_reason: z.string().nullable(),
+  })
+  .strict();
+export type WakeRequestRow = z.infer<typeof WakeRequestRow>;

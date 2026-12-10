@@ -25,8 +25,8 @@ const VALID_IDEM = 'idem-key-0001';
 const VALID_COMMIT = '0123456789abcdef0123456789abcdef01234567';
 const VALID_WORK_NO = 'NRK-0001234';
 
-describe('MCP 11本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
-  it('A-14: mcpTools が11件で、名前と toolRoles が設計書 5.3 と一致する', () => {
+describe('MCP 12本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
+  it('A-14: mcpTools が12件（Issue 16 で wait_for_event を足した）で、名前と toolRoles が設計書 5.3 と一致する', () => {
     const expectedRoles = {
       register: ['design', 'build', 'accept'],
       post_contract: ['orchestrator'],
@@ -39,9 +39,10 @@ describe('MCP 11本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
       get_board: ['orchestrator', 'design', 'build', 'accept'],
       submit_approval_request: ['orchestrator'],
       declare_mergeable: ['orchestrator'],
+      wait_for_event: ['orchestrator'],
     } as const;
 
-    assert.equal(mcpTools.length, 11);
+    assert.equal(mcpTools.length, 12);
     assert.deepEqual(
       mcpTools.map((t) => t.name),
       Object.keys(expectedRoles),
@@ -52,7 +53,7 @@ describe('MCP 11本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
     }
   });
 
-  it('A-15: 11ツールすべてについて正しい例が通り、誤った例が通らない', () => {
+  it('A-15: 12ツールすべてについて正しい例が通り、誤った例が通らない', () => {
     const validSamples: Record<string, unknown> = {
       register: { display_name: '設計担当A', tags: ['ts'], available: true },
       post_contract: {
@@ -130,6 +131,7 @@ describe('MCP 11本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
         work_no: VALID_WORK_NO,
         target_commit: VALID_COMMIT,
       },
+      wait_for_event: { after_event_id: 0, work_no: VALID_WORK_NO },
     };
 
     const invalidSamples: Record<string, unknown> = {
@@ -160,6 +162,7 @@ describe('MCP 11本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
       get_board: { scope: 'tickets', extra_field: true },
       submit_approval_request: { idempotency_key: VALID_IDEM, work_no: VALID_WORK_NO },
       declare_mergeable: { idempotency_key: VALID_IDEM, work_no: 'invalid', target_commit: VALID_COMMIT },
+      wait_for_event: { after_event_id: -1 },
     };
 
     for (const tool of mcpTools) {
@@ -184,8 +187,8 @@ describe('MCP 11本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
         // 定義にない項目は必ず拒否される（.strict()）
         assert.throws(() => tool.input.parse({ ...(valid as Record<string, unknown>), unknown_extra_key: 1 }));
 
-        // 状態変更ツールは idempotency_key なしを拒否する
-        if (tool.name !== 'register') {
+        // 状態変更ツールは idempotency_key なしを拒否する（読取りだけの register・wait_for_event は除く）
+        if (tool.name !== 'register' && tool.name !== 'wait_for_event') {
           const withoutIdem = { ...(valid as Record<string, unknown>) };
           delete withoutIdem.idempotency_key;
           assert.throws(() => tool.input.parse(withoutIdem));
@@ -257,7 +260,7 @@ describe('MCP 11本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
     assert.equal(boardCustomLimit.limit, 25);
   });
 
-  it('A-15: 11ツールすべての hubOutput スキーマが正常系を通し、余分な項目を拒む', () => {
+  it('A-15: 12ツールすべての hubOutput スキーマが正常系を通し、余分な項目を拒む', () => {
     const validHubOutputs: Record<string, unknown> = {
       register: {
         role: 'design',
@@ -346,6 +349,12 @@ describe('MCP 11本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
         state: 'awaiting_merge',
         transition_no: 13,
       },
+      wait_for_event: {
+        events: [],
+        last_event_id: 0,
+        timed_out: true,
+        has_more: false,
+      },
     };
 
     for (const tool of mcpTools) {
@@ -370,7 +379,7 @@ describe('MCP 11本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
     });
 
     const parsedListResult = ListToolsResultSchema.parse({ tools: listedTools });
-    assert.equal(parsedListResult.tools.length, 11);
+    assert.equal(parsedListResult.tools.length, 12);
 
     for (const entry of parsedListResult.tools) {
       assert.equal(entry.inputSchema.type, 'object', `${entry.name} の inputSchema.type が object ではありません`);

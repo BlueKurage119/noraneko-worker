@@ -1,7 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { DAMM_TABLE, type HubConfigProject, type IsoTime, WorkNo } from '../contracts/common.ts';
-import { LEDGER_DDL, ProjectRow, USER_VERSION } from '../contracts/ledger-schema.ts';
+import { LEDGER_DDL, MIGRATION_V1_TO_V2_DDL, ProjectRow, USER_VERSION } from '../contracts/ledger-schema.ts';
 import type { RejectCategory } from '../contracts/rejection.ts';
+import { discardCommitItems, flushCommitItems } from './commit-hooks.ts';
 
 export type IdempotencyCallerKind = 'orchestrator' | 'launch' | 'ui';
 export type OpLogCallerKind = IdempotencyCallerKind | 'hub' | 'unknown';
@@ -74,6 +75,19 @@ export function openLedger(dbPath: string): DatabaseSync {
         db.exec('ROLLBACK;');
         throw err;
       }
+    } else if (currentVersion === 1 && USER_VERSION === 2) {
+      // 版1から版2への移し替え（Issue 16）。列の追加と DT-23 の作成を1トランザクションで行う
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        for (const ddl of MIGRATION_V1_TO_V2_DDL) {
+          db.exec(ddl);
+        }
+        db.exec('PRAGMA user_version = 2;');
+        db.exec('COMMIT;');
+      } catch (err) {
+        db.exec('ROLLBACK;');
+        throw err;
+      }
     } else if (currentVersion !== USER_VERSION) {
       throw new Error(`台帳の版が一致しません（期待=${USER_VERSION}, 実際=${currentVersion}）`);
     }
@@ -91,6 +105,7 @@ export function withImmediateTransaction<T>(db: DatabaseSync, fn: () => T): T {
   try {
     const result = fn();
     db.exec('COMMIT;');
+    flushCommitItems(db);
     return result;
   } catch (err) {
     try {
@@ -98,6 +113,7 @@ export function withImmediateTransaction<T>(db: DatabaseSync, fn: () => T): T {
     } catch {
       // 既にロールバック済みの場合などは無視する
     }
+    discardCommitItems(db);
     throw err;
   }
 }
