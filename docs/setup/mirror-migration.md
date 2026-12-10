@@ -279,7 +279,7 @@ cd "$NRK_TEST_REPO" && set +x && CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 NRK_ORCHESTRAT
 各段階で、何をしたか・次に何を待つかを短く報告し、監督の指示を待つ場面では止まること。チケットの作業番号は、起票の結果から必ず報告すること。
 ```
 
-マージの前に、作業番号 `NRK_WORK_NO` を、台帳の `awaiting_merge` のチケットから取る（手で打たない）。以降の e2e-run.md 3.2 の 5 の手順は、この値を使う：
+マージの前に、作業番号 `NRK_WORK_NO` を、台帳の `awaiting_merge` のチケットから取る（手で打たない）。以降の e2e-run.md 3.2 の 5 の手順は、この値を使う。なお、試験用本線でのマージは、ハブの設定の `supervisor_git` と同じ名義で行うため、`git merge` の行に `-c user.name="$NRK_SUPERVISOR" -c user.email="supervisor@example.invalid"` を付ける（e2e-run.md の該当行にも付けてある）：
 
 ```sh
 NRK_WORK_NO="$("$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const t = db.prepare("SELECT work_no FROM tickets WHERE state = '\''awaiting_merge'\'' ORDER BY id DESC LIMIT 1").get(); if (!t) { console.error("awaiting_merge のチケットがありません"); process.exit(1); } process.stdout.write(t.work_no); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db")" && export NRK_WORK_NO
@@ -300,6 +300,12 @@ test -n "$NRK_WORK_NO" && printf 'NRK_WORK_NO=%s\n' "$NRK_WORK_NO"
 - 製造中：`refs/heads/noraneko/<その作業番号>` だけが出ること。
 - 検収中またはマージ待ち：`refs/heads/noraneko/<その作業番号>` と `refs/noraneko/checks/<その作業番号>` の 2 つだけが出ること。
 - 完了の後：出力が空であること。
+
+実機F の確かめとして、完了の後に、台帳から次を数える（読取り専用）。`create_clone_rejected` が 0 であること、`verify_access_accepted` が 1 以上で、`launches` の件数以上であること：
+
+```sh
+"$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { console.log({ create_clone_rejected: db.prepare("SELECT COUNT(*) AS cnt FROM operation_log WHERE operation = '\''create_clone'\'' AND result = '\''rejected'\''").get().cnt, verify_access_accepted: db.prepare("SELECT COUNT(*) AS cnt FROM operation_log WHERE operation = '\''verify_access'\'' AND result = '\''accepted'\''").get().cnt, launches: db.prepare("SELECT COUNT(*) AS cnt FROM launches").get().cnt }); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
+```
 
 ---
 

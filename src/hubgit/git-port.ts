@@ -624,6 +624,9 @@ export function createHubGitPort(options: {
         ) {
           throw new Error(`写しに alternates が存在します: ${target}`);
         }
+        if (target === path.join(mirrorPath, 'commondir')) {
+          throw new Error(`写しに commondir が存在します: ${target}`);
+        }
       } else {
         throw new Error(`写しの中に通常ファイル・ディレクトリ以外の要素があります: ${target}`);
       }

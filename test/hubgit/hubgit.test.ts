@@ -1287,6 +1287,13 @@ describe('M1-1 本線の写しの受け入れテスト（自動06・07・08・09
       rmSync(altPath);
       await port.prepareMirror({ repo_path: repoDir });
 
+      // (d3) 通常ファイルの commondir があると失敗
+      const commondirPath = path.join(mirrorDir, 'commondir');
+      writeFileSync(commondirPath, '../other\n', { mode: 0o644 });
+      await assert.rejects(() => port.prepareMirror({ repo_path: repoDir }), /commondir/);
+      rmSync(commondirPath);
+      await port.prepareMirror({ repo_path: repoDir });
+
       // (e) config --unset の段で失敗させると、新しく作った写しのディレクトリが残らない
       const failMirror = path.join(mirrorsDir, 'fail-unset.git');
       const repoFail = path.join(tmpRoot, 'repo-fail');
