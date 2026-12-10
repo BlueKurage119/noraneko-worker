@@ -173,7 +173,13 @@ lsof -nP -iTCP:47100 -sTCP:LISTEN || true
 lsof -nP -iTCP:47101 -sTCP:LISTEN || true
 ```
 
-3行目の表示が、前回の通しの `NRK-…` の名前のフォルダーと、確認スクリプトの残り（`verify-…`）だけであることを確かめてから、4行目を実行する。見覚えのないものがあれば、消さずに統括へ知らせる。クローンは受注者の持ち物なので `sudo` で消す。
+続けて、前回の通しの起動グループのプロセスが残っていないこと（`remaining: 0`）を確かめる（`docs/setup/e2e-run.md` 4.2節の 3. と同じ確かめ方）。前回の通しの台帳は、`docs/setup/e2e-run.md` の通しなら `/opt/noraneko-hub-e2e2/ledger.db`、この手順書の通しをやり直す場合は `${NORANEKO_HOME_DIR}/ledger.db` にある。次の1行は、そのうち存在する台帳ごとに、台帳のパスと `{ pgids: [...], remaining: N }` を表示する（存在しない台帳は飛ばす）。どの台帳でも `remaining: 0` であることを確かめる。`remaining` が0でない、又は PGID の行が出たら、先へ進まず、片付けずに統括へ知らせる。
+
+```sh
+for NRK_PREV_LEDGER in "/opt/noraneko-hub-e2e2/ledger.db" "${NORANEKO_HOME_DIR}/ledger.db"; do if [ -f "$NRK_PREV_LEDGER" ]; then printf 'ledger=%s\n' "$NRK_PREV_LEDGER"; "$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; import { execFileSync } from "node:child_process"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); let pgids; try { pgids = db.prepare("SELECT DISTINCT pgid FROM launches WHERE pgid IS NOT NULL").all().map((r) => Number(r.pgid)); } finally { db.close(); } const rows = execFileSync("/bin/ps", ["-axo", "pid=,pgid=,command="], { encoding: "utf8" }).split("\n").map((l) => l.trim().split(/\s+/)).filter((c) => c.length >= 2 && pgids.includes(Number(c[1]))); console.log({ pgids, remaining: rows.length }); for (const r of rows) console.log(r.join(" ")); if (rows.length > 0) process.exitCode = 1;' "$NRK_PREV_LEDGER"; fi; done
+```
+
+次の1行目（`ls`）の表示が、前回の通しの `NRK-…` の名前のフォルダーと、確認スクリプトの残り（`verify-…`）だけであることを確かめてから、2行目（`find`）を実行する。見覚えのないものがあれば、消さずに統括へ知らせる。クローンは受注者の持ち物なので `sudo` で消す。
 
 ```sh
 ls -la "${NRK_WORK_ROOT}/clones"
