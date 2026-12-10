@@ -91,6 +91,31 @@ export const HubConfigProject = z
   .strict();
 export type HubConfigProject = z.infer<typeof HubConfigProject>;
 
+const AbsPathString = z
+  .string()
+  .min(1)
+  .refine((s) => s.startsWith('/') && !s.includes('\0'), 'NUL を含まない絶対パスを指定してください');
+
+const PathDirString = z
+  .string()
+  .min(1)
+  .refine(
+    (s) => s.startsWith('/') && !s.includes('\0') && !s.includes(':'),
+    'PATH 区切り文字や NUL を含まない絶対パスを指定してください',
+  );
+
+export const WorkerRuntimeConfig = z
+  .object({
+    work_root: AbsPathString,
+    git_path: AbsPathString,
+    worker_home: AbsPathString,
+    path: z.array(PathDirString).min(1),
+    claude_allowed_tools: z.array(z.string().regex(/^[A-Za-z0-9][^,\0]*$/)).min(1),
+    agy_skip_permissions: z.boolean(),
+  })
+  .strict();
+export type WorkerRuntimeConfig = z.infer<typeof WorkerRuntimeConfig>;
+
 export const HubConfig = z
   .object({
     mcp_port: z.number().int().min(1).max(65535).default(47100),
@@ -101,6 +126,7 @@ export const HubConfig = z
     return_limit: z.number().int().positive().default(3),
     model_table: z.array(HubConfigModelEntry),
     projects: z.array(HubConfigProject),
+    worker_runtime: WorkerRuntimeConfig.optional(),
   })
   .strict();
 export type HubConfig = z.infer<typeof HubConfig>;

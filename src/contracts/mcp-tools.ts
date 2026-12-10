@@ -338,6 +338,15 @@ export const BoardPostSummary = z
     to: z.array(PostMessageTo),
     at: z.string(),
     external_index: z.number().int().nonnegative(),
+    // 以下は結合できた納品・判定などに限り出す任意項目（null は出さずキーを省略する）
+    phase: Phase.optional(),
+    delivery_commit: Commit.optional(),
+    verdict: z.enum(['pass', 'fail']).optional(),
+    proposed_return: z.enum(['building', 'designing']).optional(),
+    refs_external_index: z.number().int().nonnegative().optional(),
+    findings_external_index: z.number().int().nonnegative().optional(),
+    verification_done_external_index: z.number().int().nonnegative().optional(),
+    not_verified_external_index: z.number().int().nonnegative().optional(),
   })
   .strict();
 export type BoardPostSummary = z.infer<typeof BoardPostSummary>;

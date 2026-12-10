@@ -15,10 +15,12 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, it } from 'node:test';
 import type { LaunchFrame } from '../../src/contracts/launcher.ts';
 import type { LauncherPort } from '../../src/contracts/ports.ts';
 import { createHubGitPort, createLauncherPort, runChecksAndSaveLogs } from '../../src/hubgit/index.ts';
+import { buildCliVerifyArgs, formatCliVerifySummary, parseCliArgs } from '../../src/hubgit/verify/verify-launcher.ts';
 
 const MAIN_TS = path.resolve('src/launcher/main.ts');
 const FAKE_CLI = path.resolve('test/launcher/fixtures/fake-cli.mjs');
@@ -179,10 +181,15 @@ describe('ハブ側（LauncherPort・HubGitPort・検査ログ）の受け入れ
     writeFileSync(
       fakeSudoPath,
       `#!/usr/bin/env node
-import { writeFileSync } from 'node:fs';
-writeFileSync(${JSON.stringify(argvDumpPath)}, JSON.stringify(process.argv.slice(2)));
-// started の後 exit 無しで終了（終端欠落）
-process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at: 'Mon Dec 9 00:00:00 2026' }) + '\\n');
+import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(argvDumpPath)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+const op = process.argv[process.argv.length - 1];
+if (op === 'kill-process-group') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { status: 'killed', remaining: 0 } }) + '\\n');
+} else {
+  // started の後 exit 無しで終了（終端欠落）
+  process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at: 'Mon Dec 9 00:00:00 2026' }) + '\\n');
+}
 `,
       'utf8',
     );
@@ -220,8 +227,19 @@ process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at:
     if (!brokenCliRes.ok) {
       assert.equal(brokenCliRes.error.code, 'internal');
     }
-    const dumpedArgv = JSON.parse(readFileSync(argvDumpPath, 'utf8'));
-    assert.deepEqual(dumpedArgv, ['-n', '-u', 'noraneko-worker', '--', '/opt/noraneko/launcher', 'launch-cli']);
+    const dumpedArgvs = readFileSync(argvDumpPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as string[]);
+    assert.deepEqual(dumpedArgvs[0], ['-n', '-u', 'noraneko-worker', '--', '/opt/noraneko/launcher', 'launch-cli']);
+    assert.deepEqual(dumpedArgvs[1], [
+      '-n',
+      '-u',
+      'noraneko-worker',
+      '--',
+      '/opt/noraneko/launcher',
+      'kill-process-group',
+    ]);
   });
 
   it('自動11: fetchDelivery が納品取込み・再送成功・衝突・不正送信元拒否・フック非実行を満たす', async () => {
@@ -806,5 +824,357 @@ process.stdout.write(JSON.stringify({ type: 'started', pgid: 123, pg_started_at:
     if (!errLaunch.ok) {
       assert.equal(errLaunch.error.code, 'internal');
     }
+  });
+
+  it('Issue5-A-08: started の後に終端フレームなしで起動係が閉じたとき、PGID と開始時刻でグループ終了を依頼してから internal を返す', async () => {
+    const recordPath = path.join(tmpRoot, 'kill-group-call.json');
+    const stubLauncher = path.join(tmpRoot, 'stub-launcher-1b.mjs');
+    writeFileSync(
+      stubLauncher,
+      `
+import { readFileSync, writeFileSync } from 'node:fs';
+const op = process.argv[2];
+const input = JSON.parse(readFileSync(0, 'utf8'));
+if (op === 'launch-cli') {
+  process.stdout.write(JSON.stringify({ type: 'started', pgid: 424242, pg_started_at: '2026-01-01T00:00:00.000Z' }) + '\\n');
+  process.exit(0);
+}
+if (op === 'kill-process-group') {
+  writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify(input), 'utf8');
+  process.stdout.write(JSON.stringify({ ok: true, result: { status: 'killed', remaining: 0 } }) + '\\n');
+  process.exit(0);
+}
+process.exit(3);
+`,
+      { mode: 0o700 },
+    );
+
+    const stubPort = createLauncherPort({
+      executable: process.execPath,
+      fixedArgs: [stubLauncher],
+    });
+    const res = await stubPort.launchCli(
+      {
+        launch_id: 8888,
+        cli: 'codex',
+        clone_path: path.join(workRoot, 'unused-clone'),
+        args: [
+          'exec',
+          '--sandbox',
+          'danger-full-access',
+          '--json',
+          '-c',
+          'mcp_servers.hub.url="http://127.0.0.1:43210/mcp"',
+          '-c',
+          'mcp_servers.hub.bearer_token_env_var="NORANEKO_MCP_TOKEN"',
+          '-c',
+          'mcp_servers.hub.default_tools_approval_mode="approve"',
+          '--',
+          'テスト',
+        ],
+        env: {
+          NORANEKO_MCP_URL: 'http://127.0.0.1:43210/mcp',
+          NORANEKO_MCP_TOKEN: 'secret-token-value',
+        },
+        author: { name: 'Worker', email: 'worker@example.com' },
+      },
+      () => undefined,
+    );
+
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.error.code, 'internal');
+    }
+    assert.equal(existsSync(recordPath), true);
+    const killInput = JSON.parse(readFileSync(recordPath, 'utf8')) as { pgid: number; pg_started_at: string };
+    assert.deepEqual(killInput, {
+      pgid: 424242,
+      pg_started_at: '2026-01-01T00:00:00.000Z',
+    });
+  });
+
+  it('Issue5-A-10: umask 077・core.sharedRepository 未設定の本線で、取込みと作業ブランチ更新の成果物が受注者から読め、ハブの umask は変わらない', async () => {
+    const savedUmask = process.umask();
+    try {
+      // 本線は監督が通常の umask で作った体にする。ハブの umask は 077
+      process.umask(0o022);
+      const sharedRepo = path.join(tmpRoot, 'a10-repo');
+      mkdirSync(sharedRepo, { mode: 0o755 });
+      execFileSync(GIT_PATH, ['init', '-b', 'main'], { cwd: sharedRepo });
+      writeFileSync(path.join(sharedRepo, 'AGENTS.md'), 'rules\n', 'utf8');
+      execFileSync(GIT_PATH, ['add', 'AGENTS.md'], { cwd: sharedRepo });
+      execFileSync(GIT_PATH, ['-c', 'user.name=Init', '-c', 'user.email=init@example.com', 'commit', '-m', 'init'], {
+        cwd: sharedRepo,
+      });
+      const initHead = execFileSync(GIT_PATH, ['rev-parse', 'HEAD'], { cwd: sharedRepo, encoding: 'utf8' }).trim();
+      const cfgPath = path.join(tmpRoot, 'launcher-config-a10.json');
+      const baseCfg = JSON.parse(readFileSync(configPath, 'utf8')) as { repositories: string[] };
+      baseCfg.repositories.push(sharedRepo);
+      writeFileSync(cfgPath, JSON.stringify(baseCfg, null, 2), 'utf8');
+      process.umask(0o077);
+
+      const configGet = (): number | null => {
+        try {
+          execFileSync(GIT_PATH, ['-C', sharedRepo, 'config', '--get', 'core.sharedRepository'], { stdio: 'pipe' });
+          return 0;
+        } catch (err) {
+          return (err as { status: number | null }).status;
+        }
+      };
+      assert.equal(configGet(), 1);
+
+      // 台帳の WAL・SHM と通常ファイルが、グループ・その他ユーザーの権限なしで作られることを確かめる
+      let probeSeq = 0;
+      const assertPrivateNewFiles = (): void => {
+        assert.equal(process.umask(), 0o077);
+        const dir = path.join(tmpRoot, `a10-probe-${probeSeq++}`);
+        mkdirSync(dir);
+        const db = new DatabaseSync(path.join(dir, 'ledger.sqlite'));
+        try {
+          db.exec('PRAGMA journal_mode = WAL');
+          db.exec('CREATE TABLE t (x INTEGER)');
+          db.exec('INSERT INTO t VALUES (1)');
+          const logPath = path.join(dir, 'check.log');
+          writeFileSync(logPath, 'log\n');
+          for (const name of ['ledger.sqlite', 'ledger.sqlite-wal', 'ledger.sqlite-shm', 'check.log']) {
+            const mode = statSync(path.join(dir, name)).mode;
+            assert.equal(mode & 0o077, 0, `${name}: ${(mode & 0o777).toString(8)}`);
+          }
+        } finally {
+          db.close();
+        }
+      };
+
+      const launcherPort = createLauncherPort({
+        executable: process.execPath,
+        fixedArgs: [MAIN_TS, '--config', cfgPath],
+      });
+      const clonePath = path.join(workRoot, 'clones', 'hub-a10');
+      const workNo = 'NRK-0000031';
+      const cRes = await launcherPort.createClone({
+        repo_path: sharedRepo,
+        base_commit: initHead,
+        work_branch: `noraneko/${workNo}/build`,
+        clone_path: clonePath,
+        author: { name: 'Worker', email: 'worker@example.com' },
+      });
+      assert.equal(cRes.ok, true);
+      const dRes = await launcherPort.makeDeliveryCommit({
+        clone_path: clonePath,
+        work_branch: `noraneko/${workNo}/build`,
+        declared_commit: initHead,
+        message: `権限確認\n\nNoraneko-Ticket: ${workNo}\n`,
+        author: { name: 'Hub', email: 'hub@example.com' },
+        base_delivery_commit: initHead,
+      });
+      assert.equal(dRes.ok, true);
+      if (!dRes.ok) {
+        throw new Error('makeDeliveryCommit failed');
+      }
+      const deliveryCommit = dRes.result.delivery_commit;
+
+      assert.equal(process.umask(), 0o077);
+      const gitPort = createHubGitPort({
+        gitPath: GIT_PATH,
+        workRoot,
+        repositories: [{ repo_path: sharedRepo, default_base_branch: 'main' }],
+        author: { name: 'Supervisor', email: 'supervisor@example.com' },
+      });
+      assert.equal(process.umask(), 0o077);
+      assertPrivateNewFiles();
+
+      const fetchRes = await gitPort.fetchDelivery({
+        repo_path: sharedRepo,
+        clone_path: clonePath,
+        commit: deliveryCommit,
+        work_no: workNo,
+        delivery_id: 1,
+      });
+      assert.equal(fetchRes.ok, true, JSON.stringify(fetchRes));
+      const advRes = await gitPort.advanceWorkBranch({
+        repo_path: sharedRepo,
+        work_branch: `noraneko/${workNo}`,
+        new_commit: deliveryCommit,
+        expected_old: null,
+      });
+      assert.equal(advRes.ok, true, JSON.stringify(advRes));
+      assertPrivateNewFiles();
+
+      // (a) 新規オブジェクト・参照・各親ディレクトリが受注者から読める（o+rX かつ go-w）
+      const gitDir = path.join(sharedRepo, '.git');
+      const assertReadable = (target: string, isDir: boolean): void => {
+        const mode = statSync(target).mode & 0o777;
+        const need = isDir ? 0o005 : 0o004;
+        assert.equal(mode & need, need, `${path.relative(gitDir, target)}: ${mode.toString(8)}`);
+        assert.equal(mode & 0o022, 0, `${path.relative(gitDir, target)} に書込み権限: ${mode.toString(8)}`);
+      };
+      const objectFile = path.join(gitDir, 'objects', deliveryCommit.slice(0, 2), deliveryCommit.slice(2));
+      assert.ok(existsSync(objectFile), '納品コミットがばらのオブジェクトとして存在すること');
+      assertReadable(objectFile, false);
+      assertReadable(path.dirname(objectFile), true);
+      const treeOid = execFileSync(GIT_PATH, ['-C', sharedRepo, 'rev-parse', `${deliveryCommit}^{tree}`], {
+        encoding: 'utf8',
+      }).trim();
+      const treeFile = path.join(gitDir, 'objects', treeOid.slice(0, 2), treeOid.slice(2));
+      if (existsSync(treeFile)) {
+        assertReadable(treeFile, false);
+        assertReadable(path.dirname(treeFile), true);
+      }
+      const deliveryRef = path.join(gitDir, 'refs', 'noraneko', 'delivery', workNo, '1');
+      const branchRef = path.join(gitDir, 'refs', 'heads', 'noraneko', workNo);
+      for (const ref of [deliveryRef, branchRef]) {
+        assertReadable(ref, false);
+        let dir = path.dirname(ref);
+        while (dir !== path.join(gitDir, 'refs')) {
+          assertReadable(dir, true);
+          dir = path.dirname(dir);
+        }
+      }
+      assertReadable(path.join(gitDir, 'refs', 'heads', 'noraneko'), true);
+      // 本線の設定は未設定のまま
+      assert.equal(configGet(), 1);
+
+      // (a-2) 初期コミットと中身の違う納品（新しい tree・blob を含む）でも、新規オブジェクトと親ディレクトリが読める
+      const clonePath2 = path.join(workRoot, 'clones', 'hub-a10-b');
+      const workNo2 = 'NRK-0000032';
+      const cRes2 = await launcherPort.createClone({
+        repo_path: sharedRepo,
+        base_commit: initHead,
+        work_branch: `noraneko/${workNo2}/build`,
+        clone_path: clonePath2,
+        author: { name: 'Worker', email: 'worker@example.com' },
+      });
+      assert.equal(cRes2.ok, true);
+      mkdirSync(path.join(clonePath2, 'sub', 'deep'), { recursive: true });
+      writeFileSync(path.join(clonePath2, 'sub', 'deep', 'new.txt'), 'new content a10\n', 'utf8');
+      execFileSync(GIT_PATH, ['add', 'sub'], { cwd: clonePath2 });
+      execFileSync(
+        GIT_PATH,
+        ['-c', 'user.name=Worker', '-c', 'user.email=worker@example.com', 'commit', '-m', '新しい中身'],
+        { cwd: clonePath2 },
+      );
+      const declared2 = execFileSync(GIT_PATH, ['rev-parse', 'HEAD'], { cwd: clonePath2, encoding: 'utf8' }).trim();
+      const dRes2 = await launcherPort.makeDeliveryCommit({
+        clone_path: clonePath2,
+        work_branch: `noraneko/${workNo2}/build`,
+        declared_commit: declared2,
+        message: `新しい中身\n\nNoraneko-Ticket: ${workNo2}\n`,
+        author: { name: 'Hub', email: 'hub@example.com' },
+        base_delivery_commit: initHead,
+      });
+      assert.equal(dRes2.ok, true);
+      if (!dRes2.ok) {
+        throw new Error('makeDeliveryCommit(2) failed');
+      }
+      const deliveryCommit2 = dRes2.result.delivery_commit;
+      const fetchRes2 = await gitPort.fetchDelivery({
+        repo_path: sharedRepo,
+        clone_path: clonePath2,
+        commit: deliveryCommit2,
+        work_no: workNo2,
+        delivery_id: 3,
+      });
+      assert.equal(fetchRes2.ok, true, JSON.stringify(fetchRes2));
+      const newObjects = execFileSync(
+        GIT_PATH,
+        ['-C', sharedRepo, 'rev-list', '--objects', deliveryCommit2, `^${initHead}`],
+        { encoding: 'utf8' },
+      )
+        .split('\n')
+        .filter((l) => l !== '')
+        .map((l) => l.split(' ')[0] as string);
+      // コミット・ルート tree・sub と sub/deep の tree・blob の5件が新しい
+      assert.ok(newObjects.length >= 5, `新規オブジェクトが少ない: ${newObjects.length}`);
+      const objectsDir = path.join(gitDir, 'objects');
+      for (const oid of newObjects) {
+        const file = path.join(objectsDir, oid.slice(0, 2), oid.slice(2));
+        assert.ok(existsSync(file), `ばらのオブジェクトがない: ${oid}`);
+        assertReadable(file, false);
+        assertReadable(path.dirname(file), true);
+      }
+      assertReadable(objectsDir, true);
+      assertReadable(path.join(gitDir, 'refs'), true);
+      const deliveryRef2 = path.join(gitDir, 'refs', 'noraneko', 'delivery', workNo2, '3');
+      assertReadable(deliveryRef2, false);
+      for (let dir = path.dirname(deliveryRef2); dir !== path.join(gitDir, 'refs'); dir = path.dirname(dir)) {
+        assertReadable(dir, true);
+      }
+      assert.equal(configGet(), 1);
+
+      // (b) 正常実行後も umask は 077
+      assert.equal(process.umask(), 0o077);
+
+      // Git の spawn 失敗（実行ファイルが消えた）でも umask は 077、新規ファイルは private
+      const wrapper = path.join(tmpRoot, 'a10-git-wrapper.sh');
+      writeFileSync(wrapper, `#!/bin/sh\nexec "${GIT_PATH}" "$@"\n`, { mode: 0o755 });
+      const brokenPort = createHubGitPort({
+        gitPath: wrapper,
+        workRoot,
+        repositories: [{ repo_path: sharedRepo, default_base_branch: 'main' }],
+        author: { name: 'Supervisor', email: 'supervisor@example.com' },
+      });
+      rmSync(wrapper);
+      await assert.rejects(() =>
+        brokenPort.fetchDelivery({
+          repo_path: sharedRepo,
+          clone_path: clonePath,
+          commit: deliveryCommit,
+          work_no: workNo,
+          delivery_id: 2,
+        }),
+      );
+      await assert.rejects(() =>
+        brokenPort.advanceWorkBranch({
+          repo_path: sharedRepo,
+          work_branch: `noraneko/${workNo}`,
+          new_commit: deliveryCommit,
+          expected_old: deliveryCommit,
+        }),
+      );
+      assert.equal(process.umask(), 0o077);
+      // (c) 正常・失敗の各経路の後でも private
+      assertPrivateNewFiles();
+      assert.equal(configGet(), 1);
+    } finally {
+      process.umask(savedUmask);
+    }
+  });
+
+  it('verify-launcher の --copilot-model 検証・引数組立て・結果行表示を確認する', () => {
+    const repoDir = path.join(tmpRoot, 'verify-repo');
+    mkdirSync(repoDir, { recursive: true });
+    const baseArgs = ['--launcher', '/opt/launcher', '--repo', repoDir, '--work-root', workRoot, '--items', '10'];
+
+    // 値欠落・空文字・- 始まりは例外で止める
+    assert.throws(() => parseCliArgs([...baseArgs, '--copilot-model']), /--copilot-model/);
+    assert.throws(() => parseCliArgs([...baseArgs, '--copilot-model', '']), /--copilot-model/);
+    assert.throws(() => parseCliArgs([...baseArgs, '--copilot-model', '--items']), /--copilot-model/);
+    assert.throws(() => parseCliArgs([...baseArgs, '--copilot-model', '-bad']), /--copilot-model/);
+
+    // 正常指定
+    const parsed = parseCliArgs([...baseArgs, '--copilot-model', 'NRKCopilotWorkers/claude-opus-5-5']);
+    assert.equal(parsed.copilotModel, 'NRKCopilotWorkers/claude-opus-5-5');
+
+    const copilotArgs = buildCliVerifyArgs(
+      'copilot',
+      path.join(workRoot, 'clone'),
+      '/tmp/copilot-mcp.json',
+      'http://127.0.0.1:47100/mcp',
+      false,
+      parsed.copilotModel,
+    );
+    assert.deepEqual(copilotArgs.slice(-2), ['--model', 'NRKCopilotWorkers/claude-opus-5-5']);
+
+    // 実機10の結果行に指定モデル名が出る
+    const summary = formatCliVerifySummary(
+      'copilot',
+      0,
+      true,
+      false,
+      '',
+      '',
+      parsed.copilotModel !== null ? `, モデル=${parsed.copilotModel}` : '',
+    );
+    assert.ok(summary.includes('モデル=NRKCopilotWorkers/claude-opus-5-5'));
   });
 });

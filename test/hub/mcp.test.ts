@@ -5,9 +5,14 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { ListToolsResultSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
 import type { CheckRunView, WorkNo } from '../../src/contracts/common.ts';
+import type { ExternalItem } from '../../src/contracts/envelope.ts';
+import type { GetBoardHubOutput } from '../../src/contracts/mcp-tools.ts';
 import { createHub, hashToken } from '../../src/hub/index.ts';
 import {
+  COMMIT_BUILD_1,
   COMMIT_BUILD_1_DELIV,
+  COMMIT_BUILD_2,
+  COMMIT_BUILD_2_DELIV,
   COMMIT_DESIGN_1,
   COMMIT_DESIGN_1_DELIV,
   callMcpTool,
@@ -1210,6 +1215,674 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
         assert.equal(mergeable.hub.state, 'awaiting_merge');
         assert.equal(mergeable.hub.transition_no, 13);
       }
+    } finally {
+      await orchConn.close();
+      await hub.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('盤面の投稿項目（Issue 5 A-09）', () => {
+  it('Issue5-A-09: 納品・判定の結合、承認依頼の照合、自由投稿との競合、ページ境界、my_queue の外部項目を確認する', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-mcp-a09-'));
+    const clock = new FakeClock();
+    const git = new FakeHubGitPort();
+    const launcher = new FakeLauncherPort(git);
+    const orchToken = 'orch-token-a09';
+    const hub = createHub({
+      dbPath: ':memory:',
+      config: makeTestConfig(),
+      orchestratorTokenHash: hashToken(orchToken),
+      hubHomeDir: tmpDir,
+      launcher,
+      git,
+      workerRuntime: createTestWorkerRuntime(tmpDir),
+      now: clock.now,
+    });
+    const orchConn = await connectInMemoryMcp(hub, orchToken, orchToken);
+    const board = async (
+      client: typeof orchConn.client,
+      args: Record<string, unknown>,
+    ): Promise<{ hub: GetBoardHubOutput; external: ExternalItem[] }> => {
+      const res = await callMcpTool<GetBoardHubOutput>(client, 'get_board', args);
+      assert.equal(res.outcome, 'unchanged', JSON.stringify(res));
+      if (res.outcome !== 'unchanged') throw new Error('unexpected');
+      return { hub: res.hub, external: res.external };
+    };
+    try {
+      const post = await callMcpTool<{ work_no: WorkNo }>(orchConn.client, 'post_contract', {
+        idempotency_key: 'issue5_a09_post',
+        project: 'demo',
+        requirement: '盤面の試験',
+        acceptance: ['条件'],
+      });
+      if (post.outcome !== 'accepted') throw new Error('unexpected');
+      const workNo = post.hub.work_no;
+      await callMcpTool(orchConn.client, 'propose_roster', {
+        idempotency_key: 'issue5_a09_roster',
+        work_no: workNo,
+        slots: [
+          { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+          { phase: 'build', cli: 'codex', model: 'gpt-5' },
+          { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+        ],
+      });
+      await hub.jobs.drainJobs();
+
+      // 設計納品（確認済み・未確認つき）
+      const d1 = launcher.launched[0];
+      assert.ok(d1 !== undefined);
+      const dConn = await connectInMemoryMcp(hub, d1.token, orchToken);
+      await callMcpTool(dConn.client, 'claim_contract', { idempotency_key: 'issue5_a09_dc' });
+      launcher.setCloneHead(d1.clonePath, COMMIT_DESIGN_1);
+      launcher.nextDeliveryMap.set(COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV);
+      git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# D1');
+      git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/questions.md`, '# Q');
+      const designDeliv = await callMcpTool(dConn.client, 'submit_deliverable', {
+        idempotency_key: 'issue5_a09_dd',
+        target_commit: COMMIT_DESIGN_1,
+        report: {
+          summary: '設計納品',
+          refs: [],
+          verification_done: ['確認A'],
+          not_verified: [],
+          subagents_used: false,
+        },
+        design: { doc_path: 'docs/design.md', questions_path: 'docs/questions.md' },
+      });
+      assert.equal(designDeliv.outcome, 'accepted', JSON.stringify(designDeliv));
+      await dConn.close();
+      await hub.jobs.drainJobs();
+
+      // 盤面だけから承認依頼の版とパスを組み立て、照合を通す
+      const first = await board(orchConn.client, { scope: 'thread', work_no: workNo });
+      const designPost = first.hub.posts.find((p) => p.kind === 'delivery');
+      assert.ok(designPost !== undefined);
+      assert.equal(designPost.phase, 'design');
+      assert.equal(designPost.delivery_commit, COMMIT_DESIGN_1_DELIV);
+      assert.equal(designPost.verdict, undefined);
+      assert.equal(designPost.findings_external_index, undefined);
+      assert.ok(designPost.refs_external_index !== undefined);
+      assert.ok(designPost.verification_done_external_index !== undefined);
+      assert.ok(designPost.not_verified_external_index !== undefined);
+      const refsItem = first.external[designPost.refs_external_index];
+      assert.ok(refsItem !== undefined);
+      assert.equal(refsItem.source, `post:${designPost.post_id}:refs`);
+      assert.equal(refsItem.author_kind, 'assignee');
+      const designRefs = JSON.parse(refsItem.untrusted_text) as { path?: string; commit?: string }[];
+      assert.deepEqual(designRefs, [
+        { path: 'docs/design.md', commit: COMMIT_DESIGN_1_DELIV },
+        { path: 'docs/questions.md' },
+      ]);
+      // 空の配列も出す
+      const notVerified = first.external[designPost.not_verified_external_index];
+      assert.equal(notVerified?.source, `post:${designPost.post_id}:not_verified`);
+      assert.equal(notVerified?.untrusted_text, '[]');
+      const verificationDone = first.external[designPost.verification_done_external_index];
+      assert.equal(verificationDone?.untrusted_text, JSON.stringify(['確認A']));
+      // 追加項目は、従来のページ内全投稿の要約の後ろに、refs・findings・verification_done・not_verified の順で並ぶ
+      assert.ok(designPost.refs_external_index < designPost.verification_done_external_index);
+      assert.ok(designPost.verification_done_external_index < designPost.not_verified_external_index);
+      for (const p of first.hub.posts) {
+        assert.equal(first.external[p.external_index]?.source, `post:${p.post_id}`);
+        assert.ok(p.external_index < designPost.refs_external_index);
+      }
+
+      const designCommitFromBoard = designPost.delivery_commit;
+      const designPathFromBoard = designRefs[0]?.path;
+      assert.ok(designCommitFromBoard !== undefined && designPathFromBoard !== undefined);
+      const ar = await callMcpTool<{ request_id: number }>(orchConn.client, 'submit_approval_request', {
+        idempotency_key: 'issue5_a09_ar',
+        work_no: workNo,
+        design_commit: designCommitFromBoard,
+        design_doc_path: designPathFromBoard,
+        key_points: 'K',
+        open_questions: [],
+        deferred_points: 'N',
+      });
+      assert.equal(ar.outcome, 'accepted', JSON.stringify(ar));
+      if (ar.outcome !== 'accepted') throw new Error('unexpected');
+      await hub.stamps.submitDesignApproval(
+        {
+          decision: 'approve',
+          idempotency_key: 'issue5_a09_st',
+          work_no: workNo,
+          shown_target: {
+            design_commit: COMMIT_DESIGN_1_DELIV,
+            roster_version: 1,
+            approval_request_id: ar.hub.request_id,
+          },
+          answers: [],
+          post_build_review: false,
+          approval_scope: 'until_merge_declaration',
+        },
+        { session_ref: 's1' },
+      );
+      await hub.jobs.drainJobs();
+
+      // 製造1回目 -> 検収1回目 不合格 -> 差し戻し -> 製造2回目
+      const b1 = launcher.launched[1];
+      assert.ok(b1 !== undefined);
+      const b1Conn = await connectInMemoryMcp(hub, b1.token, orchToken);
+      await callMcpTool(b1Conn.client, 'claim_contract', { idempotency_key: 'issue5_a09_bc1' });
+      launcher.setCloneHead(b1.clonePath, COMMIT_BUILD_1);
+      launcher.nextDeliveryMap.set(COMMIT_BUILD_1, COMMIT_BUILD_1_DELIV);
+      await callMcpTool(b1Conn.client, 'submit_deliverable', {
+        idempotency_key: 'issue5_a09_bd1',
+        target_commit: COMMIT_BUILD_1,
+        report: { summary: '製造1', refs: [], verification_done: [], not_verified: ['未確認B'], subagents_used: false },
+      });
+      await b1Conn.close();
+      await hub.jobs.drainJobs();
+
+      const a1 = launcher.launched[2];
+      assert.ok(a1 !== undefined);
+      const a1Conn = await connectInMemoryMcp(hub, a1.token, orchToken);
+      await callMcpTool(a1Conn.client, 'claim_contract', { idempotency_key: 'issue5_a09_ac1' });
+      const fail = await callMcpTool(a1Conn.client, 'submit_verdict', {
+        idempotency_key: 'issue5_a09_av1',
+        verdict: 'fail',
+        findings: [{ title: 'バグ', detail: '修正が必要' }],
+        proposed_return: 'building',
+      });
+      assert.equal(fail.outcome, 'accepted');
+      await a1Conn.close();
+      await hub.jobs.drainJobs();
+      await callMcpTool(orchConn.client, 'decide_return', {
+        idempotency_key: 'issue5_a09_dec',
+        work_no: workNo,
+        return_to: 'building',
+      });
+      await hub.jobs.drainJobs();
+
+      const b2 = launcher.launched[3];
+      assert.ok(b2 !== undefined);
+      const b2Conn = await connectInMemoryMcp(hub, b2.token, orchToken);
+      await callMcpTool(b2Conn.client, 'claim_contract', { idempotency_key: 'issue5_a09_bc2' });
+      launcher.setCloneHead(b2.clonePath, COMMIT_BUILD_2);
+      launcher.nextDeliveryMap.set(COMMIT_BUILD_2, COMMIT_BUILD_2_DELIV);
+      await callMcpTool(b2Conn.client, 'submit_deliverable', {
+        idempotency_key: 'issue5_a09_bd2',
+        target_commit: COMMIT_BUILD_2,
+        report: { summary: '製造2', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+      });
+      await b2Conn.close();
+      await hub.jobs.drainJobs();
+
+      const a2 = launcher.launched[4];
+      assert.ok(a2 !== undefined);
+      const a2Conn = await connectInMemoryMcp(hub, a2.token, orchToken);
+      await callMcpTool(a2Conn.client, 'claim_contract', { idempotency_key: 'issue5_a09_ac2' });
+
+      // 検収担当が自由投稿の判定（結合できない）を出す。統括から検収宛ての参照付き投稿は直接作る
+      const freeVerdict = await callMcpTool<{ post_id: number }>(a2Conn.client, 'post_message', {
+        idempotency_key: 'issue5_a09_free_v',
+        kind: 'verdict',
+        to: ['orchestrator'],
+        summary: '自由投稿の判定',
+        refs: [{ commit: COMMIT_BUILD_2_DELIV }],
+      });
+      assert.equal(freeVerdict.outcome, 'accepted');
+      if (freeVerdict.outcome !== 'accepted') throw new Error('unexpected');
+      const ticketId = (hub.db.prepare('SELECT id FROM tickets WHERE work_no = ?').get(workNo) as { id: number }).id;
+      const insertRaw = (
+        kind: string,
+        authorKind: string,
+        authorRef: string,
+        to: string[],
+        refs: unknown[],
+        at: string,
+      ) =>
+        Number(
+          hub.db
+            .prepare(
+              `INSERT INTO posts (ticket_id, thread_seq, kind, author_kind, author_ref, to_json, summary, refs_json, at)
+               VALUES (?, (SELECT COALESCE(MAX(thread_seq), 0) + 1 FROM posts WHERE ticket_id = ?), ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              ticketId,
+              ticketId,
+              kind,
+              authorKind,
+              authorRef,
+              JSON.stringify(to),
+              `直接投稿 ${kind}`,
+              JSON.stringify(refs),
+              at,
+            ).lastInsertRowid,
+        );
+      const queuePostId = insertRaw(
+        'order',
+        'orchestrator',
+        'orchestrator',
+        ['accept'],
+        [{ path: 'docs/hint.md' }],
+        clock.now(),
+      );
+      // 自由投稿の納品（ハブ作成の形の author_ref を名乗るが author_kind が hub ではない）
+      const fakeDeliveryId = insertRaw(
+        'delivery',
+        'orchestrator',
+        'delivery:1',
+        ['orchestrator'],
+        [{ commit: COMMIT_BUILD_1_DELIV }],
+        clock.now(),
+      );
+
+      // 統括と担当の thread は同じ形
+      const orchThread = await board(orchConn.client, { scope: 'thread', work_no: workNo });
+      const assThread = await board(a2Conn.client, { scope: 'thread' });
+      assert.deepEqual(assThread.hub.posts, orchThread.hub.posts);
+      assert.deepEqual(assThread.external, orchThread.external);
+
+      const byId = (id: number) => orchThread.hub.posts.find((p) => p.post_id === id);
+      const failPost = orchThread.hub.posts.find((p) => p.kind === 'verdict' && p.verdict === 'fail');
+      assert.ok(failPost !== undefined);
+      assert.equal(failPost.delivery_commit, COMMIT_BUILD_1_DELIV);
+      assert.equal(failPost.proposed_return, 'building');
+      assert.ok(failPost.findings_external_index !== undefined && failPost.refs_external_index !== undefined);
+      assert.ok(failPost.refs_external_index < failPost.findings_external_index);
+      const findings = orchThread.external[failPost.findings_external_index];
+      assert.equal(findings?.source, `post:${failPost.post_id}:findings`);
+      assert.equal(findings?.author_kind, 'assignee');
+      assert.deepEqual(JSON.parse(findings?.untrusted_text ?? 'null'), [{ title: 'バグ', detail: '修正が必要' }]);
+      assert.equal(failPost.verification_done_external_index, undefined);
+      assert.equal(failPost.not_verified_external_index, undefined);
+      const buildPost = orchThread.hub.posts.find((p) => p.phase === 'build');
+      assert.ok(buildPost !== undefined);
+      assert.equal(buildPost.delivery_commit, COMMIT_BUILD_1_DELIV);
+
+      // 自由投稿・名義だけ似せた投稿には、ハブ確定の項目が混ざらない
+      for (const id of [freeVerdict.hub.post_id, fakeDeliveryId]) {
+        const p = byId(id);
+        assert.ok(p !== undefined);
+        for (const key of [
+          'phase',
+          'delivery_commit',
+          'verdict',
+          'proposed_return',
+          'findings_external_index',
+          'verification_done_external_index',
+          'not_verified_external_index',
+        ] as const) {
+          assert.equal(p[key], undefined, `${id}:${key}`);
+        }
+        assert.ok(p.refs_external_index !== undefined);
+      }
+      assert.equal(orchThread.external[byId(fakeDeliveryId)?.refs_external_index ?? -1]?.author_kind, 'orchestrator');
+
+      // my_queue：統括宛ての納品・判定とその追加項目は出ず、自分宛ての参照付き投稿とその項目が出る
+      const queue = await board(a2Conn.client, { scope: 'my_queue' });
+      assert.deepEqual(
+        queue.hub.posts.map((p) => p.post_id),
+        [queuePostId],
+      );
+      const queuePost = queue.hub.posts[0];
+      assert.ok(queuePost !== undefined && queuePost.refs_external_index !== undefined);
+      assert.equal(queue.external[queuePost.refs_external_index]?.source, `post:${queuePostId}:refs`);
+      assert.equal(queue.external[queuePost.refs_external_index]?.author_kind, 'orchestrator');
+      assert.deepEqual(JSON.parse(queue.external[queuePost.refs_external_index]?.untrusted_text ?? 'null'), [
+        { path: 'docs/hint.md' },
+      ]);
+      assert.ok(
+        queue.external.every((e) => !/:(findings|verification_done|not_verified)$/.test(e.source)),
+        '統括宛て投稿の追加項目が漏れている',
+      );
+      assert.ok(queuePost.external_index < queuePost.refs_external_index);
+
+      // 合格判定
+      const pass = await callMcpTool(a2Conn.client, 'submit_verdict', {
+        idempotency_key: 'issue5_a09_av2',
+        verdict: 'pass',
+        target_commit: COMMIT_BUILD_2_DELIV,
+        summary: 'OK',
+      });
+      assert.equal(pass.outcome, 'accepted');
+      await a2Conn.close();
+      await hub.jobs.drainJobs();
+
+      const afterPass = await board(orchConn.client, { scope: 'thread', work_no: workNo });
+      const passPost = afterPass.hub.posts.filter((p) => p.verdict === 'pass').at(-1);
+      assert.ok(passPost !== undefined);
+      assert.equal(passPost.delivery_commit, COMMIT_BUILD_2_DELIV);
+      assert.equal(passPost.proposed_return, undefined);
+      assert.equal(passPost.findings_external_index, undefined);
+      assert.ok(passPost.refs_external_index !== undefined);
+
+      // 競合：同じ判定の候補投稿を複製（同時刻・同じ参照）すると、両方とも結合しない
+      const failRow = hub.db.prepare('SELECT * FROM posts WHERE id = ?').get(failPost.post_id) as {
+        author_ref: string;
+        refs_json: string;
+        at: string;
+      };
+      const dupId = insertRaw(
+        'verdict',
+        'assignee',
+        failRow.author_ref,
+        ['orchestrator'],
+        JSON.parse(failRow.refs_json),
+        failRow.at,
+      );
+      const unfiltered = await board(orchConn.client, { scope: 'thread', work_no: workNo });
+      for (const id of [failPost.post_id, dupId]) {
+        const p = unfiltered.hub.posts.find((x) => x.post_id === id);
+        assert.ok(p !== undefined);
+        for (const key of ['delivery_commit', 'verdict', 'proposed_return', 'findings_external_index'] as const) {
+          assert.equal(p[key], undefined, `${id}:${key}`);
+        }
+        assert.ok(p.refs_external_index !== undefined);
+      }
+      assert.ok(unfiltered.hub.posts.find((x) => x.post_id === passPost.post_id)?.verdict === 'pass');
+
+      // ページ境界：1件ずつ読んでも、重複が別ページにあれば結合しない。投稿順とカーソルは全件取得と一致
+      const stripIdx = (p: GetBoardHubOutput['posts'][number]) =>
+        Object.fromEntries(Object.entries(p).filter(([k]) => !k.endsWith('external_index')));
+      const paged: GetBoardHubOutput['posts'] = [];
+      let cursor = 0;
+      for (let i = 0; i < 100; i++) {
+        const page = await board(orchConn.client, {
+          scope: 'thread',
+          work_no: workNo,
+          after_post_id: cursor,
+          limit: 1,
+        });
+        assert.equal(page.hub.posts.length, 1);
+        const only = page.hub.posts[0];
+        assert.ok(only !== undefined);
+        assert.equal(page.external[only.external_index]?.source, `post:${only.post_id}`);
+        for (const key of Object.keys(only).filter((k) => k.endsWith('external_index'))) {
+          const idx = (only as unknown as Record<string, number>)[key] as number;
+          assert.ok(page.external[idx] !== undefined, key);
+        }
+        paged.push(only);
+        if (page.hub.next_after_post_id === null) break;
+        assert.equal(page.hub.next_after_post_id, only.post_id);
+        cursor = page.hub.next_after_post_id;
+      }
+      assert.deepEqual(paged.map(stripIdx), unfiltered.hub.posts.map(stripIdx));
+      assert.deepEqual(
+        paged.map((p) => p.post_id),
+        [...paged.map((p) => p.post_id)].sort((a, b) => a - b),
+      );
+    } finally {
+      await orchConn.close();
+      await hub.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Issue5-A-09: 固定時計で、判定と同時刻の自由投稿・担当の自由な納品投稿・判定行の重複で結合が省かれ、refs の出所、external の並び、my_queue の漏れなしを確認する', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-mcp-a09f-'));
+    const fixedAt = '2026-12-09T00:00:00.000Z' as ReturnType<FakeClock['now']>;
+    const git = new FakeHubGitPort();
+    const launcher = new FakeLauncherPort(git);
+    const orchToken = 'orch-token-a09f';
+    const hub = createHub({
+      dbPath: ':memory:',
+      config: makeTestConfig(),
+      orchestratorTokenHash: hashToken(orchToken),
+      hubHomeDir: tmpDir,
+      launcher,
+      git,
+      workerRuntime: createTestWorkerRuntime(tmpDir),
+      now: () => fixedAt,
+    });
+    const orchConn = await connectInMemoryMcp(hub, orchToken, orchToken);
+    const board = async (
+      client: typeof orchConn.client,
+      args: Record<string, unknown>,
+    ): Promise<{ hub: GetBoardHubOutput; external: ExternalItem[] }> => {
+      const res = await callMcpTool<GetBoardHubOutput>(client, 'get_board', args);
+      assert.equal(res.outcome, 'unchanged', JSON.stringify(res));
+      if (res.outcome !== 'unchanged') throw new Error('unexpected');
+      return { hub: res.hub, external: res.external };
+    };
+    const joinKeys = [
+      'phase',
+      'delivery_commit',
+      'verdict',
+      'proposed_return',
+      'findings_external_index',
+      'verification_done_external_index',
+      'not_verified_external_index',
+    ] as const;
+    try {
+      const post = await callMcpTool<{ work_no: WorkNo }>(orchConn.client, 'post_contract', {
+        idempotency_key: 'issue5_a09f_post',
+        project: 'demo',
+        requirement: '固定時計の試験',
+        acceptance: ['条件'],
+      });
+      if (post.outcome !== 'accepted') throw new Error('unexpected');
+      const workNo = post.hub.work_no;
+      await callMcpTool(orchConn.client, 'propose_roster', {
+        idempotency_key: 'issue5_a09f_roster',
+        work_no: workNo,
+        slots: [
+          { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+          { phase: 'build', cli: 'codex', model: 'gpt-5' },
+          { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+        ],
+      });
+      await hub.jobs.drainJobs();
+
+      // 設計納品 -> 承認
+      const d1 = launcher.launched[0];
+      assert.ok(d1 !== undefined);
+      const dConn = await connectInMemoryMcp(hub, d1.token, orchToken);
+      await callMcpTool(dConn.client, 'claim_contract', { idempotency_key: 'issue5_a09f_dc' });
+      launcher.setCloneHead(d1.clonePath, COMMIT_DESIGN_1);
+      launcher.nextDeliveryMap.set(COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV);
+      git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# D1');
+      git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/questions.md`, '# Q');
+      const designDeliv = await callMcpTool(dConn.client, 'submit_deliverable', {
+        idempotency_key: 'issue5_a09f_dd',
+        target_commit: COMMIT_DESIGN_1,
+        report: { summary: '設計', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        design: { doc_path: 'docs/design.md', questions_path: 'docs/questions.md' },
+      });
+      assert.equal(designDeliv.outcome, 'accepted', JSON.stringify(designDeliv));
+      await dConn.close();
+      await hub.jobs.drainJobs();
+      const ar = await callMcpTool<{ request_id: number }>(orchConn.client, 'submit_approval_request', {
+        idempotency_key: 'issue5_a09f_ar',
+        work_no: workNo,
+        design_commit: COMMIT_DESIGN_1_DELIV,
+        design_doc_path: 'docs/design.md',
+        key_points: 'K',
+        open_questions: [],
+        deferred_points: 'N',
+      });
+      assert.equal(ar.outcome, 'accepted', JSON.stringify(ar));
+      if (ar.outcome !== 'accepted') throw new Error('unexpected');
+      await hub.stamps.submitDesignApproval(
+        {
+          decision: 'approve',
+          idempotency_key: 'issue5_a09f_st',
+          work_no: workNo,
+          shown_target: {
+            design_commit: COMMIT_DESIGN_1_DELIV,
+            roster_version: 1,
+            approval_request_id: ar.hub.request_id,
+          },
+          answers: [],
+          post_build_review: false,
+          approval_scope: 'until_merge_declaration',
+        },
+        { session_ref: 's1' },
+      );
+      await hub.jobs.drainJobs();
+
+      // 製造：担当が道具経由で自由な納品投稿を送り、その後に本物の納品（報告の refs に独自パスを持つ）を出す
+      const b1 = launcher.launched[1];
+      assert.ok(b1 !== undefined);
+      const b1Conn = await connectInMemoryMcp(hub, b1.token, orchToken);
+      await callMcpTool(b1Conn.client, 'claim_contract', { idempotency_key: 'issue5_a09f_bc' });
+      const freeDelivery = await callMcpTool<{ post_id: number }>(b1Conn.client, 'post_message', {
+        idempotency_key: 'issue5_a09f_free_d',
+        kind: 'delivery',
+        to: ['orchestrator'],
+        summary: '担当が出した自由な納品投稿',
+        refs: [{ commit: COMMIT_BUILD_1_DELIV }],
+      });
+      assert.equal(freeDelivery.outcome, 'accepted', JSON.stringify(freeDelivery));
+      if (freeDelivery.outcome !== 'accepted') throw new Error('unexpected');
+      launcher.setCloneHead(b1.clonePath, COMMIT_BUILD_1);
+      launcher.nextDeliveryMap.set(COMMIT_BUILD_1, COMMIT_BUILD_1_DELIV);
+      const buildDeliv = await callMcpTool(b1Conn.client, 'submit_deliverable', {
+        idempotency_key: 'issue5_a09f_bd',
+        target_commit: COMMIT_BUILD_1,
+        report: {
+          summary: '製造',
+          refs: [{ path: 'docs/report-only.md' }],
+          verification_done: ['確認X'],
+          not_verified: ['未確認Y'],
+          subagents_used: false,
+        },
+      });
+      assert.equal(buildDeliv.outcome, 'accepted', JSON.stringify(buildDeliv));
+      await b1Conn.close();
+      await hub.jobs.drainJobs();
+
+      // 検収：同じ固定時刻で、自由投稿の判定を先に送る。統括から検収宛ての参照付き投稿も道具経由で作る
+      const a1 = launcher.launched[2];
+      assert.ok(a1 !== undefined);
+      const a1Conn = await connectInMemoryMcp(hub, a1.token, orchToken);
+      await callMcpTool(a1Conn.client, 'claim_contract', { idempotency_key: 'issue5_a09f_ac' });
+      const hint = await callMcpTool<{ post_id: number }>(orchConn.client, 'post_message', {
+        idempotency_key: 'issue5_a09f_hint',
+        work_no: workNo,
+        kind: 'order',
+        to: ['accept'],
+        summary: '検収への補足',
+        refs: [{ path: 'docs/hint.md' }],
+      });
+      assert.equal(hint.outcome, 'accepted', JSON.stringify(hint));
+      if (hint.outcome !== 'accepted') throw new Error('unexpected');
+      const freeVerdict = await callMcpTool<{ post_id: number }>(a1Conn.client, 'post_message', {
+        idempotency_key: 'issue5_a09f_free_v',
+        kind: 'verdict',
+        to: ['orchestrator'],
+        summary: '自由投稿の判定',
+        refs: [{ commit: COMMIT_BUILD_1_DELIV }],
+      });
+      assert.equal(freeVerdict.outcome, 'accepted', JSON.stringify(freeVerdict));
+      if (freeVerdict.outcome !== 'accepted') throw new Error('unexpected');
+
+      // my_queue：統括宛ての納品・判定とその refs は漏れず、自分宛ての参照付き投稿だけが出る
+      const queue = await board(a1Conn.client, { scope: 'my_queue' });
+      assert.deepEqual(
+        queue.hub.posts.map((p) => p.post_id),
+        [hint.hub.post_id],
+      );
+      const refsSources = queue.external.filter((e) => e.source.endsWith(':refs')).map((e) => e.source);
+      assert.deepEqual(refsSources, [`post:${hint.hub.post_id}:refs`]);
+      assert.ok(
+        queue.external.every((e) => !/:(findings|verification_done|not_verified)$/.test(e.source)),
+        '統括宛て投稿の追加項目が漏れている',
+      );
+
+      const pass = await callMcpTool<{ delivery_id: number }>(a1Conn.client, 'submit_verdict', {
+        idempotency_key: 'issue5_a09f_av',
+        verdict: 'pass',
+        target_commit: COMMIT_BUILD_1_DELIV,
+        summary: 'OK',
+      });
+      assert.equal(pass.outcome, 'accepted', JSON.stringify(pass));
+      if (pass.outcome !== 'accepted') throw new Error('unexpected');
+      await a1Conn.close();
+      await hub.jobs.drainJobs();
+
+      const ticketId = (hub.db.prepare('SELECT id FROM tickets WHERE work_no = ?').get(workNo) as { id: number }).id;
+      const verdictPostRows = hub.db
+        .prepare("SELECT id, at FROM posts WHERE ticket_id = ? AND kind = 'verdict' ORDER BY id")
+        .all(ticketId) as { id: number; at: string }[];
+      assert.equal(verdictPostRows.length, 2);
+      assert.ok(
+        verdictPostRows.every((r) => r.at === fixedAt),
+        '判定投稿が同時刻になっていない',
+      );
+      const realVerdictPostId = verdictPostRows.find((r) => r.id !== freeVerdict.hub.post_id)?.id;
+      assert.ok(realVerdictPostId !== undefined);
+
+      // (1) 同時刻の自由投稿があるので、本物の判定投稿にも結合由来の項目は付かない
+      const t1 = await board(orchConn.client, { scope: 'thread', work_no: workNo });
+      for (const id of [freeVerdict.hub.post_id, realVerdictPostId]) {
+        const p = t1.hub.posts.find((x) => x.post_id === id);
+        assert.ok(p !== undefined);
+        for (const key of joinKeys) assert.equal(p[key], undefined, `競合:${id}:${key}`);
+        assert.ok(p.refs_external_index !== undefined);
+        assert.equal(t1.external[p.refs_external_index]?.source, `post:${id}:refs`);
+      }
+
+      // (2) 担当が道具経由で送った自由な納品投稿には、ハブ確定の項目が付かない。本物の納品には付く
+      const freeDeliveryPost = t1.hub.posts.find((p) => p.post_id === freeDelivery.hub.post_id);
+      assert.ok(freeDeliveryPost !== undefined);
+      for (const key of joinKeys) assert.equal(freeDeliveryPost[key], undefined, `自由納品:${key}`);
+      assert.equal(t1.external[freeDeliveryPost.refs_external_index ?? -1]?.author_kind, 'assignee');
+      const realDelivery = t1.hub.posts.find((p) => p.kind === 'delivery' && p.phase === 'build');
+      assert.ok(realDelivery !== undefined);
+      assert.equal(realDelivery.delivery_commit, COMMIT_BUILD_1_DELIV);
+      assert.ok(realDelivery.verification_done_external_index !== undefined);
+      assert.ok(realDelivery.not_verified_external_index !== undefined);
+
+      // (3) refs の出所は投稿の refs_json だけで、report.refs は投影されない
+      assert.ok(realDelivery.refs_external_index !== undefined);
+      assert.deepEqual(JSON.parse(t1.external[realDelivery.refs_external_index]?.untrusted_text ?? 'null'), [
+        { commit: COMMIT_BUILD_1_DELIV },
+      ]);
+      assert.ok(
+        t1.external.every((e) => !e.untrusted_text.includes('report-only.md')),
+        'report.refs が投影されている',
+      );
+
+      // (4) external の並び：ページ内全投稿の要約が先、続いて投稿順に refs・findings・verification_done・not_verified
+      const n = t1.hub.posts.length;
+      const base = t1.hub.posts[0]?.external_index;
+      assert.ok(base !== undefined);
+      t1.hub.posts.forEach((p, i) => {
+        assert.equal(p.external_index, base + i);
+        assert.equal(t1.external[base + i]?.source, `post:${p.post_id}`);
+      });
+      const extras = t1.external.slice(base + n);
+      const suffixRank: Record<string, number> = { refs: 0, findings: 1, verification_done: 2, not_verified: 3 };
+      const parsed = extras.map((e) => {
+        const m = /^post:(\d+):(refs|findings|verification_done|not_verified)$/.exec(e.source);
+        assert.ok(m !== null, e.source);
+        return { id: Number(m[1]), rank: suffixRank[m[2] as string] as number };
+      });
+      for (let i = 1; i < parsed.length; i++) {
+        const prev = parsed[i - 1];
+        const cur = parsed[i];
+        assert.ok(prev !== undefined && cur !== undefined);
+        assert.ok(prev.id < cur.id || (prev.id === cur.id && prev.rank < cur.rank), `並び順:${i}`);
+      }
+      assert.ok(new Set(parsed.map((x) => x.id)).size >= 3, '複数の投稿にまたがっていない');
+
+      // (5) 自由投稿を取り除くと、本物の判定投稿は一意になり結合される
+      hub.db.prepare('DELETE FROM posts WHERE id = ?').run(freeVerdict.hub.post_id);
+      const t2 = await board(orchConn.client, { scope: 'thread', work_no: workNo });
+      const joined = t2.hub.posts.find((p) => p.post_id === realVerdictPostId);
+      assert.ok(joined !== undefined);
+      assert.equal(joined.verdict, 'pass');
+      assert.equal(joined.delivery_commit, COMMIT_BUILD_1_DELIV);
+
+      // (6) 行側の候補が重複（同じ担当・時刻・コミットの判定行がもう1件）すると、投稿が1件でも結合を省く
+      hub.db
+        .prepare(
+          `INSERT INTO deliveries (id, ticket_id, assignee_id, launch_id, kind, phase, declared_commit, delivery_commit,
+             report_json, verdict, findings_json, proposed_return, decided_return, decided_at, approval_record_seq, at)
+           SELECT (SELECT MAX(id) + 1 FROM deliveries), ticket_id, assignee_id, launch_id, kind, phase, declared_commit,
+             delivery_commit, report_json, verdict, findings_json, proposed_return, decided_return, decided_at, NULL, at
+           FROM deliveries WHERE id = ?`,
+        )
+        .run(pass.hub.delivery_id);
+      const t3 = await board(orchConn.client, { scope: 'thread', work_no: workNo });
+      const dup = t3.hub.posts.find((p) => p.post_id === realVerdictPostId);
+      assert.ok(dup !== undefined);
+      for (const key of joinKeys) assert.equal(dup[key], undefined, `行重複:${key}`);
+      assert.ok(dup.refs_external_index !== undefined);
     } finally {
       await orchConn.close();
       await hub.close();

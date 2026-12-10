@@ -1,4 +1,3 @@
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Commit, HubConfig, HubConfigProject, IsoTime, WorkNo } from '../contracts/common.ts';
@@ -15,6 +14,7 @@ import {
   TicketRow,
 } from '../contracts/ledger-schema.ts';
 import type { HubGitPort, LauncherPort, MergeEvidence } from '../contracts/ports.ts';
+import { runChecksAndSaveLogs } from '../hubgit/index.ts';
 import { generateTokenPair, type RandomBytesFn } from './auth.ts';
 import { buildCheckRunViews } from './board.ts';
 import { sha256Hex } from './chain.ts';
@@ -34,6 +34,8 @@ export interface WorkerRuntime {
     clonePath: string;
     workNo: WorkNo;
     launchId: number;
+    mcpUrl: string;
+    mcpConfigPath: string | null;
   }): string[];
 }
 
@@ -47,10 +49,16 @@ export interface LaunchReservation {
   triggerSeq: number;
 }
 
+const GET_BOARD_INSTRUCTION =
+  '`get_board` は `scope=thread` か `scope=my_queue` で呼び、`work_no` と `project` は渡さないでください。';
+
+const SUBMIT_VERDICT_INSTRUCTION =
+  '`submit_verdict` は `idempotency_key` と `verdict` が共通で必須です。`pass` では `target_commit` と `summary`、`fail` では `findings`（`title` と `detail` を持つ1件以上の配列）と `proposed_return`（`building` か `designing`）を渡し、他方の項目は入れないでください。';
+
 const PHASE_TASK_INSTRUCTIONS: Record<Phase, string> = {
-  design: '設計担当として仕様と設計書を作成し、submit_deliverable で納品してください。',
-  build: '製造担当として設計書に基づき実装・テストを行い、submit_deliverable で納品してください。',
-  accept: '検収担当として成果物と検査結果を検証し、submit_verdict で判定してください。',
+  design: `設計担当として仕様と設計書を作成し、submit_deliverable で納品してください。${GET_BOARD_INSTRUCTION}`,
+  build: `製造担当として設計書に基づき実装・テストを行い、submit_deliverable で納品してください。${GET_BOARD_INSTRUCTION}`,
+  accept: `検収担当として成果物と検査結果を検証し、submit_verdict で判定してください。${GET_BOARD_INSTRUCTION}${SUBMIT_VERDICT_INSTRUCTION}`,
 };
 
 export interface JobsDeps {
@@ -408,80 +416,27 @@ export class JobCoordinator {
       return Number(res.lastInsertRowid);
     });
 
-    let portRes: Awaited<ReturnType<LauncherPort['runChecks']>>;
+    let checksRes: Awaited<ReturnType<typeof runChecksAndSaveLogs>>;
     try {
-      portRes = await this.deps.launcher.runChecks({
-        repo_path: params.project.repo_path,
-        target_commit: params.targetCommit,
-        commands: params.project.checks,
-        run_id: runId,
+      checksRes = await runChecksAndSaveLogs({
+        launcher: this.deps.launcher,
+        logRoot: this.deps.hubHomeDir,
+        work_no: params.workNo,
+        os_user: this.deps.config.worker_user,
+        request: {
+          repo_path: params.project.repo_path,
+          target_commit: params.targetCommit,
+          commands: params.project.checks,
+          run_id: runId,
+        },
       });
     } catch {
-      this.recordCheckInfraFailure(runId, params.ticketId, 'run_checks_exception', this.deps.now());
+      this.recordCheckInfraFailure(runId, params.ticketId, 'run_checks_failed', this.deps.now());
       return;
     }
 
     const endAt = this.deps.now();
-    if (!portRes.ok) {
-      this.recordCheckInfraFailure(runId, params.ticketId, `run_checks_${portRes.error.code}`, endAt);
-      return;
-    }
-
-    const items = portRes.result.items;
-    if (items.length !== params.project.checks.length) {
-      this.recordCheckInfraFailure(runId, params.ticketId, 'check_items_count_mismatch', endAt);
-      return;
-    }
-
-    // 要求したコマンドの順序・名称・必須フラグと一致するか確認し、ログを書き出す
-    const preparedItems: Array<{
-      idx: number;
-      name: string;
-      required: number;
-      ok: number;
-      exitCode: number | null;
-      durationMs: number;
-      logPath: string;
-      outputTruncated: number;
-    }> = [];
-
-    for (let i = 0; i < items.length; i++) {
-      const expectedCmd = params.project.checks[i];
-      const item = items[i];
-      if (expectedCmd === undefined || item === undefined) {
-        this.recordCheckInfraFailure(runId, params.ticketId, 'check_item_missing', endAt);
-        return;
-      }
-      if (item.name !== expectedCmd.name || item.required !== expectedCmd.required) {
-        this.recordCheckInfraFailure(runId, params.ticketId, 'check_item_metadata_mismatch', endAt);
-        return;
-      }
-
-      const relLogPath = path.posix.join('logs', 'checks', params.workNo, `${runId}-${i}.log`);
-      const absLogPath = path.join(this.deps.hubHomeDir, relLogPath);
-      try {
-        mkdirSync(path.dirname(absLogPath), { recursive: true, mode: 0o700 });
-        const decoded = Buffer.from(item.output_b64, 'base64');
-        writeFileSync(absLogPath, decoded, { mode: 0o600 });
-        chmodSync(absLogPath, 0o600);
-      } catch {
-        this.recordCheckInfraFailure(runId, params.ticketId, 'check_log_write_failed', endAt);
-        return;
-      }
-
-      preparedItems.push({
-        idx: i,
-        name: item.name,
-        required: item.required ? 1 : 0,
-        ok: item.ok ? 1 : 0,
-        exitCode: item.exit_code,
-        durationMs: item.duration_ms,
-        logPath: relLogPath,
-        outputTruncated: item.output_truncated ? 1 : 0,
-      });
-    }
-
-    const allRequiredOk = preparedItems.every((it) => it.required === 0 || it.ok === 1) ? 1 : 0;
+    const allRequiredOk = checksRes.all_required_ok ? 1 : 0;
 
     withImmediateTransaction(this.deps.db, () => {
       const insertItem = this.deps.db.prepare(
@@ -489,17 +444,17 @@ export class JobCoordinator {
           run_id, idx, name, required, ok, exit_code, duration_ms, log_path, output_truncated
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
-      for (const it of preparedItems) {
+      for (const it of checksRes.items) {
         insertItem.run(
           runId,
           it.idx,
           it.name,
-          it.required,
-          it.ok,
-          it.exitCode,
-          it.durationMs,
-          it.logPath,
-          it.outputTruncated,
+          it.required ? 1 : 0,
+          it.ok ? 1 : 0,
+          it.exit_code,
+          it.duration_ms,
+          it.log_path,
+          it.output_truncated ? 1 : 0,
         );
       }
       this.deps.db
@@ -687,6 +642,66 @@ export class JobCoordinator {
         return;
       }
 
+      const { token, tokenHash } = generateTokenPair(this.deps.rng);
+
+      // 必要な CLI だけ MCP 接続設定を 0600 で書き出す（Codex は引数と環境変数のみのため不要）
+      let mcpConfigPath: string | null = null;
+      if (slot.cli === 'claude' || slot.cli === 'copilot') {
+        const relPath = slot.cli === 'claude' ? 'claude-mcp.json' : 'copilot-mcp.json';
+        const mcpContent =
+          slot.cli === 'claude'
+            ? JSON.stringify({
+                mcpServers: {
+                  hub: {
+                    type: 'http',
+                    url: this.deps.mcpUrl,
+                    headers: { Authorization: `Bearer ${token}` },
+                  },
+                },
+              })
+            : JSON.stringify({
+                mcpServers: {
+                  hub: {
+                    type: 'http',
+                    url: this.deps.mcpUrl,
+                    headers: { Authorization: `Bearer ${token}` },
+                    tools: ['*'],
+                  },
+                },
+              });
+        const mcpWriteRes = await this.deps.launcher.writeFile({
+          target: { kind: 'launch_dir', launch_id: launchId, rel_path: relPath },
+          content: mcpContent,
+          mode: 0o600,
+          git_exclude: false,
+        });
+        if (!mcpWriteRes.ok) {
+          this.recordLaunchFailure(ticket.id, launchId, `write_file_${mcpWriteRes.error.code}`);
+          return;
+        }
+        mcpConfigPath = mcpWriteRes.result.path;
+      } else if (slot.cli === 'agy') {
+        const mcpContent = JSON.stringify({
+          mcpServers: {
+            hub: {
+              serverUrl: this.deps.mcpUrl,
+              headers: { Authorization: `Bearer ${token}` },
+            },
+          },
+        });
+        const mcpWriteRes = await this.deps.launcher.writeFile({
+          target: { kind: 'clone', clone_path: cloneResult.clonePath, rel_path: '.agents/mcp_config.json' },
+          content: mcpContent,
+          mode: 0o600,
+          git_exclude: true,
+        });
+        if (!mcpWriteRes.ok) {
+          this.recordLaunchFailure(ticket.id, launchId, `write_file_${mcpWriteRes.error.code}`);
+          return;
+        }
+        mcpConfigPath = mcpWriteRes.result.path;
+      }
+
       const args = this.deps.workerRuntime.buildArgs({
         cli: slot.cli,
         model: slot.model,
@@ -695,9 +710,10 @@ export class JobCoordinator {
         clonePath: cloneResult.clonePath,
         workNo: ticket.work_no,
         launchId,
+        mcpUrl: this.deps.mcpUrl,
+        mcpConfigPath,
       });
 
-      const { token, tokenHash } = generateTokenPair(this.deps.rng);
       const startedAt = this.deps.now();
       const deadlineAt = new Date(Date.parse(startedAt) + this.deps.config.launch_timeout_ms).toISOString() as IsoTime;
 
@@ -877,6 +893,7 @@ export class JobCoordinator {
     });
     if (!createRes.ok || createRes.result.head !== startCommit) {
       const now = this.deps.now();
+      const condition = !createRes.ok ? `create_clone_${createRes.error.code}` : 'clone_head_mismatch';
       withImmediateTransaction(this.deps.db, () => {
         recordOperationLog(this.deps.db, {
           at: now,
@@ -887,8 +904,19 @@ export class JobCoordinator {
           result: 'rejected',
           rejectCategory: 'transient',
           detail: {
-            condition: !createRes.ok ? `create_clone_${createRes.error.code}` : 'clone_head_mismatch',
+            condition,
           },
+        });
+        // 外部エラーの生文は入れず、操作記録上の失敗条件だけを知らせる
+        insertPost(this.deps.db, {
+          ticketId: ticket.id,
+          kind: 'notice',
+          authorKind: 'hub',
+          authorRef: 'hub',
+          to: ['orchestrator', 'supervisor'],
+          summary: `作業クローンの作成に失敗したため、枠 ${slotId} の起動を行いませんでした（${condition}）`,
+          refs: [],
+          at: now,
         });
       });
       return null;

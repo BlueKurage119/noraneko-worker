@@ -15,6 +15,7 @@ interface SessionEntry {
 }
 
 export interface McpHttpServer {
+  readonly host: string;
   readonly port: number;
   readonly url: string;
   close(): Promise<void>;
@@ -44,6 +45,7 @@ export async function startMcpHttpServer(params: {
 }): Promise<McpHttpServer> {
   const { port: requestedPort, ctx, orchestratorTokenHash } = params;
   const sessions = new Map<string, SessionEntry>();
+  let actualHost = '127.0.0.1';
   let actualPort = requestedPort;
 
   const httpServer: HttpServer = createServer(async (req, res) => {
@@ -159,6 +161,7 @@ export async function startMcpHttpServer(params: {
       httpServer.removeListener('error', reject);
       const addr = httpServer.address();
       if (addr !== null && typeof addr === 'object') {
+        actualHost = addr.address;
         actualPort = addr.port;
       }
       resolve();
@@ -166,6 +169,7 @@ export async function startMcpHttpServer(params: {
   });
 
   return {
+    host: actualHost,
     port: actualPort,
     url: `http://127.0.0.1:${actualPort}/mcp`,
     async close() {

@@ -235,13 +235,26 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       chmodSync(secretFile, 0o600);
       assert.equal(loadOrCreateSecretLine(secretFile), 'fixed-token-value');
 
+      const noopUi = async () => async () => undefined;
+      const fakeGit = new FakeHubGitPort();
+      const fakeLauncher = new FakeLauncherPort(fakeGit);
+      const fakeRuntime = createTestWorkerRuntime(tmpHome);
+
       // 2. 権限不一致で起動停止（設定ファイルおよび台帳付随ファイル -wal）
       const configPath = path.join(tmpHome, 'hub-config.json');
       writeFileSync(configPath, JSON.stringify(makeTestConfig()), { mode: 0o644 });
       chmodSync(configPath, 0o644);
       chmodSync(tmpHome, 0o700);
       await assert.rejects(
-        () => startMain({ env: { ...process.env, NORANEKO_HOME_DIR: tmpHome }, startPeriodicMergeCheck: false }),
+        () =>
+          startMain({
+            env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
+            launcher: fakeLauncher,
+            git: fakeGit,
+            workerRuntime: fakeRuntime,
+            startUi: noopUi,
+            startPeriodicMergeCheck: false,
+          }),
         /権限が不正です/,
       );
 
@@ -254,7 +267,15 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       writeFileSync(walPath, '', { mode: 0o644 });
       chmodSync(walPath, 0o644);
       await assert.rejects(
-        () => startMain({ env: { ...process.env, NORANEKO_HOME_DIR: tmpHome }, startPeriodicMergeCheck: false }),
+        () =>
+          startMain({
+            env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
+            launcher: fakeLauncher,
+            git: fakeGit,
+            workerRuntime: fakeRuntime,
+            startUi: noopUi,
+            startPeriodicMergeCheck: false,
+          }),
         /権限が不正です/,
       );
       rmSync(dbPath, { force: true });
@@ -263,7 +284,15 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       // 壊れたシンボリックリンクの ledger.db も起動停止する
       symlinkSync('/nonexistent/noraneko-target', dbPath);
       await assert.rejects(
-        () => startMain({ env: { ...process.env, NORANEKO_HOME_DIR: tmpHome }, startPeriodicMergeCheck: false }),
+        () =>
+          startMain({
+            env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
+            launcher: fakeLauncher,
+            git: fakeGit,
+            workerRuntime: fakeRuntime,
+            startUi: noopUi,
+            startPeriodicMergeCheck: false,
+          }),
         /シンボリックリンクは許可されていません/,
       );
       rmSync(dbPath, { force: true });
@@ -281,6 +310,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
         launcher,
         git,
         workerRuntime: createTestWorkerRuntime(tmpHome),
+        startUi: noopUi,
         startPeriodicMergeCheck: false,
       });
       const orchToken = readFileSync(secretFile, 'utf8').trim();
@@ -330,6 +360,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
         launcher: new FakeLauncherPort(git),
         git,
         workerRuntime: createTestWorkerRuntime(tmpHome),
+        startUi: noopUi,
         startPeriodicMergeCheck: false,
       });
 
@@ -403,6 +434,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
             launcher: new FakeLauncherPort(git),
             git,
             workerRuntime: createTestWorkerRuntime(tmpHome),
+            startUi: noopUi,
             startPeriodicMergeCheck: false,
           }),
         /連鎖検証に失敗/,
@@ -420,11 +452,16 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       writeFileSync(configPath, JSON.stringify(makeTestConfig()), { mode: 0o600 });
       chmodSync(configPath, 0o600);
 
+      const fakeGit = new FakeHubGitPort();
       let createdHub: HubInstance | null = null;
       await assert.rejects(
         () =>
           startMain({
             env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
+            launcher: new FakeLauncherPort(fakeGit),
+            git: fakeGit,
+            workerRuntime: createTestWorkerRuntime(tmpHome),
+            startUi: async () => async () => undefined,
             startPeriodicMergeCheck: false,
             createHub: (opts) => {
               const hub = createHub(opts);
