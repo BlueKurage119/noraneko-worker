@@ -115,13 +115,13 @@ chmod 0700 "$NORANEKO_HOME_DIR"
 sudo cp -p "${NRK_INSTALL_DIR}/launcher-config.json" "${NRK_INSTALL_DIR}/launcher-config.json.bak-e2e"
 ```
 ```sh
-sudo "$NRK_NODE" -e 'const fs=require("node:fs");const [f,model,node,mirror,repo]=process.argv.slice(1);const c=JSON.parse(fs.readFileSync(f,"utf8"));const add=(a,v)=>{if(!a.includes(v))a.push(v);};add(c.write_file.launch_dir,"brief.json");add(c.clis.copilot.models,model);add(c.check_executables,node);const srcReal=fs.realpathSync(repo);if(!Array.isArray(c.mirrors))c.mirrors=[];if(!c.mirrors.some((m)=>m.mirror_path===mirror&&m.source_repo_path===srcReal))c.mirrors.push({mirror_path:mirror,source_repo_path:srcReal});fs.writeFileSync(f,JSON.stringify(c,null,2)+"\n");' "${NRK_INSTALL_DIR}/launcher-config.json" "$NRK_COPILOT_MODEL" "$NRK_NODE_REAL" "$NRK_TEST_MIRROR" "$NRK_TEST_REPO"
+sudo "$NRK_NODE" -e 'const fs=require("node:fs");const [f,model,node,mirror,repo]=process.argv.slice(1);const c=JSON.parse(fs.readFileSync(f,"utf8"));const add=(a,v)=>{if(!a.includes(v))a.push(v);};add(c.write_file.launch_dir,"brief.json");add(c.clis.copilot.models,model);add(c.check_executables,node);const srcReal=fs.realpathSync(repo);delete c.repositories;if(!Array.isArray(c.mirrors))c.mirrors=[];if(!c.mirrors.some((m)=>m.mirror_path===mirror&&m.source_repo_path===srcReal))c.mirrors.push({mirror_path:mirror,source_repo_path:srcReal});fs.writeFileSync(f,JSON.stringify(c,null,2)+"\n");' "${NRK_INSTALL_DIR}/launcher-config.json" "$NRK_COPILOT_MODEL" "$NRK_NODE_REAL" "$NRK_TEST_MIRROR" "$NRK_TEST_REPO"
 ```
 ```sh
-"$NRK_NODE" -e 'const c=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));console.log({work_root_matches:c.work_root===process.argv[2],launch_dir:c.write_file.launch_dir,copilot_models:c.clis.copilot.models,check_executables_count:c.check_executables.length,node_listed:c.check_executables.includes(process.argv[3]),mirrors_count:Array.isArray(c.mirrors)?c.mirrors.length:0});' "${NRK_INSTALL_DIR}/launcher-config.json" "$NRK_WORK_ROOT" "$NRK_NODE_REAL"
+"$NRK_NODE" -e 'const c=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));console.log({work_root_matches:c.work_root===process.argv[2],launch_dir:c.write_file.launch_dir,copilot_models:c.clis.copilot.models,check_executables_count:c.check_executables.length,node_listed:c.check_executables.includes(process.argv[3]),mirrors_count:Array.isArray(c.mirrors)?c.mirrors.length:0,has_repositories:"repositories" in c});' "${NRK_INSTALL_DIR}/launcher-config.json" "$NRK_WORK_ROOT" "$NRK_NODE_REAL"
 ```
 
-3行目の表示で、`work_root_matches` と `node_listed` が `true`、`launch_dir` に `brief.json`、`copilot_models` に `NRK_COPILOT_MODEL` の値があることを確かめる。以前に別のモデル名を足していた場合、古い名が残っていても動作には響かない。取り消すときは、控えを `sudo cp -p` で戻す。
+3行目の表示で、`work_root_matches` と `node_listed` が `true`、`has_repositories` が `false`、`launch_dir` に `brief.json`、`copilot_models` に `NRK_COPILOT_MODEL` の値があることを確かめる。以前に別のモデル名を足していた場合、古い名が残っていても動作には響かない。取り消すときは、控えを `sudo cp -p` で戻す。
 
 起票前にモデル指定つきの実機10を実行し、登録したモデル名で Copilot が動作することを確認する（M-08）。失敗時に標準エラーの末尾を記録へ貼る場合は、トークン・API 鍵・合言葉・個人パス等が含まれないことを事前に確認し、必要に応じて伏せ字にすること。
 
@@ -148,8 +148,11 @@ sudo -u "$NRK_WORKER" find "${NRK_WORK_ROOT}/checks" -mindepth 1 -depth -delete
 ```sh
 find "${NRK_WORK_ROOT}/clones" -maxdepth 1 -name 'verify-*' -exec sudo rm -rf {} +
 ```
+```sh
+"$NRK_GIT" -C "$NRK_TEST_MIRROR" for-each-ref --format='%(refname)' 'refs/heads/noraneko/NRK-99*' 'refs/noraneko/checks/NRK-99*' | while IFS= read -r ref; do "$NRK_GIT" -C "$NRK_TEST_MIRROR" -c core.sharedRepository=0644 update-ref -d "$ref"; done
+```
 
-ハブが止まっていること（4.2 の `lsof` で待受けが無いこと）を確かめてから行う。最初のコマンドの表示が、確認スクリプトの残り（数字の名前のフォルダーと、その中の接続設定）だけであることを確かめてから、続く3行を実行する。ほかに見覚えのないものがあれば、消さずに統括へ知らせる。
+ハブが止まっていること（4.2 の `lsof` で待受けが無いこと）を確かめてから行う。最初のコマンドの表示が、確認スクリプトの残り（数字の名前のフォルダーと、その中の接続設定）だけであることを確かめてから、続く `find` の3行と、最後の写しの参照を消す1行を実行する（最後の1行は、実機10 が写しへ送った試験用の参照、つまり `NRK-99` で始まる作業番号のものを消す）。ほかに見覚えのないものがあれば、消さずに統括へ知らせる。
 
 **2回目以降の通しの前**：新しいハブ領域（新しい台帳）でも、作業番号は `NRK-0000013` から振り直される。前回の通しが残した `clones/NRK-…` があると、新しいチケットのクローンと名前がぶつかる。前回のハブが止まっていること（4.2 の 3. で待受けが無く、`remaining: 0`）を確かめてから、前回分のクローンを片付ける。クローンは受注者の持ち物なので、`sudo` で消す。
 
@@ -260,10 +263,10 @@ sudo -u "$NRK_WORKER" -- curl -sS -o /dev/null -w "%{http_code}\n" -H "Origin: $
 4. **製造・検査・検収**：製造担当（AGY）が納品すると自動で検査が走り、検収担当（Copilot）が起動する。
    - 自然な不合格が起きた場合は、統括が `decide_return` で製造へ差し戻し、新世代の製造・再検査・再検収を経て進める。
    - 自然な不合格が起きなかった場合は、実機記録に「未発生」と記し、隔離された自動試験 `Issue5-A-06` の結果を証拠とする。
-5. **マージ可能宣言と手動マージ**：検収合格後、統括が `declare_mergeable` を実行する。監督はマージ直前に、今回の作業番号 `NRK_WORK_NO` に絞って、チケットの状態が `awaiting_merge` であること、チケットの `accepted_commit` と最新の合格判定の対象コミットが一致することを確かめ、その値を `NRK_ACCEPTED_COMMIT` とする。照合に失敗したらマージしない。続けて、合格版が基底 `main` の上にあることを確かめる。続けて `supervisor_git` の名義で通常の `git merge --no-ff` を実行し、マージ後の `rev-parse` から `NRK_MERGE_COMMIT` を取得する。
+5. **マージ可能宣言と手動マージ**：検収合格後、統括が `declare_mergeable` を実行する。監督はマージ直前に、今回の作業番号 `NRK_WORK_NO`（次の1行目で、台帳の `awaiting_merge` のチケットから取る）に絞って、チケットの状態が `awaiting_merge` であること、チケットの `accepted_commit` と最新の合格判定の対象コミットが一致することを確かめ、その値を `NRK_ACCEPTED_COMMIT` とする。照合に失敗したらマージしない。続けて、合格版が基底 `main` の上にあることを確かめる。続けて `supervisor_git` の名義で通常の `git merge --no-ff` を実行し、マージ後の `rev-parse` から `NRK_MERGE_COMMIT` を取得する。
 
 ```sh
-NRK_WORK_NO="<画面の一覧で確かめた今回の作業番号>" && export NRK_WORK_NO
+NRK_WORK_NO="$("$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const t = db.prepare("SELECT work_no FROM tickets WHERE state = '\''awaiting_merge'\'' ORDER BY id DESC LIMIT 1").get(); if (!t) { console.error("awaiting_merge のチケットがありません"); process.exit(1); } process.stdout.write(t.work_no); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db")" && export NRK_WORK_NO
 NRK_ACCEPTED_COMMIT="$("$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const t = db.prepare("SELECT state, accepted_commit FROM tickets WHERE work_no = ?").get(process.argv[2]); const p = t && db.prepare("SELECT d.declared_commit FROM deliveries d JOIN tickets x ON x.id = d.ticket_id WHERE x.work_no = ? AND d.kind = '\''verdict'\'' AND d.verdict = '\''pass'\'' ORDER BY d.id DESC LIMIT 1").get(process.argv[2]); if (!t || t.state !== "awaiting_merge" || !t.accepted_commit || !p || p.declared_commit !== t.accepted_commit) { console.error("照合に失敗しました", t, p); process.exit(1); } process.stdout.write(t.accepted_commit); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db" "$NRK_WORK_NO")" && export NRK_ACCEPTED_COMMIT
 "$NRK_GIT" -C "$NRK_TEST_REPO" merge-base --is-ancestor main "$NRK_ACCEPTED_COMMIT" && echo "基底から到達できる"
 "$NRK_GIT" -C "$NRK_TEST_REPO" merge --no-ff -m "Merge work branch" "$NRK_ACCEPTED_COMMIT"

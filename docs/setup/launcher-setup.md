@@ -235,7 +235,7 @@ sudo -u "$NRK_WORKER" /bin/ls "$NRK_TEST_REPO"; printf 'exit=%s\n' "$?"
 
 ### 4.2 作業の根の準備
 
-作業の根に `clones/`、`launches/`、`checks/` を作成する。`clones/` は `"$NRK_WORKER"` 所有とし、監督がクローンまでたどって `.git` を読み取れるように ACL（継承含む）を設定する。
+作業の根に `mirrors/`、`clones/`、`launches/`、`checks/` を作成する。`mirrors/` は本線の写し（bare）の置き場で、監督の所有・0755 とする（受注者は読めるが書けない。グループに書込みを与えない）。写しそのものは、ハブ（又は確認スクリプト）が監督のユーザーで作る。`clones/` は `"$NRK_WORKER"` 所有とし、監督がクローンまでたどって `.git` を読み取れるように ACL（継承含む）を設定する。
 
 起動係はクローンのディレクトリを 0755 で作り、Git が作るファイルは sudo の既定の umask（022）で他者に読める。ACL の `read` は、umask が狭い環境でも監督がハッシュ指定の fetch でクローンの `.git` の中を読めるようにするための保険である。
 
@@ -347,7 +347,7 @@ find "$NRK_WORK_ROOT/clones" -maxdepth 1 -name 'verify-*' -exec sudo rm -rf {} +
 
 "$NRK_GIT" -C "$NRK_TEST_REPO" for-each-ref --format='%(refname)' 'refs/heads/verify-*' refs/noraneko/ | while IFS= read -r ref; do "$NRK_GIT" -C "$NRK_TEST_REPO" update-ref -d "$ref"; done
 
-"$NRK_GIT" -C "$NRK_TEST_MIRROR" for-each-ref --format='%(refname)' 'refs/heads/noraneko/NRK-99*' 'refs/noraneko/checks/NRK-99*' | while IFS= read -r ref; do "$NRK_GIT" -C "$NRK_TEST_MIRROR" update-ref -d "$ref"; done
+"$NRK_GIT" -C "$NRK_TEST_MIRROR" for-each-ref --format='%(refname)' 'refs/heads/noraneko/NRK-99*' 'refs/noraneko/checks/NRK-99*' | while IFS= read -r ref; do "$NRK_GIT" -C "$NRK_TEST_MIRROR" -c core.sharedRepository=0644 update-ref -d "$ref"; done
 ```
 
 終了未確認のプロセスグループや残存した接続設定ファイルがある場合は、発行した MCP トークンを失効させた上で対象を特定して個別に処理する。
