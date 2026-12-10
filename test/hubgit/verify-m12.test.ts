@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable, Writable } from 'node:stream';
 import { describe, it } from 'node:test';
 import { sudoLines } from '../../src/hubgit/verify/m12-1-prepare.ts';
 import { cleanupLines, decideD1 } from '../../src/hubgit/verify/m12-3-check.ts';
 import {
+  askYesNo,
   buildOrchestratorInstructions,
   decideStart,
   describeProgress,
@@ -15,6 +18,7 @@ import {
   orchestratorLaunchLine,
   parseM12Args,
   readState,
+  StopError,
   tally,
   tallyLine,
   writeState,
@@ -80,6 +84,28 @@ describe('Issue 16 実機の確認スクリプト 3本（A-23・A-24）', () => 
     assert.deepEqual(parseM12Args([]), { reset: false });
     assert.deepEqual(parseM12Args(['--reset']), { reset: true });
     assert.throws(() => parseM12Args(['--items', '01']), /引数は取りません/);
+  });
+
+  it('A-24①b: 不正な引数の値（領域外の絶対パス）は、エラーの文にも、スクリプトの出力にも残らない', () => {
+    const outside = '/var/outside-area-xyz/secret-dir';
+    let message = '';
+    try {
+      parseM12Args([outside]);
+    } catch (e) {
+      message = e instanceof Error ? e.message : '';
+    }
+    assert.match(message, /引数は取りません/);
+    assert.ok(!message.includes(outside) && !message.includes('outside-area-xyz'));
+    const r = spawnSync(process.execPath, ['src/hubgit/verify/m12-3-check.ts', outside], { encoding: 'utf8' });
+    assert.notEqual(r.status, 0);
+    assert.ok(!`${r.stdout}${r.stderr}`.includes('outside-area-xyz'), '出力に入力値が残らない');
+  });
+
+  it('A-24①c: 申告の問いは「はい」「いいえ」だけを受け付け、ほかの入力（空も）は問い直す', async () => {
+    const out = new Writable({ write: (_c, _e, cb) => cb() });
+    assert.equal(await askYesNo('問い', Readable.from(['y\n', '\n', 'たぶん\n', 'はい\n']), out), true);
+    assert.equal(await askYesNo('問い', Readable.from(['yes\n', 'いいえ\n']), out), false);
+    await assert.rejects(askYesNo('問い', Readable.from(['\n', 'x\n']), out), StopError);
   });
 
   it('A-24②: 集計（合格・不合格・未実行の数）の出し方', () => {

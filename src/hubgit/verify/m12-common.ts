@@ -198,7 +198,8 @@ export function parseM12Args(argv: readonly string[]): { reset: boolean } {
     if (a === '--reset') {
       reset = true;
     } else {
-      throw new Error(`引数は取りません（--reset だけを付けられます）: ${a}`);
+      // 入力値は出力に残さない（領域外の絶対パスなどを渡されても、そのまま出さない）
+      throw new Error('引数は取りません（--reset だけを付けられます）');
     }
   }
   return { reset };
@@ -263,17 +264,25 @@ export async function askEnter(prompt: string): Promise<void> {
   });
 }
 
-export async function askYesNo(question: string): Promise<boolean> {
-  const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: false });
-  const answer = await new Promise<string>((resolve) => {
-    let answered = '';
-    rl.once('close', () => resolve(answered));
-    rl.question(`${question}（はい／いいえ）`, (a) => {
-      answered = a.trim();
-      rl.close();
-    });
-  });
-  return answer === 'はい' || answer.toLowerCase() === 'y' || answer.toLowerCase() === 'yes';
+// 「はい」「いいえ」だけを受け付ける。ほかの入力（空も）は受け付けず、問い直す。入力が閉じられたら止める
+export async function askYesNo(
+  question: string,
+  input: NodeJS.ReadableStream = process.stdin,
+  output: NodeJS.WritableStream = process.stdout,
+): Promise<boolean> {
+  const rl = createInterface({ input, output, terminal: false });
+  try {
+    output.write(`${question}（はい／いいえ）`);
+    for await (const line of rl) {
+      const answer = line.trim();
+      if (answer === 'はい') return true;
+      if (answer === 'いいえ') return false;
+      output.write('「はい」か「いいえ」で答えてください。');
+    }
+  } finally {
+    rl.close();
+  }
+  throw new StopError('3-1', '申告の入力が閉じられました', '3本目をもう一度流し、問いに「はい」か「いいえ」で答える');
 }
 
 export async function sleep(ms: number): Promise<void> {

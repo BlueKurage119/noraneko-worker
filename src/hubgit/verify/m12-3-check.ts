@@ -80,8 +80,17 @@ export function judgeItems(db: Db, workNo: string, operatorSteps: readonly strin
     if (postId === undefined) return false;
     return waits.some((w) => {
       try {
-        const d = JSON.parse(w.detail ?? '{}') as { last_event_id?: number; ticket_ids?: number[] };
-        return (d.ticket_ids ?? []).includes(ticket.id) && (d.last_event_id ?? 0) >= postId;
+        const d = JSON.parse(w.detail ?? '{}') as {
+          after_event_id?: number;
+          last_event_id?: number;
+          ticket_ids?: number[];
+        };
+        // その投稿より前から待っていて（after_event_id < 投稿 id）、その投稿以上まで受け取った呼出し
+        return (
+          (d.ticket_ids ?? []).includes(ticket.id) &&
+          (d.after_event_id ?? Number.MAX_SAFE_INTEGER) < postId &&
+          (d.last_event_id ?? 0) >= postId
+        );
       } catch {
         return false;
       }
@@ -121,9 +130,10 @@ export function judgeItems(db: Db, workNo: string, operatorSteps: readonly strin
       const reply = queryOne<{ id: number }>(
         db,
         `SELECT id FROM posts WHERE ticket_id = ? AND kind = 'answer' AND author_kind = 'assignee' AND author_ref = ?
-           AND at >= ? AND (? IS NULL OR at <= ?) ORDER BY id ASC LIMIT 1`,
+           AND reply_to_post_id = ? AND at >= ? AND (? IS NULL OR at <= ?) ORDER BY id ASC LIMIT 1`,
         ticket.id,
         String(answerLaunch.assignee_id),
+        question.id,
         answerLaunch.started_at,
         answerLaunch.ended_at ?? '9999',
         answerLaunch.ended_at ?? '9999',
