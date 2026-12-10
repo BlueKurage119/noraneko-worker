@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import {
   askYesNo,
@@ -177,16 +178,53 @@ export function decideD1(items: Record<string, ItemRecord>): '合格' | '不合�
     : '不合格';
 }
 
-// sudo の要る片付けの行（表示するだけ。実行は監督）
-export function cleanupLines(): string[] {
-  return [
-    `sudo rm -rf ${M12.testRepo} ${M12.hubHome}`,
-    `sudo rm -rf ${M12.testMirror}`,
-    `sudo find ${M12.workRoot}/clones -mindepth 1 -maxdepth 1 -name 'NRK-*' -exec rm -rf {} +`,
-    `sudo -u ${M12.workerUser} find ${M12.workRoot}/launches -mindepth 1 -depth -delete`,
-    `sudo -u ${M12.workerUser} find ${M12.workRoot}/checks -mindepth 1 -depth -delete`,
+// 今回の試験で作った作業領域の名前（台帳から読む）
+export interface CleanupTargets {
+  readonly workNo: string;
+  readonly launchIds: readonly number[];
+  readonly checkRunIds: readonly number[];
+}
+
+// 名前の一覧を find の条件にする（空なら null）
+function nameClause(names: readonly string[]): string | null {
+  if (names.length === 0) return null;
+  return `\\( ${names.map((n) => `-name ${n}`).join(' -o ')} \\)`;
+}
+
+// sudo の要る片付けの行（表示するだけ。実行は監督）。
+// 作業領域（/opt/noraneko-work）は、普段のハブと共有である。そこで、今回の台帳に記録された作業番号・起動の番号・検査の番号に
+// 名前が合い、かつ、1本目で書いた受注者のホームの記録ファイルより新しいものだけを消す（番号が普段のハブと重なっても、古いものは消さない）。
+// 基準のファイルを消さないよう、試験用の領域の削除は最後に置く。
+export function cleanupLines(targets: CleanupTargets): string[] {
+  const marker = M12_FILES.workerHome;
+  const lines: string[] = [];
+  const clones = nameClause([targets.workNo]);
+  if (clones !== null) {
+    lines.push(`sudo find ${M12.workRoot}/clones -mindepth 1 -maxdepth 1 ${clones} -newer ${marker} -exec rm -rf {} +`);
+  }
+  const launches = nameClause(targets.launchIds.map(String));
+  if (launches !== null) {
+    lines.push(
+      `sudo find ${M12.workRoot}/launches -mindepth 1 -maxdepth 1 ${launches} -newer ${marker} -exec rm -rf {} +`,
+    );
+  }
+  const checks = nameClause(targets.checkRunIds.map(String));
+  if (checks !== null) {
+    lines.push(`sudo find ${M12.workRoot}/checks -mindepth 1 -maxdepth 1 ${checks} -newer ${marker} -exec rm -rf {} +`);
+  }
+  lines.push(
     `sudo cp -p ${M12.launcherConfig}.bak-m12 ${M12.launcherConfig}`,
-  ];
+    `sudo rm -rf ${M12.testMirror}`,
+    `sudo rm -rf ${M12.testRepo} ${M12.hubHome}`,
+  );
+  return lines;
+}
+
+// 台帳から、片付けの対象の番号を読む
+export function readCleanupTargets(db: DatabaseSync, workNo: string): CleanupTargets {
+  const launchIds = queryAll<{ id: number }>(db, 'SELECT id FROM launches ORDER BY id').map((r) => r.id);
+  const checkRunIds = queryAll<{ id: number }>(db, 'SELECT id FROM check_runs ORDER BY id').map((r) => r.id);
+  return { workNo, launchIds, checkRunIds };
 }
 
 async function main(): Promise<number> {
@@ -211,8 +249,10 @@ async function main(): Promise<number> {
   emit(`== ${stageLabel('3-1')}`);
   const db = openLedgerReadOnly();
   let items: Record<string, ItemRecord>;
+  let targets: CleanupTargets;
   try {
     items = judgeItems(db, state.workNo, state.operatorSteps);
+    targets = readCleanupTargets(db, state.workNo);
   } finally {
     db.close();
   }
@@ -245,7 +285,7 @@ async function main(): Promise<number> {
 
   emit(`== ${stageLabel('3-3')}`);
   emit('片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で1行ずつ流してください）：');
-  for (const l of cleanupLines()) emit(`  ${l}`);
+  for (const l of cleanupLines(targets)) emit(`  ${l}`);
   return tally(ordered).fail > 0 ? 1 : 0;
 }
 

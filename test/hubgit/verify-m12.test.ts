@@ -14,6 +14,8 @@ import {
   describeProgress,
   formatOutput,
   type ItemRecord,
+  M12,
+  M12_FILES,
   newState,
   orchestratorLaunchLine,
   parseM12Args,
@@ -135,7 +137,7 @@ describe('Issue 16 実機の確認スクリプト 3本（A-23・A-24）', () => 
     const printed = [
       ...describeProgress(state),
       ...sudoLines(),
-      ...cleanupLines(),
+      ...cleanupLines({ workNo: 'NRK-0001', launchIds: [1, 2], checkRunIds: [3] }),
       buildOrchestratorInstructions(),
       orchestratorLaunchLine(),
     ]
@@ -151,6 +153,22 @@ describe('Issue 16 実機の確認スクリプト 3本（A-23・A-24）', () => 
     }
   });
 
+  it('片付けの行は、今回の台帳の作業番号・起動・検査の番号に名前で絞り、基準のファイルより新しいものだけを消す', () => {
+    const lines = cleanupLines({ workNo: 'NRK-0007', launchIds: [4, 5], checkRunIds: [] });
+    const finds = lines.filter((l) => l.includes(' find '));
+    assert.equal(finds.length, 2);
+    for (const l of finds) {
+      assert.match(l, /-maxdepth 1 \\\( -name /);
+      assert.ok(l.includes(`-newer ${M12_FILES.workerHome}`));
+      assert.ok(!l.includes("'NRK-*'"));
+      assert.ok(!l.includes('-delete'));
+    }
+    assert.ok(finds[0]?.includes('-name NRK-0007'));
+    assert.ok(finds[1]?.includes('\\( -name 4 -o -name 5 \\)'));
+    // 基準のファイルを含む試験用の領域は、最後に消す
+    assert.ok(lines.at(-1)?.includes(M12.hubHome));
+  });
+
   it('A-24④: 3本のソースに、sudo を実行する呼出し（spawn・exec 系で sudo を最初の引数にするもの）がない', () => {
     const callPattern =
       /\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\w*\s*\(\s*(?:\[\s*)?(?:'sudo'|"sudo"|`sudo[\s`])/;
@@ -161,7 +179,7 @@ describe('Issue 16 実機の確認スクリプト 3本（A-23・A-24）', () => 
       assert.ok(!runCommandPattern.test(src), `${f} に sudo を実行する呼出しがあります`);
     }
     // sudo の行は、表示するだけである（どれも sudo で始まる1行の文字列）
-    for (const line of [...sudoLines(), ...cleanupLines()]) {
+    for (const line of [...sudoLines(), ...cleanupLines({ workNo: 'NRK-0001', launchIds: [1], checkRunIds: [] })]) {
       assert.match(line, /^sudo /);
     }
   });
