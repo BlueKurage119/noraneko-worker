@@ -131,21 +131,32 @@ export function ensureDirUnderBase(baseReal: string, targetDir: string, mode: nu
   return real;
 }
 
-export function resolveRegisteredRepoPath(config: ValidatedLauncherConfig, repoPath: string): string {
-  assertAbsoluteNoNul(repoPath, 'repo_path');
+export function resolveRegisteredMirrorPath(config: ValidatedLauncherConfig, mirrorPath: string): string {
+  assertAbsoluteNoNul(mirrorPath, 'mirror_path');
+  const registered = config.mirrors.find((m) => m.mirrorPath === mirrorPath);
+  if (registered === undefined) {
+    throw new LauncherOpError('path_not_allowed', '未登録の本線の写しは指定できません');
+  }
   let st: ReturnType<typeof lstatSync>;
-  let real: string;
   try {
-    st = lstatSync(repoPath);
-    real = realpathSync(repoPath);
-  } catch {
-    throw new LauncherOpError('path_not_allowed', '登録済みの本線リポジトリが見つかりません');
+    st = lstatSync(mirrorPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new LauncherOpError('not_found', '登録済みの本線の写しが見つかりません');
+    }
+    throw new LauncherOpError('path_not_allowed', '本線の写しの状態を確認できません');
   }
   if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new LauncherOpError('path_not_allowed', '本線リポジトリは実ディレクトリである必要があります');
+    throw new LauncherOpError('path_not_allowed', '本線の写しは実ディレクトリである必要があります');
   }
-  if (!config.repositoriesReal.includes(real)) {
-    throw new LauncherOpError('path_not_allowed', '未登録の本線リポジトリは指定できません');
+  let real: string;
+  try {
+    real = realpathSync(mirrorPath);
+  } catch {
+    throw new LauncherOpError('path_not_allowed', '本線の写しの実パスを解決できません');
+  }
+  if (real !== registered.mirrorPath) {
+    throw new LauncherOpError('path_not_allowed', '本線の写しの実パスが登録値と一致しません');
   }
   return real;
 }

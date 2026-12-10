@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { Commit, GitAuthor, Sha256Hex } from './common.ts';
 import { CliKind } from './domain.ts';
 
-// 起動係の操作名（8操作。6.4）
+// 起動係の操作名（9操作。6.4）
 export const LauncherOperationName = z.enum([
   'create-clone',
   'write-file',
@@ -12,6 +12,7 @@ export const LauncherOperationName = z.enum([
   'run-checks',
   'kill-process-group',
   'verify-instructions',
+  'verify-access',
 ]);
 export type LauncherOperationName = z.infer<typeof LauncherOperationName>;
 
@@ -119,7 +120,7 @@ export type LaunchFrame = z.infer<typeof LaunchFrame>;
 // 1. create-clone
 export const CreateCloneRequest = z
   .object({
-    repo_path: z.string().min(1),
+    mirror_path: z.string().min(1),
     base_commit: Commit,
     work_branch: z.string().min(1),
     clone_path: z.string().min(1),
@@ -253,7 +254,7 @@ export type CheckCommandInput = z.infer<typeof CheckCommandInput>;
 
 export const RunChecksRequest = z
   .object({
-    repo_path: z.string().min(1),
+    mirror_path: z.string().min(1),
     target_commit: Commit,
     commands: z.array(CheckCommandInput),
     run_id: z.number().int().positive(),
@@ -333,6 +334,41 @@ export const VerifyInstructionsResult = z
   .strict();
 export type VerifyInstructionsResult = z.infer<typeof VerifyInstructionsResult>;
 
+// 9. verify-access
+export const VerifyAccessRequest = z
+  .object({
+    mirror_path: z.string().min(1),
+    source_repo_path: z.string().min(1),
+  })
+  .strict();
+export type VerifyAccessRequest = z.infer<typeof VerifyAccessRequest>;
+
+export const AccessProbe = z
+  .object({
+    name: z.enum([
+      'mirror_read_refs',
+      'mirror_create_top',
+      'mirror_create_objects',
+      'mirror_create_refs',
+      'mirror_open_config_write',
+      'source_list',
+      'source_open_head',
+    ]),
+    outcome: z.enum(['allowed', 'denied']),
+  })
+  .strict();
+export type AccessProbe = z.infer<typeof AccessProbe>;
+
+export const VerifyAccessResult = z
+  .object({
+    mirror_readable: z.boolean(),
+    mirror_writable: z.boolean(),
+    source_readable: z.boolean(),
+    probes: z.array(AccessProbe),
+  })
+  .strict();
+export type VerifyAccessResult = z.infer<typeof VerifyAccessResult>;
+
 // 操作名から要求のスキーマへの対応表（6.1）
 export const LauncherRequest = {
   'create-clone': CreateCloneRequest,
@@ -343,6 +379,7 @@ export const LauncherRequest = {
   'run-checks': RunChecksRequest,
   'kill-process-group': KillProcessGroupRequest,
   'verify-instructions': VerifyInstructionsRequest,
+  'verify-access': VerifyAccessRequest,
 } as const satisfies Record<LauncherOperationName, z.ZodTypeAny>;
 
 // 操作名から結果のスキーマへの対応表
@@ -355,4 +392,5 @@ export const LauncherResultSchema = {
   'run-checks': RunChecksResult,
   'kill-process-group': KillProcessGroupResult,
   'verify-instructions': VerifyInstructionsResult,
+  'verify-access': VerifyAccessResult,
 } as const satisfies Record<LauncherOperationName, z.ZodTypeAny>;

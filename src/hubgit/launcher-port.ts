@@ -179,6 +179,7 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
     },
     killProcessGroup: (req) => invokeStandard('kill-process-group', req, DEFAULT_MAX_RESPONSE_BYTES),
     verifyInstructions: (req) => invokeStandard('verify-instructions', req, DEFAULT_MAX_RESPONSE_BYTES),
+    verifyAccess: (req) => invokeStandard('verify-access', req, DEFAULT_MAX_RESPONSE_BYTES),
 
     async launchCli(req: LaunchCliRequest, onFrame: (f: LaunchFrame) => void) {
       const parsedReq = LauncherRequest['launch-cli'].safeParse(req);

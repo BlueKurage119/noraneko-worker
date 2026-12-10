@@ -14,6 +14,7 @@ import {
   opLaunchCli,
   opMakeDeliveryCommit,
   opRunChecks,
+  opVerifyAccess,
   opVerifyInstructions,
   opWriteFile,
 } from './operations.ts';
@@ -113,6 +114,9 @@ export async function dispatchStandardOperation(
       break;
     case 'verify-instructions':
       result = await opVerifyInstructions(deps, validatedReq as Parameters<typeof opVerifyInstructions>[1]);
+      break;
+    case 'verify-access':
+      result = await opVerifyAccess(deps, validatedReq as Parameters<typeof opVerifyAccess>[1]);
       break;
   }
   return LauncherResultSchema[op].parse(result);

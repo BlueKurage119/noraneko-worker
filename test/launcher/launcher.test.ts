@@ -7,6 +7,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -18,6 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { LauncherErr, LauncherOk, LauncherResultSchema, type LaunchFrame } from '../../src/contracts/launcher.ts';
+import { validateLauncherConfigObject } from '../../src/launcher/config.ts';
 import { isForbiddenGitConfigKey } from '../../src/launcher/git.ts';
 import {
   createLauncherDeps,
@@ -93,6 +95,8 @@ function initGitRepo(dir: string): { baseCommit: string; specialRefCommit: strin
 describe('起動係の受け入れテスト（自動01〜09・13）', () => {
   let tmpRoot: string;
   let workRoot: string;
+  let mirrorsRoot: string;
+  let mirrorPath: string;
   let repoPath: string;
   let configPath: string;
   let baseCommit: string;
@@ -101,17 +105,52 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
   before(() => {
     tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'noraneko-launcher-test-')));
     workRoot = path.join(tmpRoot, 'work');
+    mirrorsRoot = path.join(workRoot, 'mirrors');
+    mirrorPath = path.join(mirrorsRoot, 'test-repo.git');
     repoPath = path.join(tmpRoot, 'repo');
     mkdirSync(workRoot, { mode: 0o755 });
+    mkdirSync(mirrorsRoot, { mode: 0o755 });
     mkdirSync(repoPath, { mode: 0o755 });
     const commits = initGitRepo(repoPath);
     baseCommit = commits.baseCommit;
     specialRefCommit = commits.specialRefCommit;
 
+    execFileSync(GIT_PATH, ['init', '--bare', '--template=', '--initial-branch=noraneko-mirror-unborn', mirrorPath], {
+      cwd: workRoot,
+    });
+    execFileSync(
+      GIT_PATH,
+      [
+        '-C',
+        mirrorPath,
+        'fetch',
+        '--no-tags',
+        '--refmap=',
+        '--',
+        repoPath,
+        `${baseCommit}:refs/heads/noraneko/NRK-0000014`,
+      ],
+      { cwd: workRoot },
+    );
+    execFileSync(
+      GIT_PATH,
+      [
+        '-C',
+        mirrorPath,
+        'fetch',
+        '--no-tags',
+        '--refmap=',
+        '--',
+        repoPath,
+        `${specialRefCommit}:refs/noraneko/checks/NRK-0000014`,
+      ],
+      { cwd: workRoot },
+    );
+
     configPath = path.join(tmpRoot, 'launcher-config.json');
     const cfg = {
       work_root: workRoot,
-      repositories: [repoPath],
+      mirrors: [{ mirror_path: mirrorPath, source_repo_path: repoPath }],
       git_path: GIT_PATH,
       path: [path.dirname(GIT_PATH), path.dirname(process.execPath), '/usr/bin', '/bin'],
       clis: {
@@ -156,7 +195,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     const createRes = await runMainCli(
       ['--config', configPath, 'create-clone'],
       JSON.stringify({
-        repo_path: repoPath,
+        mirror_path: mirrorPath,
         base_commit: baseCommit,
         work_branch: 'noraneko/NRK-0000014/build',
         clone_path: cloneForSize,
@@ -213,7 +252,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     const gitFailRes = await runMainCli(
       ['--config', configPath, 'create-clone'],
       JSON.stringify({
-        repo_path: repoPath,
+        mirror_path: mirrorPath,
         base_commit: '0'.repeat(40),
         work_branch: 'noraneko/NRK-0000014/missing',
         clone_path: path.join(workRoot, 'clones', 'auto01-missing'),
@@ -269,7 +308,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     // .git/commondir があるクローンを拒否
     const badClone = path.join(workRoot, 'clones', 'bad-gitdir');
     await dispatchStandardOperation(deps, 'create-clone', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       base_commit: baseCommit,
       work_branch: 'noraneko/NRK-0000014/badgit',
       clone_path: badClone,
@@ -303,7 +342,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
 
     const clonePath = path.join(workRoot, 'clones', 'auto03');
     const res = (await dispatchStandardOperation(deps, 'create-clone', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       base_commit: specialRefCommit,
       work_branch: 'noraneko/NRK-0000014/design',
       clone_path: clonePath,
@@ -324,7 +363,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     await assert.rejects(
       () =>
         dispatchStandardOperation(deps, 'create-clone', {
-          repo_path: repoPath,
+          mirror_path: mirrorPath,
           base_commit: specialRefCommit,
           work_branch: 'noraneko/NRK-0000014/design',
           clone_path: clonePath,
@@ -340,7 +379,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     const clonePath = path.join(workRoot, 'clones', 'auto04');
 
     await dispatchStandardOperation(deps, 'create-clone', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       base_commit: baseCommit,
       work_branch: 'noraneko/NRK-0000014/write',
       clone_path: clonePath,
@@ -426,7 +465,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     const clonePath = path.join(workRoot, 'clones', 'auto05');
 
     await dispatchStandardOperation(deps, 'create-clone', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       base_commit: baseCommit,
       work_branch: 'noraneko/NRK-0000014/cli',
       clone_path: clonePath,
@@ -589,7 +628,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     const deps = createLauncherDeps({ config });
     const clonePath = path.join(workRoot, 'clones', 'auto06');
     await dispatchStandardOperation(deps, 'create-clone', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       base_commit: baseCommit,
       work_branch: 'noraneko/NRK-0000014/pg',
       clone_path: clonePath,
@@ -656,7 +695,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     const clonePath = path.join(workRoot, 'clones', 'auto07');
 
     await dispatchStandardOperation(deps, 'create-clone', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       base_commit: baseCommit,
       work_branch: 'noraneko/NRK-0000014/status',
       clone_path: clonePath,
@@ -731,7 +770,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     const clonePath = path.join(workRoot, 'clones', 'auto08');
 
     await dispatchStandardOperation(deps, 'create-clone', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       base_commit: baseCommit,
       work_branch: 'noraneko/NRK-0000014/delivery',
       clone_path: clonePath,
@@ -808,7 +847,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     const clonePath = path.join(workRoot, 'clones', 'auto09');
 
     await dispatchStandardOperation(deps, 'create-clone', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       base_commit: baseCommit,
       work_branch: 'noraneko/NRK-0000014/verify',
       clone_path: clonePath,
@@ -864,7 +903,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     await assert.rejects(
       () =>
         dispatchStandardOperation(deps, 'run-checks', {
-          repo_path: repoPath,
+          mirror_path: mirrorPath,
           target_commit: baseCommit,
           run_id: 1,
           commands: [{ name: 'bad', argv: ['/usr/bin/true'], required: true, timeout_ms: 1000 }],
@@ -874,7 +913,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
 
     // 非0終了でも無変更なら後続が動き、1MiB超えを切り詰め、環境秘密が渡らず、片付けられる
     const run1 = (await dispatchStandardOperation(deps, 'run-checks', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       target_commit: baseCommit,
       run_id: 2,
       commands: [
@@ -913,7 +952,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
 
     // 書換えが発生したら後続は未実行
     const run2 = (await dispatchStandardOperation(deps, 'run-checks', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       target_commit: baseCommit,
       run_id: 3,
       commands: [
@@ -941,7 +980,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
 
     // 1. 即終了するコマンド（node -e ""）が timed_out にならず ok になる
     const fastRun = (await dispatchStandardOperation(deps, 'run-checks', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       target_commit: baseCommit,
       run_id: 101,
       commands: [{ name: 'fast-node', argv: [process.execPath, '-e', ''], required: true, timeout_ms: 3000 }],
@@ -955,7 +994,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     // 10. write-file をせずに claude の launch-cli を呼ぶと not_found（終了コード1）
     const cloneNoMcp = path.join(workRoot, 'clones', 'review-no-mcp');
     await dispatchStandardOperation(deps, 'create-clone', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       base_commit: baseCommit,
       work_branch: 'noraneko/NRK-0000014/no-mcp',
       clone_path: cloneNoMcp,
@@ -996,7 +1035,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     // 4. .git/objects をリンクに差し替えたクローンで操作が path_not_allowed
     const cloneLinkObj = path.join(workRoot, 'clones', 'review-link-objects');
     await dispatchStandardOperation(deps, 'create-clone', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       base_commit: baseCommit,
       work_branch: 'noraneko/NRK-0000014/link-obj',
       clone_path: cloneLinkObj,
@@ -1027,7 +1066,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     };
     const depsNoLeader = createLauncherDeps({ config, processControl: mockCtrl });
     const noLeaderRun = (await dispatchStandardOperation(depsNoLeader, 'run-checks', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       target_commit: baseCommit,
       run_id: 102,
       commands: [{ name: 'slow-cmd', argv: [FAKE_CHECK, 'sleep', '300'], required: true, timeout_ms: 20 }],
@@ -1041,7 +1080,7 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
     // 13. make-delivery-commit で update-ref 失敗後に先頭が declared_commit のままなら git_failed
     const cloneDelivFail = path.join(workRoot, 'clones', 'review-deliv-fail');
     const cRes = (await dispatchStandardOperation(deps, 'create-clone', {
-      repo_path: repoPath,
+      mirror_path: mirrorPath,
       base_commit: baseCommit,
       work_branch: 'noraneko/NRK-0000014/deliv-fail',
       clone_path: cloneDelivFail,
@@ -1068,5 +1107,430 @@ describe('起動係の受け入れテスト（自動01〜09・13）', () => {
         }),
       (err: unknown) => (err as { code?: string }).code === 'git_failed',
     );
+  });
+});
+
+describe('M1-1 起動係の受け入れテスト（自動03・04・05）', () => {
+  it('自動03: 起動係の設定検証（repositories拒否・mirror_path境界・source_repo_path境界・未存在許容）', () => {
+    const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'noraneko-auto03-')));
+    try {
+      const workRoot = path.join(tmpRoot, 'work');
+      const mirrorsDir = path.join(workRoot, 'mirrors');
+      const missingMirror = path.join(mirrorsDir, 'not-yet.git');
+      const missingSource = path.join(tmpRoot, 'not-yet-source');
+      mkdirSync(workRoot, { mode: 0o755 });
+      mkdirSync(mirrorsDir, { mode: 0o755 });
+
+      const baseCfg = {
+        work_root: workRoot,
+        mirrors: [{ mirror_path: missingMirror, source_repo_path: missingSource }],
+        git_path: GIT_PATH,
+        path: [path.dirname(GIT_PATH), path.dirname(process.execPath), '/usr/bin', '/bin'],
+        clis: {
+          claude: {
+            executable: FAKE_CLI,
+            models: [],
+            allowed_tools: ['Read'],
+            mcp_file: { kind: 'launch_dir', rel_path: 'claude-mcp.json' },
+          },
+          codex: { executable: FAKE_CLI, models: [] },
+          copilot: {
+            executable: FAKE_CLI,
+            models: [],
+            mcp_file: { kind: 'launch_dir', rel_path: 'copilot-mcp.json' },
+          },
+          agy: {
+            executable: FAKE_CLI,
+            models: [],
+            skip_permissions: true,
+            mcp_file: { kind: 'clone', rel_path: '.agents/mcp_config.json' },
+          },
+        },
+        write_file: {
+          clone: ['.agents/mcp_config.json'],
+          launch_dir: ['claude-mcp.json', 'copilot-mcp.json'],
+        },
+        check_executables: [FAKE_CHECK],
+      };
+
+      // 存在しない source_repo_path とまだない写しでも設定の読込みは通る
+      const ok = validateLauncherConfigObject(baseCfg);
+      assert.equal(ok.mirrors.length, 1);
+
+      // repositories を含む設定を拒否する
+      assert.throws(() => validateLauncherConfigObject({ ...baseCfg, repositories: [missingSource] }));
+      const { mirrors: _m, ...onlyRepos } = baseCfg;
+      assert.throws(() => validateLauncherConfigObject({ ...onlyRepos, repositories: [missingSource] }));
+
+      // mirror_path の各違反を拒否する
+      const badMirrors = [
+        path.join(workRoot, 'other', 'a.git'), // mirrors/ 直下でない
+        path.join(mirrorsDir, 'sub', 'a.git'), // mirrors/ 直下でない
+        path.join(mirrorsDir, '-bad.git'), // 名前が形に合わない
+        path.join(mirrorsDir, '.git'), // 名前が空
+        path.join(mirrorsDir, 'no-suffix'), // .git で終わらない
+        `${missingMirror}/`, // 末尾に /
+        `${mirrorsDir}/x/../a.git`, // .. を含む
+      ];
+      for (const badMirror of badMirrors) {
+        assert.throws(
+          () =>
+            validateLauncherConfigObject({
+              ...baseCfg,
+              mirrors: [{ mirror_path: badMirror, source_repo_path: missingSource }],
+            }),
+          `拒否すべき mirror_path が通った: ${badMirror}`,
+        );
+      }
+
+      // source_repo_path の各違反を拒否する
+      const badSources = [
+        path.join(workRoot, 'inside-source'), // 作業の根の下
+        workRoot, // 作業の根と同じ
+        tmpRoot, // 作業の根の親（1つ上）
+        '/', // ルート（作業の根の親）
+        `${missingSource}/`, // 末尾に /
+        `${tmpRoot}/x/../src`, // .. を含む
+      ];
+      for (const badSrc of badSources) {
+        assert.throws(
+          () =>
+            validateLauncherConfigObject({
+              ...baseCfg,
+              mirrors: [{ mirror_path: missingMirror, source_repo_path: badSrc }],
+            }),
+          `拒否すべき source_repo_path が通った: ${badSrc}`,
+        );
+      }
+
+      // mirrors/ がシンボリックリンクである設定を拒否する
+      const linkWorkRoot = path.join(tmpRoot, 'link-work');
+      const realMirrorsTarget = path.join(tmpRoot, 'real-mirrors-target');
+      mkdirSync(linkWorkRoot, { mode: 0o755 });
+      mkdirSync(realMirrorsTarget, { mode: 0o755 });
+      symlinkSync(realMirrorsTarget, path.join(linkWorkRoot, 'mirrors'));
+      assert.throws(() =>
+        validateLauncherConfigObject({
+          ...baseCfg,
+          work_root: linkWorkRoot,
+          mirrors: [{ mirror_path: path.join(linkWorkRoot, 'mirrors', 'a.git'), source_repo_path: missingSource }],
+        }),
+      );
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('自動04: クローン元の限定（未登録・リンク・不存在拒否と unborn HEAD からの作業ブランチ作成）', async () => {
+    const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'noraneko-auto04-')));
+    try {
+      const workRoot = path.join(tmpRoot, 'work');
+      const mirrorsDir = path.join(workRoot, 'mirrors');
+      const mirrorOk = path.join(mirrorsDir, 'ok.git');
+      const mirrorLink = path.join(mirrorsDir, 'link.git');
+      const mirrorMissing = path.join(mirrorsDir, 'missing.git');
+      const mirrorUnregistered = path.join(mirrorsDir, 'unregistered.git');
+      const srcRepo = path.join(tmpRoot, 'src');
+      mkdirSync(workRoot, { mode: 0o755 });
+      mkdirSync(mirrorsDir, { mode: 0o755 });
+      mkdirSync(srcRepo, { mode: 0o755 });
+      const { baseCommit } = initGitRepo(srcRepo);
+
+      execFileSync(GIT_PATH, ['init', '--bare', '--template=', '--initial-branch=noraneko-mirror-unborn', mirrorOk]);
+      execFileSync(GIT_PATH, [
+        '-C',
+        mirrorOk,
+        'fetch',
+        '--no-tags',
+        '--refmap=',
+        '--',
+        srcRepo,
+        `${baseCommit}:refs/heads/noraneko/NRK-0000014`,
+      ]);
+      execFileSync(GIT_PATH, [
+        'init',
+        '--bare',
+        '--template=',
+        '--initial-branch=noraneko-mirror-unborn',
+        mirrorUnregistered,
+      ]);
+      symlinkSync(mirrorOk, mirrorLink);
+
+      const cfg = validateLauncherConfigObject({
+        work_root: workRoot,
+        mirrors: [
+          { mirror_path: mirrorOk, source_repo_path: srcRepo },
+          { mirror_path: mirrorLink, source_repo_path: srcRepo },
+          { mirror_path: mirrorMissing, source_repo_path: srcRepo },
+        ],
+        git_path: GIT_PATH,
+        path: [path.dirname(GIT_PATH), path.dirname(process.execPath), '/usr/bin', '/bin'],
+        clis: {
+          claude: {
+            executable: FAKE_CLI,
+            models: [],
+            allowed_tools: ['Read'],
+            mcp_file: { kind: 'launch_dir', rel_path: 'claude-mcp.json' },
+          },
+          codex: { executable: FAKE_CLI, models: [] },
+          copilot: {
+            executable: FAKE_CLI,
+            models: [],
+            mcp_file: { kind: 'launch_dir', rel_path: 'copilot-mcp.json' },
+          },
+          agy: {
+            executable: FAKE_CLI,
+            models: [],
+            skip_permissions: true,
+            mcp_file: { kind: 'clone', rel_path: '.agents/mcp_config.json' },
+          },
+        },
+        write_file: {
+          clone: ['.agents/mcp_config.json'],
+          launch_dir: ['claude-mcp.json', 'copilot-mcp.json'],
+        },
+        check_executables: [FAKE_CHECK],
+      });
+      const deps = createLauncherDeps({ config: cfg });
+
+      // 未登録（存在しないパス含む）-> path_not_allowed
+      await assert.rejects(
+        () =>
+          dispatchStandardOperation(deps, 'create-clone', {
+            mirror_path: mirrorUnregistered,
+            base_commit: baseCommit,
+            work_branch: 'noraneko/NRK-0000014',
+            clone_path: path.join(workRoot, 'clones', 'c-unreg'),
+            author: { name: 'Worker', email: 'worker@example.com' },
+          }),
+        (err: unknown) => (err as { code?: string }).code === 'path_not_allowed',
+      );
+      await assert.rejects(
+        () =>
+          dispatchStandardOperation(deps, 'run-checks', {
+            mirror_path: path.join(mirrorsDir, 'no-such-unreg.git'),
+            target_commit: baseCommit,
+            commands: [],
+            run_id: 1,
+          }),
+        (err: unknown) => (err as { code?: string }).code === 'path_not_allowed',
+      );
+
+      // リンクの写し -> path_not_allowed
+      await assert.rejects(
+        () =>
+          dispatchStandardOperation(deps, 'create-clone', {
+            mirror_path: mirrorLink,
+            base_commit: baseCommit,
+            work_branch: 'noraneko/NRK-0000014',
+            clone_path: path.join(workRoot, 'clones', 'c-link'),
+            author: { name: 'Worker', email: 'worker@example.com' },
+          }),
+        (err: unknown) => (err as { code?: string }).code === 'path_not_allowed',
+      );
+      await assert.rejects(
+        () =>
+          dispatchStandardOperation(deps, 'run-checks', {
+            mirror_path: mirrorLink,
+            target_commit: baseCommit,
+            commands: [],
+            run_id: 2,
+          }),
+        (err: unknown) => (err as { code?: string }).code === 'path_not_allowed',
+      );
+
+      // 設定にあるが存在しない写し -> not_found
+      await assert.rejects(
+        () =>
+          dispatchStandardOperation(deps, 'create-clone', {
+            mirror_path: mirrorMissing,
+            base_commit: baseCommit,
+            work_branch: 'noraneko/NRK-0000014',
+            clone_path: path.join(workRoot, 'clones', 'c-missing'),
+            author: { name: 'Worker', email: 'worker@example.com' },
+          }),
+        (err: unknown) => (err as { code?: string }).code === 'not_found',
+      );
+      await assert.rejects(
+        () =>
+          dispatchStandardOperation(deps, 'run-checks', {
+            mirror_path: mirrorMissing,
+            target_commit: baseCommit,
+            commands: [],
+            run_id: 3,
+          }),
+        (err: unknown) => (err as { code?: string }).code === 'not_found',
+      );
+
+      // 正常な写し（HEAD が noraneko-mirror-unborn）から作業ブランチを作成し、先頭が一致する
+      const cloneOk = path.join(workRoot, 'clones', 'c-ok');
+      const res = (await dispatchStandardOperation(deps, 'create-clone', {
+        mirror_path: mirrorOk,
+        base_commit: baseCommit,
+        work_branch: 'noraneko/NRK-0000014',
+        clone_path: cloneOk,
+        author: { name: 'Worker', email: 'worker@example.com' },
+      })) as { head: string };
+      assert.equal(res.head, baseCommit);
+
+      const checkRes = (await dispatchStandardOperation(deps, 'run-checks', {
+        mirror_path: mirrorOk,
+        target_commit: baseCommit,
+        commands: [{ name: 'ok', argv: [FAKE_CHECK, 'ok'], required: true, timeout_ms: 5000 }],
+        run_id: 4,
+      })) as { items: { ok: boolean; output_b64?: string }[] };
+      assert.equal(checkRes.items[0]?.ok, true, JSON.stringify(checkRes));
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('自動05: verify-access（同じユーザーで試せる範囲・確認用ファイル非残存・chmod 000・組違い拒否）', async () => {
+    const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'noraneko-auto05-')));
+    const srcRepo = path.join(tmpRoot, 'src');
+    const missingSrcRepo = path.join(tmpRoot, 'missing-src');
+    try {
+      const workRoot = path.join(tmpRoot, 'work');
+      const mirrorsDir = path.join(workRoot, 'mirrors');
+      const mirrorOk = path.join(mirrorsDir, 'ok.git');
+      const mirrorOther = path.join(mirrorsDir, 'other.git');
+      mkdirSync(workRoot, { mode: 0o755 });
+      mkdirSync(mirrorsDir, { mode: 0o755 });
+      mkdirSync(srcRepo, { mode: 0o755 });
+      initGitRepo(srcRepo);
+      execFileSync(GIT_PATH, ['init', '--bare', '--template=', '--initial-branch=noraneko-mirror-unborn', mirrorOk]);
+      execFileSync(GIT_PATH, ['init', '--bare', '--template=', '--initial-branch=noraneko-mirror-unborn', mirrorOther]);
+
+      const cfg = validateLauncherConfigObject({
+        work_root: workRoot,
+        mirrors: [
+          { mirror_path: mirrorOk, source_repo_path: srcRepo },
+          { mirror_path: mirrorOther, source_repo_path: missingSrcRepo },
+        ],
+        git_path: GIT_PATH,
+        path: [path.dirname(GIT_PATH), path.dirname(process.execPath), '/usr/bin', '/bin'],
+        clis: {
+          claude: {
+            executable: FAKE_CLI,
+            models: [],
+            allowed_tools: ['Read'],
+            mcp_file: { kind: 'launch_dir', rel_path: 'claude-mcp.json' },
+          },
+          codex: { executable: FAKE_CLI, models: [] },
+          copilot: {
+            executable: FAKE_CLI,
+            models: [],
+            mcp_file: { kind: 'launch_dir', rel_path: 'copilot-mcp.json' },
+          },
+          agy: {
+            executable: FAKE_CLI,
+            models: [],
+            skip_permissions: true,
+            mcp_file: { kind: 'clone', rel_path: '.agents/mcp_config.json' },
+          },
+        },
+        write_file: {
+          clone: ['.agents/mcp_config.json'],
+          launch_dir: ['claude-mcp.json', 'copilot-mcp.json'],
+        },
+        check_executables: [FAKE_CHECK],
+      });
+      const deps = createLauncherDeps({ config: cfg });
+
+      // 1. 同一ユーザーで読書き可能な場合
+      const res1 = (await dispatchStandardOperation(deps, 'verify-access', {
+        mirror_path: mirrorOk,
+        source_repo_path: srcRepo,
+      })) as {
+        mirror_readable: boolean;
+        mirror_writable: boolean;
+        source_readable: boolean;
+        probes: { name: string; outcome: string }[];
+      };
+      assert.equal(res1.mirror_readable, true);
+      assert.equal(res1.mirror_writable, true);
+      assert.equal(res1.source_readable, true);
+      assert.equal(res1.probes.length, 7);
+
+      // 確認用ファイルが1つも残らない
+      const hasProbeFile = (dir: string) => readdirSync(dir).some((f) => f.startsWith('.noraneko-access-probe-'));
+      assert.equal(hasProbeFile(mirrorOk), false);
+      assert.equal(hasProbeFile(path.join(mirrorOk, 'objects')), false);
+      assert.equal(hasProbeFile(path.join(mirrorOk, 'refs', 'heads')), false);
+
+      // 2. mirror_path と source_repo_path の組違いは path_not_allowed になり、確認用ファイルが作られない
+      await assert.rejects(
+        () =>
+          dispatchStandardOperation(deps, 'verify-access', {
+            mirror_path: mirrorOk,
+            source_repo_path: missingSrcRepo,
+          }),
+        (err: unknown) => (err as { code?: string }).code === 'path_not_allowed',
+      );
+      await assert.rejects(
+        () =>
+          dispatchStandardOperation(deps, 'verify-access', {
+            mirror_path: mirrorOther,
+            source_repo_path: srcRepo,
+          }),
+        (err: unknown) => (err as { code?: string }).code === 'path_not_allowed',
+      );
+
+      // 3. 元の場所がないと not_found（probes なし）
+      await assert.rejects(
+        () =>
+          dispatchStandardOperation(deps, 'verify-access', {
+            mirror_path: mirrorOther,
+            source_repo_path: missingSrcRepo,
+          }),
+        (err: unknown) => (err as { code?: string }).code === 'not_found',
+      );
+
+      // 4. .git/HEAD だけを chmod 000 にすると source_open_head が denied（not_found にならない）
+      const dotGitHead = path.join(srcRepo, '.git', 'HEAD');
+      chmodSync(dotGitHead, 0o000);
+      try {
+        const resHeadDenied = (await dispatchStandardOperation(deps, 'verify-access', {
+          mirror_path: mirrorOk,
+          source_repo_path: srcRepo,
+        })) as {
+          source_readable: boolean;
+          probes: { name: string; outcome: string }[];
+        };
+        assert.equal(resHeadDenied.probes.length, 7);
+        const listProbe = resHeadDenied.probes.find((p) => p.name === 'source_list');
+        const headProbe = resHeadDenied.probes.find((p) => p.name === 'source_open_head');
+        assert.equal(listProbe?.outcome, 'allowed');
+        assert.equal(headProbe?.outcome, 'denied');
+        assert.equal(resHeadDenied.source_readable, true);
+      } finally {
+        chmodSync(dotGitHead, 0o644);
+      }
+
+      // 5. 元を chmod 000 にすると source_readable=false（source_* が denied）
+      chmodSync(srcRepo, 0o000);
+      try {
+        const resSrcDenied = (await dispatchStandardOperation(deps, 'verify-access', {
+          mirror_path: mirrorOk,
+          source_repo_path: srcRepo,
+        })) as {
+          source_readable: boolean;
+          probes: { name: string; outcome: string }[];
+        };
+        assert.equal(resSrcDenied.probes.length, 7);
+        assert.equal(resSrcDenied.source_readable, false);
+        assert.equal(resSrcDenied.probes.find((p) => p.name === 'source_list')?.outcome, 'denied');
+        assert.equal(resSrcDenied.probes.find((p) => p.name === 'source_open_head')?.outcome, 'denied');
+      } finally {
+        chmodSync(srcRepo, 0o755);
+      }
+    } finally {
+      try {
+        chmodSync(srcRepo, 0o755);
+      } catch {
+        // 無視
+      }
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

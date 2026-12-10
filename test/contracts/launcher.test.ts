@@ -2,13 +2,17 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   CheckCommandInput,
+  CreateCloneRequest,
   LauncherErr,
   LauncherOk,
   LauncherOperationName,
   LauncherRequest,
   LauncherResultSchema,
   LaunchFrame,
+  RunChecksRequest,
   StartedFrame,
+  VerifyAccessRequest,
+  VerifyAccessResult,
   type WriteFileRequestInput,
 } from '../../src/contracts/launcher.ts';
 import type { FetchDeliveryResult, LauncherPort } from '../../src/contracts/ports.ts';
@@ -17,8 +21,8 @@ const VALID_COMMIT = '0123456789abcdef0123456789abcdef01234567';
 const VALID_HASH = 'a'.repeat(64);
 const AUTHOR = { name: 'Worker', email: 'worker@example.invalid' };
 
-describe('起動係 8操作の入出力（A-18）', () => {
-  it('A-18: 操作名が8つ揃い、各操作の正しい要求と結果が通る', () => {
+describe('起動係 9操作の入出力（A-18・自動02）', () => {
+  it('A-18 / 自動02: 操作名が9つ揃い、各操作の正しい要求と結果が通る', () => {
     assert.deepEqual(LauncherOperationName.options, [
       'create-clone',
       'write-file',
@@ -28,11 +32,12 @@ describe('起動係 8操作の入出力（A-18）', () => {
       'run-checks',
       'kill-process-group',
       'verify-instructions',
+      'verify-access',
     ]);
 
     const requests: Record<LauncherOperationName, unknown> = {
       'create-clone': {
-        repo_path: 'repos/main',
+        mirror_path: 'work/mirrors/main.git',
         base_commit: VALID_COMMIT,
         work_branch: 'noraneko/NRK-0001234',
         clone_path: 'work/clones/1',
@@ -65,7 +70,7 @@ describe('起動係 8操作の入出力（A-18）', () => {
         base_delivery_commit: null,
       },
       'run-checks': {
-        repo_path: 'repos/main',
+        mirror_path: 'work/mirrors/main.git',
         target_commit: VALID_COMMIT,
         commands: [{ name: 'check', argv: ['npm', 'run', 'check'], required: true, timeout_ms: 60000 }],
         run_id: 1,
@@ -77,6 +82,10 @@ describe('起動係 8操作の入出力（A-18）', () => {
       'verify-instructions': {
         clone_path: 'work/clones/1',
         files: [{ rel_path: 'AGENTS.md', sha256: VALID_HASH }],
+      },
+      'verify-access': {
+        mirror_path: 'work/mirrors/main.git',
+        source_repo_path: 'repos/main',
       },
     };
 
@@ -103,6 +112,20 @@ describe('起動係 8操作の入出力（A-18）', () => {
       },
       'kill-process-group': { status: 'killed', remaining: 0 },
       'verify-instructions': { mismatches: [] },
+      'verify-access': {
+        mirror_readable: true,
+        mirror_writable: false,
+        source_readable: false,
+        probes: [
+          { name: 'mirror_read_refs', outcome: 'allowed' },
+          { name: 'mirror_create_top', outcome: 'denied' },
+          { name: 'mirror_create_objects', outcome: 'denied' },
+          { name: 'mirror_create_refs', outcome: 'denied' },
+          { name: 'mirror_open_config_write', outcome: 'denied' },
+          { name: 'source_list', outcome: 'denied' },
+          { name: 'source_open_head', outcome: 'denied' },
+        ],
+      },
     };
 
     for (const op of LauncherOperationName.options) {
@@ -158,6 +181,56 @@ describe('起動係 8操作の入出力（A-18）', () => {
           PATH: '/usr/bin',
         },
         author: AUTHOR,
+      }),
+    );
+  });
+
+  it('自動02: CreateCloneRequest・RunChecksRequest の repo_path 拒否と VerifyAccess スキーマの検証', () => {
+    assert.throws(() =>
+      CreateCloneRequest.parse({
+        repo_path: 'repos/main',
+        mirror_path: 'work/mirrors/main.git',
+        base_commit: VALID_COMMIT,
+        work_branch: 'noraneko/NRK-0001234',
+        clone_path: 'work/clones/1',
+        author: AUTHOR,
+      }),
+    );
+    assert.throws(() =>
+      CreateCloneRequest.parse({
+        repo_path: 'repos/main',
+        base_commit: VALID_COMMIT,
+        work_branch: 'noraneko/NRK-0001234',
+        clone_path: 'work/clones/1',
+        author: AUTHOR,
+      }),
+    );
+    assert.throws(() =>
+      RunChecksRequest.parse({
+        repo_path: 'repos/main',
+        mirror_path: 'work/mirrors/main.git',
+        target_commit: VALID_COMMIT,
+        commands: [],
+        run_id: 1,
+      }),
+    );
+    assert.throws(() =>
+      VerifyAccessRequest.parse({
+        mirror_path: 'work/mirrors/main.git',
+      }),
+    );
+    assert.throws(() =>
+      VerifyAccessRequest.parse({
+        source_repo_path: 'repos/main',
+      }),
+    );
+    assert.throws(() =>
+      VerifyAccessResult.parse({
+        mirror_readable: true,
+        mirror_writable: false,
+        source_readable: false,
+        probes: [],
+        extra: 1,
       }),
     );
   });
