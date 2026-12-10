@@ -1034,6 +1034,73 @@ process.exit(3);
       // 本線の設定は未設定のまま
       assert.equal(configGet(), 1);
 
+      // (a-2) 初期コミットと中身の違う納品（新しい tree・blob を含む）でも、新規オブジェクトと親ディレクトリが読める
+      const clonePath2 = path.join(workRoot, 'clones', 'hub-a10-b');
+      const workNo2 = 'NRK-0000032';
+      const cRes2 = await launcherPort.createClone({
+        repo_path: sharedRepo,
+        base_commit: initHead,
+        work_branch: `noraneko/${workNo2}/build`,
+        clone_path: clonePath2,
+        author: { name: 'Worker', email: 'worker@example.com' },
+      });
+      assert.equal(cRes2.ok, true);
+      mkdirSync(path.join(clonePath2, 'sub', 'deep'), { recursive: true });
+      writeFileSync(path.join(clonePath2, 'sub', 'deep', 'new.txt'), 'new content a10\n', 'utf8');
+      execFileSync(GIT_PATH, ['add', 'sub'], { cwd: clonePath2 });
+      execFileSync(
+        GIT_PATH,
+        ['-c', 'user.name=Worker', '-c', 'user.email=worker@example.com', 'commit', '-m', '新しい中身'],
+        { cwd: clonePath2 },
+      );
+      const declared2 = execFileSync(GIT_PATH, ['rev-parse', 'HEAD'], { cwd: clonePath2, encoding: 'utf8' }).trim();
+      const dRes2 = await launcherPort.makeDeliveryCommit({
+        clone_path: clonePath2,
+        work_branch: `noraneko/${workNo2}/build`,
+        declared_commit: declared2,
+        message: `新しい中身\n\nNoraneko-Ticket: ${workNo2}\n`,
+        author: { name: 'Hub', email: 'hub@example.com' },
+        base_delivery_commit: initHead,
+      });
+      assert.equal(dRes2.ok, true);
+      if (!dRes2.ok) {
+        throw new Error('makeDeliveryCommit(2) failed');
+      }
+      const deliveryCommit2 = dRes2.result.delivery_commit;
+      const fetchRes2 = await gitPort.fetchDelivery({
+        repo_path: sharedRepo,
+        clone_path: clonePath2,
+        commit: deliveryCommit2,
+        work_no: workNo2,
+        delivery_id: 3,
+      });
+      assert.equal(fetchRes2.ok, true, JSON.stringify(fetchRes2));
+      const newObjects = execFileSync(
+        GIT_PATH,
+        ['-C', sharedRepo, 'rev-list', '--objects', deliveryCommit2, `^${initHead}`],
+        { encoding: 'utf8' },
+      )
+        .split('\n')
+        .filter((l) => l !== '')
+        .map((l) => l.split(' ')[0] as string);
+      // コミット・ルート tree・sub と sub/deep の tree・blob の5件が新しい
+      assert.ok(newObjects.length >= 5, `新規オブジェクトが少ない: ${newObjects.length}`);
+      const objectsDir = path.join(gitDir, 'objects');
+      for (const oid of newObjects) {
+        const file = path.join(objectsDir, oid.slice(0, 2), oid.slice(2));
+        assert.ok(existsSync(file), `ばらのオブジェクトがない: ${oid}`);
+        assertReadable(file, false);
+        assertReadable(path.dirname(file), true);
+      }
+      assertReadable(objectsDir, true);
+      assertReadable(path.join(gitDir, 'refs'), true);
+      const deliveryRef2 = path.join(gitDir, 'refs', 'noraneko', 'delivery', workNo2, '3');
+      assertReadable(deliveryRef2, false);
+      for (let dir = path.dirname(deliveryRef2); dir !== path.join(gitDir, 'refs'); dir = path.dirname(dir)) {
+        assertReadable(dir, true);
+      }
+      assert.equal(configGet(), 1);
+
       // (b) 正常実行後も umask は 077
       assert.equal(process.umask(), 0o077);
 
