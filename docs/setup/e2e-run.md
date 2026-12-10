@@ -34,7 +34,9 @@ export NRK_WORKER="noraneko-worker"
 export NRK_INSTALL_DIR="/opt/noraneko-launcher"
 export NRK_LAUNCHER="${NRK_INSTALL_DIR}/launcher-wrapper"
 export NRK_WORK_ROOT="/opt/noraneko-work"
+export NRK_MIRRORS="${NRK_WORK_ROOT}/mirrors"
 export NRK_TEST_REPO="/opt/noraneko-test-repo-e2e2"
+export NRK_TEST_MIRROR="${NRK_MIRRORS}/noraneko-test-repo-e2e2.git"
 export NRK_NODE="$(command -v node)"
 export NRK_NODE_REAL="$("$NRK_NODE" -e 'process.stdout.write(require("node:fs").realpathSync(process.execPath))')"
 export NRK_GIT="$(command -v git)"
@@ -65,7 +67,7 @@ sudo -H -u "$NRK_WORKER" "$NRK_NODE" -e 'const fs=require("node:fs"),cp=require(
 
 ### 2.1 試験用本線の作成と初期コミット（監督の操作）
 
-空のリポジトリを作成し、照合用の `AGENTS.md` を含む初期コミットを `main` に置く。最後に `chmod -R u+rwX,go+rX,go-w` で受注者から書き込めない権限（所有者は監督、グループ・その他は読取りと実行のみ）を整える。
+空のリポジトリを作成し、照合用の `AGENTS.md` を含む初期コミットを `main` に置く。最後に `chmod -R go-rwx` で受注者から読めず書けない権限を整える。
 
 ```sh
 sudo mkdir -p "$NRK_TEST_REPO"
@@ -78,7 +80,7 @@ cp AGENTS.md "${NRK_TEST_REPO}/AGENTS.md"
 printf '%s\n' '{"name":"e2e-sample","private":true}' > "${NRK_TEST_REPO}/package.json"
 "$NRK_GIT" -C "$NRK_TEST_REPO" add AGENTS.md package.json
 "$NRK_GIT" -C "$NRK_TEST_REPO" commit -m "初期コミット"
-chmod -R u+rwX,go+rX,go-w "$NRK_TEST_REPO"
+chmod -R go-rwx "$NRK_TEST_REPO"
 ```
 
 ### 2.2 作業の根の確認とハブ領域の作成（監督の操作）
@@ -86,7 +88,10 @@ chmod -R u+rwX,go+rX,go-w "$NRK_TEST_REPO"
 作業の根（`NRK_WORK_ROOT`）は [設置手順 4.2 節](launcher-setup.md#42-作業の根の準備) で設置済みのものをそのまま使い、`clones`・`launches`・`checks` の所有と権限を確かめる。ハブ領域（`NORANEKO_HOME_DIR`）を新規作成する。
 
 ```sh
-ls -lde "$NRK_WORK_ROOT" "${NRK_WORK_ROOT}/clones" "${NRK_WORK_ROOT}/launches" "${NRK_WORK_ROOT}/checks"
+sudo mkdir -p "$NRK_MIRRORS"
+sudo chown "${NRK_SUPERVISOR}:staff" "$NRK_MIRRORS"
+sudo chmod 0755 "$NRK_MIRRORS"
+ls -lde "$NRK_WORK_ROOT" "${NRK_WORK_ROOT}/mirrors" "${NRK_WORK_ROOT}/clones" "${NRK_WORK_ROOT}/launches" "${NRK_WORK_ROOT}/checks"
 sudo mkdir -p "$NORANEKO_HOME_DIR"
 sudo chown "${NRK_SUPERVISOR}:staff" "$NORANEKO_HOME_DIR"
 chmod 0700 "$NORANEKO_HOME_DIR"
@@ -102,7 +107,7 @@ chmod 0700 "$NORANEKO_HOME_DIR"
 2. `write_file.launch_dir` の配列に `"brief.json"` を追加する。
 3. `clis.copilot.models` の配列に `"$NRK_COPILOT_MODEL"` の値（例：`NRKAZClaudeWorkers/claude-opus-5-5`）を追加する。
 4. `check_executables` の配列に `"$NRK_NODE_REAL"` の値（`realpath` 済みの Node パス）を追加する。
-5. 2.1 で作成した `"$NRK_TEST_REPO"` の実パスを `repositories` に追加する。
+5. 2.1 で作成した `"$NRK_TEST_REPO"` の実パスと `"$NRK_TEST_MIRROR"` の組を `mirrors` に追加する。
 
 次の3行を1行ずつ実行する。1行目で控えを取り、2行目で上の2〜5の値を足し（すでにある値は足さない。`sudo` は環境変数を落とすので、値は引数で渡す）、3行目で `sudo` なしで読んで確かめる。ファイルは上書きするだけなので、所有者（`root`）と権限（`0644`）は変わらない。
 
@@ -110,10 +115,10 @@ chmod 0700 "$NORANEKO_HOME_DIR"
 sudo cp -p "${NRK_INSTALL_DIR}/launcher-config.json" "${NRK_INSTALL_DIR}/launcher-config.json.bak-e2e"
 ```
 ```sh
-sudo "$NRK_NODE" -e 'const fs=require("node:fs");const [f,model,node,repo]=process.argv.slice(1);const c=JSON.parse(fs.readFileSync(f,"utf8"));const add=(a,v)=>{if(!a.includes(v))a.push(v);};add(c.write_file.launch_dir,"brief.json");add(c.clis.copilot.models,model);add(c.check_executables,node);add(c.repositories,fs.realpathSync(repo));fs.writeFileSync(f,JSON.stringify(c,null,2)+"\n");' "${NRK_INSTALL_DIR}/launcher-config.json" "$NRK_COPILOT_MODEL" "$NRK_NODE_REAL" "$NRK_TEST_REPO"
+sudo "$NRK_NODE" -e 'const fs=require("node:fs");const [f,model,node,mirror,repo]=process.argv.slice(1);const c=JSON.parse(fs.readFileSync(f,"utf8"));const add=(a,v)=>{if(!a.includes(v))a.push(v);};add(c.write_file.launch_dir,"brief.json");add(c.clis.copilot.models,model);add(c.check_executables,node);const srcReal=fs.realpathSync(repo);if(!Array.isArray(c.mirrors))c.mirrors=[];if(!c.mirrors.some((m)=>m.mirror_path===mirror&&m.source_repo_path===srcReal))c.mirrors.push({mirror_path:mirror,source_repo_path:srcReal});fs.writeFileSync(f,JSON.stringify(c,null,2)+"\n");' "${NRK_INSTALL_DIR}/launcher-config.json" "$NRK_COPILOT_MODEL" "$NRK_NODE_REAL" "$NRK_TEST_MIRROR" "$NRK_TEST_REPO"
 ```
 ```sh
-"$NRK_NODE" -e 'const c=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));console.log({work_root_matches:c.work_root===process.argv[2],launch_dir:c.write_file.launch_dir,copilot_models:c.clis.copilot.models,check_executables_count:c.check_executables.length,node_listed:c.check_executables.includes(process.argv[3]),repositories_count:c.repositories.length});' "${NRK_INSTALL_DIR}/launcher-config.json" "$NRK_WORK_ROOT" "$NRK_NODE_REAL"
+"$NRK_NODE" -e 'const c=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));console.log({work_root_matches:c.work_root===process.argv[2],launch_dir:c.write_file.launch_dir,copilot_models:c.clis.copilot.models,check_executables_count:c.check_executables.length,node_listed:c.check_executables.includes(process.argv[3]),mirrors_count:Array.isArray(c.mirrors)?c.mirrors.length:0});' "${NRK_INSTALL_DIR}/launcher-config.json" "$NRK_WORK_ROOT" "$NRK_NODE_REAL"
 ```
 
 3行目の表示で、`work_root_matches` と `node_listed` が `true`、`launch_dir` に `brief.json`、`copilot_models` に `NRK_COPILOT_MODEL` の値があることを確かめる。以前に別のモデル名を足していた場合、古い名が残っていても動作には響かない。取り消すときは、控えを `sudo cp -p` で戻す。
@@ -121,7 +126,7 @@ sudo "$NRK_NODE" -e 'const fs=require("node:fs");const [f,model,node,repo]=proce
 起票前にモデル指定つきの実機10を実行し、登録したモデル名で Copilot が動作することを確認する（M-08）。失敗時に標準エラーの末尾を記録へ貼る場合は、トークン・API 鍵・合言葉・個人パス等が含まれないことを事前に確認し、必要に応じて伏せ字にすること。
 
 ```sh
-"$NRK_NODE" src/hubgit/verify/verify-launcher.ts --launcher "$NRK_LAUNCHER" --repo "$NRK_TEST_REPO" --work-root "$NRK_WORK_ROOT" --git "$NRK_GIT" --worker-user "$NRK_WORKER" --items 10 --copilot-model "$NRK_COPILOT_MODEL"
+"$NRK_NODE" src/hubgit/verify/verify-launcher.ts --launcher "$NRK_LAUNCHER" --repo "$NRK_TEST_REPO" --mirror "$NRK_TEST_MIRROR" --work-root "$NRK_WORK_ROOT" --git "$NRK_GIT" --worker-user "$NRK_WORKER" --items 10 --copilot-model "$NRK_COPILOT_MODEL"
 ```
 
 #### 作業の根の残りの片付け
@@ -168,7 +173,7 @@ printf '%s\n' "$NRK_WORKER_HOME"
 表示が受注者のホーム（監督のホームではないこと）を確かめてから、次の行を実行する。
 
 ```sh
-"$NRK_NODE" -e 'const fs=require("node:fs"),path=require("node:path");const cfg={mcp_port:47100,ui_port:47101,launcher_command:process.env.NRK_LAUNCHER,worker_user:process.env.NRK_WORKER,launch_timeout_ms:300000,return_limit:3,model_table:[{cli:"codex",model:"default",model_vendor:"openai"},{cli:"agy",model:"default",model_vendor:"google"},{cli:"copilot",model:process.env.NRK_COPILOT_MODEL,model_vendor:"anthropic"}],projects:[{name:"e2e-demo",repo_path:process.env.NRK_TEST_REPO,default_base_branch:"main",supervisor_git:{name:process.env.NRK_SUPERVISOR,email:"supervisor@example.invalid"},checks:[{name:"verify-deliverable",argv:[process.env.NRK_NODE_REAL,"-e","if(!require(\"node:fs\").existsSync(\"src/hello.js\"))process.exit(1);"],required:true,timeout_ms:10000}]}],worker_runtime:{work_root:process.env.NRK_WORK_ROOT,git_path:process.env.NRK_GIT,worker_home:process.env.NRK_WORKER_HOME,path:Array.from(new Set([path.dirname(process.env.NRK_NODE_REAL),path.dirname(process.env.NRK_GIT),"/usr/local/bin","/opt/homebrew/bin","/usr/bin","/bin"])),claude_allowed_tools:["Read","Edit","Write","Bash"],agy_skip_permissions:true}};fs.writeFileSync(path.join(process.env.NORANEKO_HOME_DIR,"hub-config.json"),JSON.stringify(cfg,null,2)+"\n",{mode:0o600});'
+"$NRK_NODE" -e 'const fs=require("node:fs"),path=require("node:path");const cfg={mcp_port:47100,ui_port:47101,launcher_command:process.env.NRK_LAUNCHER,worker_user:process.env.NRK_WORKER,launch_timeout_ms:300000,return_limit:3,model_table:[{cli:"codex",model:"default",model_vendor:"openai"},{cli:"agy",model:"default",model_vendor:"google"},{cli:"copilot",model:process.env.NRK_COPILOT_MODEL,model_vendor:"anthropic"}],projects:[{name:"e2e-demo",repo_path:process.env.NRK_TEST_REPO,mirror_path:process.env.NRK_TEST_MIRROR,default_base_branch:"main",supervisor_git:{name:process.env.NRK_SUPERVISOR,email:"supervisor@example.invalid"},checks:[{name:"verify-deliverable",argv:[process.env.NRK_NODE_REAL,"-e","if(!require(\"node:fs\").existsSync(\"src/hello.js\"))process.exit(1);"],required:true,timeout_ms:10000}]}],worker_runtime:{work_root:process.env.NRK_WORK_ROOT,git_path:process.env.NRK_GIT,worker_home:process.env.NRK_WORKER_HOME,path:Array.from(new Set([path.dirname(process.env.NRK_NODE_REAL),path.dirname(process.env.NRK_GIT),"/usr/local/bin","/opt/homebrew/bin","/usr/bin","/bin"])),claude_allowed_tools:["Read","Edit","Write","Bash"],agy_skip_permissions:true}};fs.writeFileSync(path.join(process.env.NORANEKO_HOME_DIR,"hub-config.json"),JSON.stringify(cfg,null,2)+"\n",{mode:0o600});'
 chmod 0600 "${NORANEKO_HOME_DIR}/hub-config.json"
 ```
 
@@ -286,7 +291,7 @@ NRK_MERGE_COMMIT="$("$NRK_GIT" -C "$NRK_TEST_REPO" rev-parse HEAD)" && export NR
 2. **M-02（受注者書込み拒否）**：試験用本線に対し実機02〜04を実行し、OS の権限エラーを確認する。
 
 ```sh
-"$NRK_NODE" src/hubgit/verify/verify-launcher.ts --launcher "$NRK_LAUNCHER" --repo "$NRK_TEST_REPO" --work-root "$NRK_WORK_ROOT" --git "$NRK_GIT" --worker-user "$NRK_WORKER" --items 02,03,04
+"$NRK_NODE" src/hubgit/verify/verify-launcher.ts --launcher "$NRK_LAUNCHER" --repo "$NRK_TEST_REPO" --mirror "$NRK_TEST_MIRROR" --work-root "$NRK_WORK_ROOT" --git "$NRK_GIT" --worker-user "$NRK_WORKER" --items 02,03,04
 ```
 
 3. **M-04（製造識別子による `submit_verdict` 拒否）**：自動試験 `node --test --test-name-pattern=Issue5-M-04 test/hub/e2e.test.ts` の結果と出力を証拠として記録する。

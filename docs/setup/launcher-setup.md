@@ -18,7 +18,9 @@ export NRK_WORKER="noraneko-worker"
 export NRK_INSTALL_DIR="/opt/noraneko-launcher"
 export NRK_LAUNCHER="$NRK_INSTALL_DIR/launcher-wrapper"
 export NRK_WORK_ROOT="/opt/noraneko-work"
+export NRK_MIRRORS="$NRK_WORK_ROOT/mirrors"
 export NRK_TEST_REPO="/opt/noraneko-test-repo"
+export NRK_TEST_MIRROR="$NRK_MIRRORS/noraneko-test-repo.git"
 export NRK_NODE="$(command -v node)"
 export NRK_GIT="$(command -v git)"
 export NRK_BRANCH_CHECKOUT="$(pwd)"
@@ -121,7 +123,12 @@ const path = require("node:path");
 const uniq = (xs) => [...new Set(xs.filter(Boolean))];
 const cfg = {
   work_root: process.env.NRK_WORK_ROOT,
-  repositories: [process.env.NRK_TEST_REPO],
+  mirrors: [
+    {
+      mirror_path: process.env.NRK_TEST_MIRROR,
+      source_repo_path: process.env.NRK_TEST_REPO,
+    },
+  ],
   git_path: process.env.NRK_GIT,
   path: uniq([
     path.dirname(process.env.NRK_GIT),
@@ -211,7 +218,7 @@ sudo visudo -c
 
 ### 4.1 試験用本線の作成と権限設定
 
-空のリポジトリを作り、`main` に `AGENTS.md` を1つ置いて初期コミットを作成する。試験用本線は監督所有とし、受注者には親ディレクトリの検索権限と clone/fetch 用の読取り権限だけを与え、書込みをモードで拒否する。
+空のリポジトリを作り、`main` に `AGENTS.md` を1つ置いて初期コミットを作成する。試験用本線は監督所有とし、受注者からは読めず書けない権限にし、受注者は写し（4.2節）から読む。
 
 ```bash
 sudo mkdir -p "$NRK_TEST_REPO"
@@ -220,8 +227,11 @@ sudo chown "${NRK_SUPERVISOR}:staff" "$NRK_TEST_REPO"
 cp "$NRK_BRANCH_CHECKOUT/AGENTS.md" "$NRK_TEST_REPO/AGENTS.md"
 "$NRK_GIT" -C "$NRK_TEST_REPO" add AGENTS.md
 "$NRK_GIT" -C "$NRK_TEST_REPO" -c user.name="Verify Supervisor" -c user.email="supervisor@example.com" commit -m "init: 試験用本線の初期コミット"
-chmod -R u+rwX,go+rX,go-w "$NRK_TEST_REPO"
+chmod -R go-rwx "$NRK_TEST_REPO"
+sudo -u "$NRK_WORKER" /bin/ls "$NRK_TEST_REPO"; printf 'exit=%s\n' "$?"
 ```
+
+最後のコマンドで `exit=0` 以外が表示されることを確かめる。
 
 ### 4.2 作業の根の準備
 
@@ -232,6 +242,11 @@ chmod -R u+rwX,go+rX,go-w "$NRK_TEST_REPO"
 `launches/` および `checks/` 配下の実行 ID ディレクトリは `0700` で作られ、接続設定ファイル（`0600`）に共有の読取り権限が及ばないことを前提とする。
 
 ```bash
+sudo mkdir -p "$NRK_MIRRORS"
+sudo chown "${NRK_SUPERVISOR}:staff" "$NRK_MIRRORS"
+sudo chmod 0755 "$NRK_MIRRORS"
+ls -lde "$NRK_MIRRORS"
+
 sudo mkdir -p "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
 sudo chown "${NRK_WORKER}:staff" "$NRK_WORK_ROOT/clones" "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
 sudo chmod 0755 "$NRK_WORK_ROOT" "$NRK_WORK_ROOT/clones"
@@ -248,18 +263,19 @@ ls -lde "$NRK_WORK_ROOT/launches" "$NRK_WORK_ROOT/checks"
 
 このブランチの取り出し場所（`"$NRK_BRANCH_CHECKOUT"`）で `npm ci` 済みであることを確認した上で、監督のユーザーから実行する。実機02〜05 等では受注者として直接コマンドを実行するため、途中で監督の sudo パスワードを求められることがある。
 
-実機01〜07 の一括実行（所要の目安: 約 5〜10 分）：
+実機01〜07、12、13 の一括実行（所要の目安: 約 5〜10 分）：
 
 ```bash
 cd "$NRK_BRANCH_CHECKOUT"
 "$NRK_NODE" src/hubgit/verify/verify-launcher.ts \
   --launcher "$NRK_LAUNCHER" \
   --repo "$NRK_TEST_REPO" \
+  --mirror "$NRK_TEST_MIRROR" \
   --work-root "$NRK_WORK_ROOT" \
   --git "$NRK_GIT" \
   --worker-user "$NRK_WORKER" \
   --kill-cli claude \
-  --items 01-07
+  --items 01-07,12,13
 ```
 
 実機08〜11 は 1 件ずつ実行する（各所要の目安: 約 1〜5 分、上限 5 分）：
@@ -269,6 +285,7 @@ cd "$NRK_BRANCH_CHECKOUT"
 "$NRK_NODE" src/hubgit/verify/verify-launcher.ts \
   --launcher "$NRK_LAUNCHER" \
   --repo "$NRK_TEST_REPO" \
+  --mirror "$NRK_TEST_MIRROR" \
   --work-root "$NRK_WORK_ROOT" \
   --git "$NRK_GIT" \
   --worker-user "$NRK_WORKER" \
@@ -313,7 +330,7 @@ printf '{}' | sudo -n -u "$NRK_WORKER" "$NRK_LAUNCHER" unknown-op; printf 'exit=
 直した箇所に応じて、やり直す実機項目を以下に絞る。
 
 - **(a) やり直し不要**：`src/launcher/` と `src/contracts/` のうち起動係が使う部分・設定ファイル・ラッパーに触れない直し（例：`src/hubgit/` のうち取込み以外、手順書、テストだけ）。
-- **(b) 実機01〜07 のみやり直し（08〜11 は不要）**：起動係のコードに触れたが、`launch-cli` と CLI の引数の組立て（config の `clis`、引数の検証関数、環境の組立て、プロセスグループ）に触れない直し。
+- **(b) 実機01〜07、12、13 のみやり直し（08〜11 は不要）**：起動係のコードに触れたが、`launch-cli` と CLI の引数の組立て（config の `clis`、引数の検証関数、環境の組立て、プロセスグループ）に触れない直し。
 - **(c) 実機08〜11 もやり直し**：`launch-cli`・CLI の引数・環境の組立て・プロセスグループに触れた直し。
 - **(d) 実機06 をやり直し**：`src/hubgit/` の `fetchDelivery` 等に触れた直し。
 
@@ -328,9 +345,9 @@ printf '{}' | sudo -n -u "$NRK_WORKER" "$NRK_LAUNCHER" unknown-op; printf 'exit=
 ```bash
 find "$NRK_WORK_ROOT/clones" -maxdepth 1 -name 'verify-*' -exec sudo rm -rf {} +
 
-for ref in $("$NRK_GIT" -C "$NRK_TEST_REPO" for-each-ref --format='%(refname)' 'refs/heads/verify-*' refs/noraneko/); do
-  "$NRK_GIT" -C "$NRK_TEST_REPO" update-ref -d "$ref"
-done
+"$NRK_GIT" -C "$NRK_TEST_REPO" for-each-ref --format='%(refname)' 'refs/heads/verify-*' refs/noraneko/ | while IFS= read -r ref; do "$NRK_GIT" -C "$NRK_TEST_REPO" update-ref -d "$ref"; done
+
+"$NRK_GIT" -C "$NRK_TEST_MIRROR" for-each-ref --format='%(refname)' 'refs/heads/noraneko/NRK-99*' 'refs/noraneko/checks/NRK-99*' | while IFS= read -r ref; do "$NRK_GIT" -C "$NRK_TEST_MIRROR" update-ref -d "$ref"; done
 ```
 
 終了未確認のプロセスグループや残存した接続設定ファイルがある場合は、発行した MCP トークンを失効させた上で対象を特定して個別に処理する。
