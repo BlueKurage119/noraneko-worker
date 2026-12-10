@@ -12,8 +12,8 @@
 
 | 済んだこと | 根拠 |
 |---|---|
-| 要件定義書 | `docs/requirements/` |
-| 基本設計書（段階1の結果を第11章に反映） | `docs/design/noraneko-basic-design.md` |
+| 要件定義書の確定 | `docs/requirements/` |
+| 基本設計書の版0.2で段階1の結果を第11章に反映 | `docs/design/noraneko-basic-design.md` |
 | 段階1（Issue 1〜5）：取決め、ハブ本体、起動係・4CLI・納品の取込み・検査、判子の画面、通しの確認 | `main`。実機の通し2回（`docs/poc/issue-5-e2e.md`） |
 
 段階1でできること：試験用の空のリポジトリで、通常ルートの1件を、4つの CLI で起票から完了まで進める。
