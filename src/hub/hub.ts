@@ -6,6 +6,7 @@ import type { HubGitPort, LauncherPort, StampService } from '../contracts/ports.
 import type { AuthenticatedCaller, RandomBytesFn } from './auth.ts';
 import { type ChainCorruptionError, verifyApprovalChain } from './chain.ts';
 import { HubEvents } from './events.ts';
+import type { FreezeInfo } from './freeze.ts';
 import { type McpHttpServer, startMcpHttpServer } from './http.ts';
 import { JobCoordinator, type WorkerRuntime } from './jobs.ts';
 import { openLedger, recordOperationLog, syncProjects, withImmediateTransaction } from './ledger.ts';
@@ -75,6 +76,7 @@ export interface HubInstance {
   readonly stamps: StampService;
   readonly ctx: OperationContext;
   readonly minAcceptTicketWorkSeq: number;
+  readonly freeze: FreezeInfo;
   isAccepting(): boolean;
   stopAccepting(): void;
   startPeriodicTasks(): void;
@@ -109,10 +111,34 @@ export function createHub(options: CreateHubOptions): HubInstance {
     syncProjects(db, config.projects, bootAt);
 
     // 3. 起動時最大作業通番の保持 & 旧起動失効 & 旧 in_progress の確定
-    const minAcceptTicketWorkSeq = withImmediateTransaction(db, () => {
+    const freeze = withImmediateTransaction(db, (): FreezeInfo => {
       const seqRow = db.prepare('SELECT COALESCE(MAX(work_seq), 0) AS max_seq FROM tickets').get() as {
         max_seq: number;
       };
+      const transitionRow = db.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM transitions').get() as {
+        max_seq: number;
+      };
+
+      // 終了を記録していない起動記録を、閉じる前に操作記録へ残す（Issue 28 の 2.7.3。再開を拒否し続ける印）
+      const unended = db
+        .prepare('SELECT id, ticket_id, revoke_reason FROM launches WHERE ended_at IS NULL')
+        .all() as Array<{
+        id: number;
+        ticket_id: number;
+        revoke_reason: string | null;
+      }>;
+      for (const l of unended) {
+        recordOperationLog(db, {
+          at: bootAt,
+          callerKind: 'hub',
+          callerRef: 'hub',
+          operation: 'boot_close_launch',
+          target: `launch:${l.id}`,
+          result: 'accepted',
+          rejectCategory: null,
+          detail: { ticket_id: l.ticket_id, revoke_reason: l.revoke_reason },
+        });
+      }
 
       // 未失効の旧起動を hub_restart で失効させる
       db.prepare(
@@ -139,8 +165,9 @@ export function createHub(options: CreateHubOptions): HubInstance {
          WHERE status = 'in_progress'`,
       ).run(JSON.stringify(interruptedEnv), bootAt);
 
-      return seqRow.max_seq;
+      return { minAcceptTicketWorkSeq: seqRow.max_seq, bootTransitionSeq: transitionRow.max_seq };
     });
+    const minAcceptTicketWorkSeq = freeze.minAcceptTicketWorkSeq;
 
     const onChainCorruption = (err: ChainCorruptionError) => {
       accepting = false;
@@ -178,7 +205,7 @@ export function createHub(options: CreateHubOptions): HubInstance {
         return currentMcpUrl;
       },
       hubHomeDir: options.hubHomeDir,
-      minAcceptTicketWorkSeq,
+      freeze,
       isAccepting: () => accepting,
       events,
     });
@@ -191,7 +218,7 @@ export function createHub(options: CreateHubOptions): HubInstance {
       launcher: options.launcher,
       jobs,
       events,
-      minAcceptTicketWorkSeq,
+      freeze,
       isAccepting: () => accepting,
       onChainCorruption,
     };
@@ -201,8 +228,9 @@ export function createHub(options: CreateHubOptions): HubInstance {
       config,
       now,
       git: options.git,
+      launcher: options.launcher,
       jobs,
-      minAcceptTicketWorkSeq,
+      freeze,
       isAccepting: () => accepting,
       onChainCorruption,
     });
@@ -246,6 +274,7 @@ export function createHub(options: CreateHubOptions): HubInstance {
       stamps,
       ctx,
       minAcceptTicketWorkSeq,
+      freeze,
       isAccepting: () => accepting,
       stopAccepting: () => {
         accepting = false;

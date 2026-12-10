@@ -50,6 +50,7 @@ import { type AuthenticatedCaller, evaluateLaunchValidity, type LaunchCaller } f
 import { projectBoardThreadOrQueue, projectBoardTickets } from './board.ts';
 import { appendApprovalRecord, ChainCorruptionError, computeIdempotencyDigest } from './chain.ts';
 import type { HubEvents } from './events.ts';
+import { type FreezeInfo, isTicketFrozen } from './freeze.ts';
 import type { JobCoordinator, LaunchReservation } from './jobs.ts';
 import {
   beginIdempotency,
@@ -77,7 +78,7 @@ export interface OperationContext {
   launcher: LauncherPort;
   jobs: JobCoordinator;
   events: HubEvents;
-  minAcceptTicketWorkSeq: number;
+  freeze: FreezeInfo;
   isAccepting: () => boolean;
   onChainCorruption: (err: ChainCorruptionError) => void;
 }
@@ -400,8 +401,7 @@ function checkTicketAcceptable(ctx: OperationContext, ticket: TicketRow): Envelo
   if (!ctx.isAccepting()) {
     return makeRejectedEnvelope('not_accepting', 'hub_not_accepting', 'ハブは現在受付を停止しています');
   }
-  const isTerminal = ticket.state === 'done' || ticket.state === 'cancelled';
-  if (!isTerminal && ticket.work_seq <= ctx.minAcceptTicketWorkSeq) {
+  if (isTicketFrozen(ctx.db, ticket, ctx.freeze)) {
     return makeRejectedEnvelope(
       'not_accepting',
       'existing_ticket_frozen',

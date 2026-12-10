@@ -1,28 +1,40 @@
 import type { DatabaseSync } from 'node:sqlite';
+import type { z } from 'zod';
 import type { Commit, HubConfig, IsoTime, WorkNo } from '../contracts/common.ts';
+import { type Phase, phaseLabel, stateLabel } from '../contracts/domain.ts';
 import { type Envelope, makeEnvelope } from '../contracts/envelope.ts';
 import {
   ApprovalRequestRow,
+  CloneRow,
   OpenQuestionOptionsJson,
   OpenQuestionRow,
   ProjectRow,
   TicketRow,
 } from '../contracts/ledger-schema.ts';
-import type { HubGitPort, StampService } from '../contracts/ports.ts';
+import type { HubGitPort, LauncherPort, StampService } from '../contracts/ports.ts';
 import type { RejectCategory } from '../contracts/rejection.ts';
 import {
   BoardOutput,
   BoardQuery,
+  CancelStampInput,
+  CancelStampOutput,
+  type CloneDirtyView,
   DesignApprovalInput,
   DesignApprovalOutput,
+  PauseStampInput,
+  PauseStampOutput,
   PendingStampsOutput,
+  ResumeStampInput,
+  ResumeStampOutput,
+  StampCheckOutput,
   TicketDetailOutput,
   TicketListOutput,
   TicketListQuery,
 } from '../contracts/ui-api.ts';
 import { projectPendingStamps, projectUiBoard, projectUiTicketDetail, projectUiTicketList } from './board.ts';
 import { appendApprovalRecord, ChainCorruptionError, computeIdempotencyDigest } from './chain.ts';
-import type { JobCoordinator } from './jobs.ts';
+import { type FreezeInfo, isTicketFrozen } from './freeze.ts';
+import type { JobCoordinator, LaunchReservation } from './jobs.ts';
 import {
   beginIdempotency,
   finishIdempotency,
@@ -33,6 +45,7 @@ import {
 import { makeRejectedEnvelope } from './operations.ts';
 import { getLatestRosterWithSlots, reevaluateRosterIndependence } from './roster.ts';
 import { applyTransition, insertPost } from './state-machine.ts';
+import { PHASE_STATES, slotDeliveredInCurrentTurn, slotMaxGeneration } from './wake.ts';
 
 export interface StampServiceDeps {
   db: DatabaseSync;
@@ -40,9 +53,19 @@ export interface StampServiceDeps {
   now: () => IsoTime;
   git: HubGitPort;
   jobs: JobCoordinator;
-  minAcceptTicketWorkSeq: number;
+  freeze: FreezeInfo;
+  launcher: LauncherPort;
   isAccepting: () => boolean;
   onChainCorruption: (err: ChainCorruptionError) => void;
+}
+
+// 判子の拒否の条件（区分、条件名、メッセージ）。detail は操作記録に残す補足
+interface StampRejection {
+  category: RejectCategory;
+  condition: string;
+  message: string;
+  extra?: Parameters<typeof makeRejectedEnvelope>[3];
+  detail?: Record<string, unknown>;
 }
 
 export class HubStampService implements StampService {
@@ -103,7 +126,7 @@ export class HubStampService implements StampService {
         return rej;
       }
       const ticket = TicketRow.parse(raw);
-      const proj = projectUiTicketDetail(this.deps.db, ticket);
+      const proj = projectUiTicketDetail(this.deps.db, ticket, isTicketFrozen(this.deps.db, ticket, this.deps.freeze));
       recordOperationLog(this.deps.db, {
         at: this.deps.now(),
         callerKind: 'ui',
@@ -260,7 +283,7 @@ export class HubStampService implements StampService {
       if (!this.deps.isAccepting()) {
         return finishReject('not_accepting', 'hub_not_accepting', 'ハブは現在受付を停止しています');
       }
-      if (ticket.work_seq <= this.deps.minAcceptTicketWorkSeq) {
+      if (isTicketFrozen(this.deps.db, ticket, this.deps.freeze)) {
         return finishReject(
           'not_accepting',
           'existing_ticket_frozen',
@@ -425,7 +448,7 @@ export class HubStampService implements StampService {
           if (!this.deps.isAccepting()) {
             return finishTxReject('not_accepting', 'hub_not_accepting', 'ハブは現在受付を停止しています');
           }
-          if (currentTicket.work_seq <= this.deps.minAcceptTicketWorkSeq) {
+          if (isTicketFrozen(this.deps.db, currentTicket, this.deps.freeze)) {
             return finishTxReject(
               'not_accepting',
               'existing_ticket_frozen',
@@ -795,5 +818,870 @@ export class HubStampService implements StampService {
     } finally {
       this.deps.jobs.releaseTicketLock(ticket.id);
     }
+  }
+
+  // ---- 一時停止・再開・取消しの判子（Issue 28） ----
+
+  // 作業クローンの追跡済みファイルの未コミット差分を、枠ごとに起動係へ問い合わせる（トランザクションの外で呼ぶ）
+  private async collectCloneViews(ticketId: number): Promise<CloneDirtyView[]> {
+    const latest = getLatestRosterWithSlots(this.deps.db, ticketId);
+    if (latest === null) return [];
+    const views: CloneDirtyView[] = [];
+    for (const slot of latest.slots) {
+      const raw = this.deps.db.prepare('SELECT * FROM clones WHERE slot_id = ? AND discarded_at IS NULL').get(slot.id);
+      if (raw === undefined) {
+        views.push({ phase: slot.phase, dirty: null });
+        continue;
+      }
+      const clone = CloneRow.parse(raw);
+      let dirty: boolean | null = null;
+      try {
+        const res = await this.deps.launcher.cloneStatus({ clone_path: clone.path });
+        dirty = res.ok ? res.result.dirty_tracked : null;
+      } catch {
+        dirty = null;
+      }
+      views.push({ phase: slot.phase, dirty });
+    }
+    return views;
+  }
+
+  // ハブの起動のときに閉じられた起動記録（2.7.3 の (a) 操作記録、(b) 前の版が閉じた形）の id
+  private bootClosedLaunchIds(ticketId: number): number[] {
+    const byLog = this.deps.db
+      .prepare(
+        `SELECT l.id AS id FROM launches l
+         JOIN operation_log o ON o.target = 'launch:' || l.id AND o.operation = 'boot_close_launch'
+         WHERE l.ticket_id = ?`,
+      )
+      .all(ticketId) as Array<{ id: number }>;
+    const byShape = this.deps.db
+      .prepare(
+        `SELECT id FROM launches
+         WHERE ticket_id = ? AND revoke_reason = 'hub_restart' AND end_reason = 'killed' AND ended_at = revoked_at`,
+      )
+      .all(ticketId) as Array<{ id: number }>;
+    return [...new Set([...byLog, ...byShape].map((r) => r.id))].sort((a, b) => a - b);
+  }
+
+  // 再開の判子の拒否の条件のうち、今当たるものを順4〜13 の順に返す（順5 は shownSeq があるときだけ見る）
+  private resumeConditions(ticket: TicketRow, shownSeq: number | null): StampRejection[] {
+    const out: StampRejection[] = [];
+    const { db, jobs } = this.deps;
+    const stale: StampRejection = {
+      category: 'state_mismatch',
+      condition: 'shown_target_stale',
+      message: '画面に出した遷移の通番が最新と一致しません',
+      extra: { current_state: ticket.state },
+    };
+    if (ticket.state !== 'paused') {
+      if (isTicketFrozen(db, ticket, this.deps.freeze)) {
+        out.push({
+          category: 'not_accepting',
+          condition: 'existing_ticket_frozen',
+          message: '再起動前から存在するチケットで、一時停止中ではないため再開できません',
+        });
+      } else {
+        out.push({
+          category: 'state_mismatch',
+          condition: 'state_not_paused',
+          message: '一時停止の状態ではありません',
+          extra: { current_state: ticket.state },
+        });
+      }
+      if (shownSeq !== null && shownSeq !== ticket.last_transition_seq) {
+        out.push(stale);
+      }
+      return out;
+    }
+    if (shownSeq !== null && shownSeq !== ticket.last_transition_seq) {
+      out.push(stale);
+    }
+    if (ticket.paused_from_state === null) {
+      out.push({
+        category: 'precondition',
+        condition: 'paused_from_missing',
+        message: '停止前の状態が記録されていません',
+      });
+    }
+    const reasons = JSON.parse(ticket.pause_reasons_json) as string[];
+    if (reasons.some((r) => r !== 'cli_failure' && r !== 'supervisor')) {
+      out.push({
+        category: 'precondition',
+        condition: 'pause_reason_unresolved',
+        message: `停止の理由が解消されていません（${reasons.join('、')}）`,
+        detail: { reasons },
+      });
+    }
+    if (jobs.isStopping(ticket.id)) {
+      out.push({
+        category: 'precondition',
+        condition: 'stop_in_progress',
+        message: 'チケットの起動を止める処理が続いています',
+      });
+    }
+    if (
+      db.prepare('SELECT 1 FROM launches WHERE ticket_id = ? AND ended_at IS NULL LIMIT 1').get(ticket.id) !== undefined
+    ) {
+      out.push({
+        category: 'precondition',
+        condition: 'launch_still_running',
+        message: '終了していない起動があります',
+      });
+    }
+    const slotIds = db
+      .prepare('SELECT rs.id AS id FROM roster_slots rs JOIN rosters r ON r.id = rs.roster_id WHERE r.ticket_id = ?')
+      .all(ticket.id) as Array<{ id: number }>;
+    if (slotIds.some((s) => jobs.isSlotBlocked(s.id))) {
+      out.push({
+        category: 'precondition',
+        condition: 'slot_end_unconfirmed',
+        message: 'プロセスの終了を確かめられていない枠があります',
+      });
+    }
+    if (this.bootClosedLaunchIds(ticket.id).length > 0) {
+      out.push({
+        category: 'precondition',
+        condition: 'end_unconfirmed_before_restart',
+        message: 'ハブの再起動のときに終了を確かめられなかった起動があります。取消しだけができます',
+      });
+    }
+    if (jobs.hasBranchUpdateUnfinished(ticket.id)) {
+      out.push({
+        category: 'precondition',
+        condition: 'branch_update_unfinished',
+        message: '作業ブランチの更新が終わっていません',
+      });
+    }
+    if (ticket.paused_from_state === 'accepting') {
+      const latestBuild = db
+        .prepare(
+          "SELECT delivery_commit FROM deliveries WHERE ticket_id = ? AND kind = 'deliverable' AND phase = 'build' ORDER BY id DESC LIMIT 1",
+        )
+        .get(ticket.id) as { delivery_commit: string | null } | undefined;
+      const target = latestBuild?.delivery_commit ?? null;
+      const finished =
+        target !== null &&
+        db
+          .prepare(
+            'SELECT 1 FROM check_runs WHERE ticket_id = ? AND target_commit = ? AND ended_at IS NOT NULL AND all_required_ok IS NOT NULL LIMIT 1',
+          )
+          .get(ticket.id, target) !== undefined;
+      const unfinished =
+        db.prepare('SELECT 1 FROM check_runs WHERE ticket_id = ? AND ended_at IS NULL LIMIT 1').get(ticket.id) !==
+        undefined;
+      if (!finished || unfinished) {
+        out.push({ category: 'precondition', condition: 'checks_unfinished', message: '検査が終わっていません' });
+      }
+    }
+    return out;
+  }
+
+  async getStampCheck(workNo: WorkNo): Promise<Envelope<StampCheckOutput>> {
+    const rejectOnce = (category: RejectCategory, condition: string, message: string) => {
+      this.logStampOutcome('ui_stamp_check', workNo, 'rejected', category, { condition });
+      return makeEnvelope(StampCheckOutput).parse(makeRejectedEnvelope(category, condition, message));
+    };
+    if (!verifyWorkNo(workNo)) {
+      return rejectOnce('invalid_input', 'invalid_work_no', '作業番号の検査数字が正しくありません');
+    }
+    const raw = this.deps.db.prepare('SELECT * FROM tickets WHERE work_no = ?').get(workNo);
+    if (raw === undefined) {
+      return rejectOnce('precondition', 'ticket_not_found', `チケット ${workNo} が見つかりません`);
+    }
+    const first = TicketRow.parse(raw);
+    const clones = await this.collectCloneViews(first.id);
+    const env = withImmediateTransaction(this.deps.db, () => {
+      const ticket = TicketRow.parse(this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(first.id));
+      const out: StampCheckOutput = {
+        state: ticket.state,
+        last_transition_seq: ticket.last_transition_seq,
+        paused_from_state: ticket.state === 'paused' ? ticket.paused_from_state : null,
+        pause_reasons:
+          ticket.state === 'paused' ? (JSON.parse(ticket.pause_reasons_json) as StampCheckOutput['pause_reasons']) : [],
+        frozen: isTicketFrozen(this.deps.db, ticket, this.deps.freeze),
+        clones,
+        resume_blockers: this.resumeConditions(ticket, null).map((c) => c.condition),
+      };
+      recordOperationLog(this.deps.db, {
+        at: this.deps.now(),
+        callerKind: 'ui',
+        callerRef: 'supervisor',
+        operation: 'ui_stamp_check',
+        target: workNo,
+        result: 'unchanged',
+        rejectCategory: null,
+        detail: null,
+      });
+      return { outcome: 'unchanged' as const, hub: out, external: [] };
+    });
+    return makeEnvelope(StampCheckOutput).parse(env);
+  }
+
+  // 3つの判子に共通の処理の骨組み（2.2 の段A〜D）
+  private async runStamp<O>(spec: {
+    operation: 'stamp_pause' | 'stamp_resume' | 'stamp_cancel';
+    schema: z.ZodTypeAny;
+    idemKey: string;
+    workNo: WorkNo;
+    digest: string;
+    // 拒否の条件（上から順に見て、最初に当たったもの。段Aと段Cで同じものを使う）
+    checkReject: (ticket: TicketRow) => StampRejection | null;
+    needClones: boolean;
+    commit: (c: { ticket: TicketRow; at: IsoTime; checked: CloneDirtyView[] | null }) => {
+      out: O;
+      approvalRecordSeq: number;
+      after: () => void;
+    };
+  }): Promise<Envelope<O>> {
+    const { db } = this.deps;
+    const op = spec.operation;
+    const at = this.deps.now();
+    const parseOut = (env: unknown) => makeEnvelope(spec.schema).parse(env) as Envelope<O>;
+
+    const finishReject = (rej: StampRejection, when: IsoTime): Envelope<O> => {
+      const env = makeRejectedEnvelope<O>(rej.category, rej.condition, rej.message, rej.extra);
+      const status = rej.category === 'transient' || rej.category === 'not_accepting' ? 'retryable' : 'rejected';
+      finishIdempotency(db, {
+        callerKind: 'ui',
+        callerRef: 'supervisor',
+        idemKey: spec.idemKey,
+        status,
+        responseJson: JSON.stringify(env),
+        now: when,
+      });
+      recordOperationLog(db, {
+        at: when,
+        callerKind: 'ui',
+        callerRef: 'supervisor',
+        operation: op,
+        target: spec.workNo,
+        result: 'rejected',
+        rejectCategory: rej.category,
+        detail: { condition: rej.condition, ...(rej.detail ?? {}) },
+      });
+      return env;
+    };
+
+    // 段A
+    const pre = withImmediateTransaction(db, () => {
+      const idem = beginIdempotency(db, {
+        callerKind: 'ui',
+        callerRef: 'supervisor',
+        idemKey: spec.idemKey,
+        operation: op,
+        contentDigest: spec.digest,
+        now: at,
+      });
+      if (idem.kind !== 'acquired') return idem;
+      if (!verifyWorkNo(spec.workNo)) {
+        return {
+          kind: 'done' as const,
+          env: finishReject(
+            {
+              category: 'invalid_input',
+              condition: 'invalid_work_no',
+              message: '作業番号の検査数字が正しくありません',
+            },
+            at,
+          ),
+        };
+      }
+      const raw = db.prepare('SELECT * FROM tickets WHERE work_no = ?').get(spec.workNo);
+      if (raw === undefined) {
+        return {
+          kind: 'done' as const,
+          env: finishReject(
+            {
+              category: 'precondition',
+              condition: 'ticket_not_found',
+              message: `チケット ${spec.workNo} が見つかりません`,
+            },
+            at,
+          ),
+        };
+      }
+      const ticket = TicketRow.parse(raw);
+      const rej = spec.checkReject(ticket);
+      if (rej !== null) {
+        return { kind: 'done' as const, env: finishReject(rej, at) };
+      }
+      return { kind: 'proceed' as const, ticket };
+    });
+
+    if (pre.kind === 'conflict') {
+      this.logStampOutcome(op, spec.workNo, 'rejected', 'idempotency_conflict', { condition: 'idempotency_conflict' });
+      return parseOut(
+        makeRejectedEnvelope<O>('idempotency_conflict', 'idempotency_conflict', '冪等キーが衝突しています'),
+      );
+    }
+    if (pre.kind === 'in_progress') {
+      this.logStampOutcome(op, spec.workNo, 'in_progress', null, null);
+      return parseOut({ outcome: 'in_progress', external: [] });
+    }
+    if (pre.kind === 'cached') {
+      // 控えの応答を返すだけで、プロセスの停止も起動の予約も始めない（2.2 の段A）
+      const cachedEnv = JSON.parse(pre.responseJson) as Envelope<O>;
+      this.logStampOutcome(
+        op,
+        spec.workNo,
+        cachedEnv.outcome === 'rejected' ? 'rejected' : cachedEnv.outcome,
+        cachedEnv.outcome === 'rejected' ? cachedEnv.rejection.category : null,
+        { cached: true },
+      );
+      return parseOut(cachedEnv);
+    }
+    if (pre.kind === 'done') {
+      return parseOut(pre.env);
+    }
+
+    // 段B
+    const checked = spec.needClones ? await this.collectCloneViews(pre.ticket.id) : null;
+
+    // 段C
+    const ticketId = pre.ticket.id;
+    let result: { env: Envelope<O>; after: (() => void) | null };
+    try {
+      const commitAt = this.deps.now();
+      result = withImmediateTransaction(db, () => {
+        const current = TicketRow.parse(db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId));
+        const rej = spec.checkReject(current);
+        if (rej !== null) {
+          return { env: finishReject(rej, commitAt), after: null };
+        }
+        const done = spec.commit({ ticket: current, at: commitAt, checked });
+        const okEnv: Envelope<O> = { outcome: 'accepted', hub: done.out, external: [] };
+        finishIdempotency(db, {
+          callerKind: 'ui',
+          callerRef: 'supervisor',
+          idemKey: spec.idemKey,
+          status: 'accepted',
+          responseJson: JSON.stringify(okEnv),
+          now: commitAt,
+        });
+        recordOperationLog(db, {
+          at: commitAt,
+          callerKind: 'ui',
+          callerRef: 'supervisor',
+          operation: op,
+          target: current.work_no,
+          result: 'accepted',
+          rejectCategory: null,
+          detail: { approval_record_seq: done.approvalRecordSeq },
+        });
+        return { env: okEnv, after: done.after };
+      });
+    } catch (err) {
+      const chainErr = err instanceof ChainCorruptionError ? err : null;
+      if (chainErr !== null) {
+        this.deps.onChainCorruption(chainErr);
+      }
+      const rejEnv =
+        chainErr !== null
+          ? makeRejectedEnvelope<O>('not_accepting', chainErr.condition, chainErr.message)
+          : makeRejectedEnvelope<O>(
+              'transient',
+              'unexpected_error',
+              '判子の確定処理中に予期しないエラーが発生しました',
+            );
+      const logAt = this.deps.now();
+      try {
+        withImmediateTransaction(db, () => {
+          finishIdempotency(db, {
+            callerKind: 'ui',
+            callerRef: 'supervisor',
+            idemKey: spec.idemKey,
+            status: 'retryable',
+            responseJson: JSON.stringify(rejEnv),
+            now: logAt,
+          });
+          recordOperationLog(db, {
+            at: logAt,
+            callerKind: 'ui',
+            callerRef: 'supervisor',
+            operation: op,
+            target: spec.workNo,
+            result: 'rejected',
+            rejectCategory: chainErr !== null ? 'not_accepting' : 'transient',
+            detail: { condition: chainErr !== null ? chainErr.condition : 'unexpected_error' },
+          });
+        });
+      } catch {
+        // 2次失敗は元応答を返す
+      }
+      return parseOut(rejEnv);
+    }
+
+    // 段D：新しく確定したときだけ、await を挟まずに停止の処理中の印・予約を始める
+    if (result.after !== null) {
+      result.after();
+    }
+    return parseOut(result.env);
+  }
+
+  private logStampOutcome(
+    operation: string,
+    workNo: string | null,
+    result: 'rejected' | 'accepted' | 'unchanged' | 'in_progress',
+    category: RejectCategory | null,
+    detail: Record<string, unknown> | null,
+  ): void {
+    withImmediateTransaction(this.deps.db, () => {
+      recordOperationLog(this.deps.db, {
+        at: this.deps.now(),
+        callerKind: 'ui',
+        callerRef: 'supervisor',
+        operation,
+        target: workNo,
+        result,
+        rejectCategory: category,
+        detail,
+      });
+    });
+  }
+
+  // 入力の形・セッションの検査（段Aの前。冪等の記録は作らず、操作記録だけ残す）
+  private earlyReject<O>(
+    schema: z.ZodTypeAny,
+    operation: string,
+    workNo: string | null,
+    category: RejectCategory,
+    condition: string,
+    message: string,
+  ): Envelope<O> {
+    this.logStampOutcome(operation, workNo, 'rejected', category, { condition });
+    return makeEnvelope(schema).parse(makeRejectedEnvelope<O>(category, condition, message)) as Envelope<O>;
+  }
+
+  private workNoOf(input: unknown): string | null {
+    if (typeof input === 'object' && input !== null && 'work_no' in input) {
+      const w = (input as { work_no: unknown }).work_no;
+      return typeof w === 'string' ? w : null;
+    }
+    return null;
+  }
+
+  private stopLaunchIds(ticketId: number): number[] {
+    return (
+      this.deps.db
+        .prepare('SELECT id FROM launches WHERE ticket_id = ? AND ended_at IS NULL ORDER BY id ASC')
+        .all(ticketId) as Array<{ id: number }>
+    ).map((r) => r.id);
+  }
+
+  // 監督の指令で止める起動記録を失効させ、起動の予約（wake_requests）を取り消す（一時停止・取消しの共通。2.2 の4・5）
+  private revokeLaunchesAndWakes(ticketId: number, at: IsoTime): void {
+    this.deps.db
+      .prepare(
+        "UPDATE launches SET revoked_at = ?, revoke_reason = 'killed' WHERE ticket_id = ? AND revoked_at IS NULL AND ended_at IS NULL",
+      )
+      .run(at, ticketId);
+    this.deps.db
+      .prepare(
+        `UPDATE wake_requests SET status = 'superseded', closed_at = ?, close_reason = 'ticket_not_workable'
+         WHERE ticket_id = ? AND status IN ('pending','reserved')`,
+      )
+      .run(at, ticketId);
+  }
+
+  private dirtyWords(views: readonly CloneDirtyView[]): string {
+    if (views.length === 0) return '作業クローンなし';
+    return views
+      .map((v) => `${phaseLabel[v.phase]}の枠：${v.dirty === true ? 'あり' : v.dirty === false ? 'なし' : '不明'}`)
+      .join('、');
+  }
+
+  private launchIdsWords(ids: readonly number[]): string {
+    return ids.length === 0 ? 'なし' : ids.map((i) => `#${i}`).join('、');
+  }
+
+  async submitPause(input: PauseStampInput, session: { session_ref: string }): Promise<Envelope<PauseStampOutput>> {
+    const op = 'stamp_pause';
+    if (session.session_ref.trim().length === 0) {
+      return this.earlyReject(
+        PauseStampOutput,
+        op,
+        this.workNoOf(input),
+        'unauthenticated',
+        'missing_session_ref',
+        '監督セッションが指定されていません',
+      );
+    }
+    const parsedRes = PauseStampInput.safeParse(input);
+    if (!parsedRes.success || parsedRes.data.reason.trim().length === 0) {
+      return this.earlyReject(
+        PauseStampOutput,
+        op,
+        this.workNoOf(input),
+        'invalid_input',
+        'invalid_pause_input',
+        '一時停止の入力形式が不正です（理由は必須です）',
+      );
+    }
+    const parsed = parsedRes.data;
+    const { idempotency_key: idemKey, ...inputWithoutKey } = parsed;
+    const { shown_target: shown, reason } = parsed;
+    const device = `ui-session:${session.session_ref}`;
+
+    return this.runStamp<PauseStampOutput>({
+      operation: op,
+      schema: PauseStampOutput,
+      idemKey,
+      workNo: parsed.work_no,
+      digest: computeIdempotencyDigest(op, inputWithoutKey),
+      needClones: false,
+      checkReject: (ticket) => {
+        if (!this.deps.isAccepting()) {
+          return {
+            category: 'not_accepting',
+            condition: 'hub_not_accepting',
+            message: 'ハブは現在受付を停止しています',
+          };
+        }
+        if (isTicketFrozen(this.deps.db, ticket, this.deps.freeze)) {
+          return {
+            category: 'not_accepting',
+            condition: 'existing_ticket_frozen',
+            message: '再起動前から存在するチケットは、一時停止できません',
+          };
+        }
+        if (ticket.state === 'done' || ticket.state === 'cancelled') {
+          return {
+            category: 'state_mismatch',
+            condition: 'ticket_terminal',
+            message: 'チケットはすでに終端です',
+            extra: { current_state: ticket.state },
+          };
+        }
+        if (ticket.state === 'paused') {
+          return {
+            category: 'state_mismatch',
+            condition: 'already_paused',
+            message: 'すでに一時停止しています',
+            extra: { current_state: ticket.state },
+          };
+        }
+        if (shown.state !== ticket.state || shown.last_transition_seq !== ticket.last_transition_seq) {
+          return {
+            category: 'state_mismatch',
+            condition: 'shown_target_stale',
+            message: '画面に出した状態・遷移の通番が最新と一致しません',
+            extra: { current_state: ticket.state },
+          };
+        }
+        return null;
+      },
+      commit: ({ ticket, at }) => {
+        const { db } = this.deps;
+        const stopIds = this.stopLaunchIds(ticket.id);
+        const rec = appendApprovalRecord(db, {
+          ticketId: ticket.id,
+          projectId: ticket.project_id,
+          kind: 'pause_command',
+          input: { work_no: parsed.work_no, reason },
+          shownTarget: shown,
+          device,
+          at,
+        });
+        insertPost(db, {
+          ticketId: ticket.id,
+          kind: 'command',
+          authorKind: 'supervisor',
+          authorRef: 'supervisor',
+          to: ['orchestrator'],
+          summary: `一時停止：${reason}`,
+          refs: [],
+          at,
+        });
+        applyTransition(db, {
+          ticketId: ticket.id,
+          transitionNo: 20,
+          operation: 'stamp_pause',
+          actor: 'supervisor',
+          toState: 'paused',
+          actorKind: 'supervisor',
+          actorRef: 'supervisor',
+          evidenceKind: 'approval_record',
+          evidenceRef: String(rec.seq),
+          at,
+          pauseReasons: ['supervisor'],
+        });
+        this.revokeLaunchesAndWakes(ticket.id, at);
+        insertPost(db, {
+          ticketId: ticket.id,
+          kind: 'notice',
+          authorKind: 'hub',
+          authorRef: 'hub',
+          to: ['orchestrator', 'supervisor'],
+          summary: `作業番号 ${ticket.work_no}：監督の指令で一時停止しました（理由：supervisor）。止める起動：${this.launchIdsWords(stopIds)}`,
+          refs: [],
+          at,
+        });
+        return {
+          out: { state: 'paused', transition_no: 20, approval_record_seq: rec.seq, stopping_launch_ids: stopIds },
+          approvalRecordSeq: rec.seq,
+          after: () => this.deps.jobs.stopTicketLaunches(ticket.id),
+        };
+      },
+    });
+  }
+
+  async submitCancel(input: CancelStampInput, session: { session_ref: string }): Promise<Envelope<CancelStampOutput>> {
+    const op = 'stamp_cancel';
+    if (session.session_ref.trim().length === 0) {
+      return this.earlyReject(
+        CancelStampOutput,
+        op,
+        this.workNoOf(input),
+        'unauthenticated',
+        'missing_session_ref',
+        '監督セッションが指定されていません',
+      );
+    }
+    const parsedRes = CancelStampInput.safeParse(input);
+    if (!parsedRes.success || parsedRes.data.reason.trim().length === 0) {
+      return this.earlyReject(
+        CancelStampOutput,
+        op,
+        this.workNoOf(input),
+        'invalid_input',
+        'invalid_cancel_input',
+        '取消しの入力形式が不正です（理由は必須です）',
+      );
+    }
+    const parsed = parsedRes.data;
+    const { idempotency_key: idemKey, ...inputWithoutKey } = parsed;
+    const { shown_target: shown, reason, shown_clones: shownClones } = parsed;
+    const device = `ui-session:${session.session_ref}`;
+
+    return this.runStamp<CancelStampOutput>({
+      operation: op,
+      schema: CancelStampOutput,
+      idemKey,
+      workNo: parsed.work_no,
+      digest: computeIdempotencyDigest(op, inputWithoutKey),
+      needClones: true,
+      // 凍結の判定は当てない（2.7.2）。一時停止中も拒否しない
+      checkReject: (ticket) => {
+        if (!this.deps.isAccepting()) {
+          return {
+            category: 'not_accepting',
+            condition: 'hub_not_accepting',
+            message: 'ハブは現在受付を停止しています',
+          };
+        }
+        if (ticket.state === 'done' || ticket.state === 'cancelled') {
+          return {
+            category: 'state_mismatch',
+            condition: 'ticket_terminal',
+            message: 'チケットはすでに終端です',
+            extra: { current_state: ticket.state },
+          };
+        }
+        if (shown.state !== ticket.state || shown.last_transition_seq !== ticket.last_transition_seq) {
+          return {
+            category: 'state_mismatch',
+            condition: 'shown_target_stale',
+            message: '画面に出した状態・遷移の通番が最新と一致しません',
+            extra: { current_state: ticket.state },
+          };
+        }
+        return null;
+      },
+      commit: ({ ticket, at, checked }) => {
+        const { db } = this.deps;
+        const checkedClones = checked ?? [];
+        const stopIds = this.stopLaunchIds(ticket.id);
+        const bootClosed = this.bootClosedLaunchIds(ticket.id);
+        const rec = appendApprovalRecord(db, {
+          ticketId: ticket.id,
+          projectId: ticket.project_id,
+          kind: 'cancel',
+          input: { work_no: parsed.work_no, reason, shown_clones: shownClones, checked_clones: checkedClones },
+          shownTarget: shown,
+          device,
+          at,
+        });
+        insertPost(db, {
+          ticketId: ticket.id,
+          kind: 'command',
+          authorKind: 'supervisor',
+          authorRef: 'supervisor',
+          to: ['orchestrator'],
+          summary: `取消し：${reason}`,
+          refs: [],
+          at,
+        });
+        applyTransition(db, {
+          ticketId: ticket.id,
+          transitionNo: 24,
+          operation: 'stamp_cancel',
+          actor: 'supervisor',
+          toState: 'cancelled',
+          actorKind: 'supervisor',
+          actorRef: 'supervisor',
+          evidenceKind: 'approval_record',
+          evidenceRef: String(rec.seq),
+          at,
+        });
+        this.revokeLaunchesAndWakes(ticket.id, at);
+        const bootNote =
+          bootClosed.length > 0
+            ? `。ハブの再起動の前の起動 ${this.launchIdsWords(bootClosed)} のプロセスは、ハブからは止められません。ハブ機で確かめてください`
+            : '';
+        insertPost(db, {
+          ticketId: ticket.id,
+          kind: 'notice',
+          authorKind: 'hub',
+          authorRef: 'hub',
+          to: ['orchestrator', 'supervisor'],
+          summary: `作業番号 ${ticket.work_no}：監督の指令で取り消しました（理由：${reason.slice(0, 200)}）。止める起動：${this.launchIdsWords(stopIds)}。追跡済みファイルの未コミット差分：${this.dirtyWords(checkedClones)}。作業クローンと作業ブランチは残しています${bootNote}`,
+          refs: [],
+          at,
+        });
+        return {
+          out: { state: 'cancelled', transition_no: 24, approval_record_seq: rec.seq, stopping_launch_ids: stopIds },
+          approvalRecordSeq: rec.seq,
+          after: () => this.deps.jobs.stopTicketLaunches(ticket.id),
+        };
+      },
+    });
+  }
+
+  async submitResume(input: ResumeStampInput, session: { session_ref: string }): Promise<Envelope<ResumeStampOutput>> {
+    const op = 'stamp_resume';
+    if (session.session_ref.trim().length === 0) {
+      return this.earlyReject(
+        ResumeStampOutput,
+        op,
+        this.workNoOf(input),
+        'unauthenticated',
+        'missing_session_ref',
+        '監督セッションが指定されていません',
+      );
+    }
+    const parsedRes = ResumeStampInput.safeParse(input);
+    if (!parsedRes.success) {
+      return this.earlyReject(
+        ResumeStampOutput,
+        op,
+        this.workNoOf(input),
+        'invalid_input',
+        'invalid_resume_input',
+        '再開の入力形式が不正です',
+      );
+    }
+    const parsed = parsedRes.data;
+    const { idempotency_key: idemKey, ...inputWithoutKey } = parsed;
+    const { shown_target: shown, shown_clones: shownClones } = parsed;
+    const device = `ui-session:${session.session_ref}`;
+
+    return this.runStamp<ResumeStampOutput>({
+      operation: op,
+      schema: ResumeStampOutput,
+      idemKey,
+      workNo: parsed.work_no,
+      digest: computeIdempotencyDigest(op, inputWithoutKey),
+      needClones: true,
+      checkReject: (ticket) => {
+        if (!this.deps.isAccepting()) {
+          return {
+            category: 'not_accepting',
+            condition: 'hub_not_accepting',
+            message: 'ハブは現在受付を停止しています',
+          };
+        }
+        return this.resumeConditions(ticket, shown.last_transition_seq)[0] ?? null;
+      },
+      commit: ({ ticket, at, checked }) => {
+        const { db } = this.deps;
+        const checkedClones = checked ?? [];
+        const backTo = ticket.paused_from_state;
+        if (backTo === null) {
+          throw new Error('停止前の状態が記録されていません');
+        }
+        const rec = appendApprovalRecord(db, {
+          ticketId: ticket.id,
+          projectId: ticket.project_id,
+          kind: 'resume_command',
+          input: { work_no: parsed.work_no, shown_clones: shownClones, checked_clones: checkedClones },
+          shownTarget: shown,
+          device,
+          at,
+        });
+        insertPost(db, {
+          ticketId: ticket.id,
+          kind: 'command',
+          authorKind: 'supervisor',
+          authorRef: 'supervisor',
+          to: ['orchestrator'],
+          summary: '再開',
+          refs: [],
+          at,
+        });
+        const tr = applyTransition(db, {
+          ticketId: ticket.id,
+          transitionNo: 22,
+          operation: 'stamp_resume',
+          actor: 'supervisor',
+          toState: backTo,
+          actorKind: 'supervisor',
+          actorRef: 'supervisor',
+          evidenceKind: 'approval_record',
+          evidenceRef: String(rec.seq),
+          at,
+        });
+
+        // 戻った状態の番の枠の起動を予約するか決める（2.4）
+        let reservation: LaunchReservation | null = null;
+        const phase = (['design', 'build', 'accept'] as Phase[]).find((p) => PHASE_STATES[p].includes(backTo));
+        if (phase !== undefined) {
+          const latest = getLatestRosterWithSlots(db, ticket.id);
+          const slot = latest?.slots.find((s) => s.phase === phase);
+          if (
+            latest !== null &&
+            slot !== undefined &&
+            !slotDeliveredInCurrentTurn(db, { ...ticket, state: backTo }, slot)
+          ) {
+            reservation = {
+              ticketId: ticket.id,
+              workNo: ticket.work_no,
+              phase,
+              rosterVersion: latest.roster.version,
+              slotId: slot.id,
+              expectedMaxGen: slotMaxGeneration(db, slot.id),
+              triggerSeq: tr.seq,
+              purpose: 'work',
+            };
+          }
+        }
+
+        insertPost(db, {
+          ticketId: ticket.id,
+          kind: 'notice',
+          authorKind: 'hub',
+          authorRef: 'hub',
+          to: ['orchestrator', 'supervisor'],
+          summary: `作業番号 ${ticket.work_no}：監督の指令で再開しました。戻った状態：${stateLabel[backTo]}。追跡済みファイルの未コミット差分：${this.dirtyWords(checkedClones)}。起動の予約：${reservation !== null ? 'あり' : 'なし'}。未コミット差分は新しい起動へ引き継がれません。前の作業クローンは残っています`,
+          refs: [],
+          at,
+        });
+        const toSchedule = reservation;
+        return {
+          out: {
+            state: backTo,
+            transition_no: 22,
+            approval_record_seq: rec.seq,
+            launch_scheduled: toSchedule !== null,
+          },
+          approvalRecordSeq: rec.seq,
+          after: () => {
+            if (toSchedule !== null) {
+              this.deps.jobs.scheduleLaunch(toSchedule);
+            }
+          },
+        };
+      },
+    });
   }
 }

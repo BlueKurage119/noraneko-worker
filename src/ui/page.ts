@@ -886,6 +886,141 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
         }
       }
     }
+
+    const lifecycleHost = makeEl('div', 'card');
+    el.ticketDetailBody.appendChild(lifecycleHost);
+    void renderLifecycleControls(detail, lifecycleHost);
+  }
+
+  // 一時停止・再開・取消しの操作（Issue 28）。入力中の理由は、再描画しても残す
+  const lifecycleDraft = { pause: '', cancel: '' };
+  const LIFECYCLE_REASON_LABEL = {
+    cli_failure: 'CLI障害（再開の判子で解消扱い）',
+    supervisor: '監督の指令（再開の判子で解消扱い）',
+  };
+
+  function dirtyLabel(v) {
+    return v === true ? 'あり' : v === false ? 'なし' : '不明';
+  }
+
+  async function renderLifecycleControls(detail, host) {
+    const workNo = detail.ticket.work_no;
+    const res = await apiRequest('/api/tickets/' + encodeURIComponent(workNo) + '/stamp-check', { method: 'GET' });
+    if (res.unauthorized || !res.data || !res.data.hub) {
+      host.appendChild(makeEl('div', 'meta', '一時停止・再開・取消しの確かめを取得できませんでした。'));
+      return;
+    }
+    if (state.selectedTicketWorkNo !== workNo) {
+      return;
+    }
+    const check = res.data.hub;
+    const terminal = check.state === 'done' || check.state === 'cancelled';
+    const resultBox = makeEl('div', 'meta');
+
+    async function send(path, payload, label) {
+      resultBox.textContent = '';
+      try {
+        const r = await apiRequest(path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify(payload),
+        });
+        if (r.unauthorized) return;
+        if (r.status === 200 && r.data && r.data.hub) {
+          resultBox.textContent = '[' + label + '] 判子が成立しました: 状態=' + r.data.hub.state + ' / 承認記録番号=' + r.data.hub.approval_record_seq;
+          lifecycleDraft.pause = '';
+          lifecycleDraft.cancel = '';
+          await loadTicketDetailAndBoard(workNo);
+          await pollAll();
+          return;
+        }
+        if (r.data && r.data.rejection) {
+          resultBox.textContent = '[' + label + '] 拒否 (' + r.data.rejection.category + '/' + r.data.rejection.condition + '): ' + r.data.rejection.message;
+          return;
+        }
+        resultBox.textContent = '[' + label + '] 応答の形式が不明です。';
+      } catch {
+        resultBox.textContent = '[' + label + '] 通信エラーが発生しました。';
+      }
+    }
+
+    function clonesText() {
+      if (!check.clones || check.clones.length === 0) return '作業クローンなし';
+      return check.clones.map((c) => c.phase + '：' + dirtyLabel(c.dirty)).join(' / ');
+    }
+
+    host.appendChild(makeEl('h3', null, '一時停止・再開・取消し'));
+    if (check.frozen) {
+      host.appendChild(makeEl('div', 'warn-msg', 'ハブの再起動の前のチケット（凍結中）です。'));
+    }
+    host.appendChild(makeEl('div', 'meta', '追跡済みファイルの未コミット差分：' + clonesText()));
+
+    if (check.state === 'paused') {
+      const reasons = check.pause_reasons || [];
+      host.appendChild(makeEl('div', null, '停止前の状態: ' + (check.paused_from_state || '不明')));
+      for (const r of reasons) {
+        host.appendChild(makeEl('div', 'meta', '停止の理由: ' + r + ' — ' + (LIFECYCLE_REASON_LABEL[r] || '未解消')));
+      }
+      const blockers = check.resume_blockers || [];
+      host.appendChild(makeEl('div', 'meta', '再開できない理由: ' + (blockers.length === 0 ? 'なし（再開できる見込み）' : blockers.join(', '))));
+      const resumeBtn = makeEl('button', 'primary', '再開');
+      resumeBtn.type = 'button';
+      resumeBtn.addEventListener('click', () => {
+        if (!window.confirm('作業番号 ' + workNo + ' を再開します。追跡済みファイルの未コミット差分: ' + clonesText() + '。未コミット差分は新しい起動へ引き継がれません。よろしいですか。')) return;
+        void send('/api/stamps/resume', {
+          idempotency_key: crypto.randomUUID(),
+          work_no: workNo,
+          shown_target: { state: 'paused', last_transition_seq: check.last_transition_seq },
+          shown_clones: check.clones || [],
+        }, '再開');
+      });
+      host.appendChild(resumeBtn);
+    } else if (!terminal) {
+      const pauseInput = document.createElement('input');
+      pauseInput.type = 'text';
+      pauseInput.placeholder = '一時停止の理由';
+      pauseInput.value = lifecycleDraft.pause;
+      pauseInput.addEventListener('input', () => { lifecycleDraft.pause = pauseInput.value; });
+      const pauseBtn = makeEl('button', null, '一時停止');
+      pauseBtn.type = 'button';
+      pauseBtn.addEventListener('click', () => {
+        const reason = pauseInput.value.trim();
+        if (reason.length === 0) { resultBox.textContent = '一時停止の理由を入力してください。'; return; }
+        if (!window.confirm('作業番号 ' + workNo + ' を一時停止し、動いている起動を止めます。よろしいですか。')) return;
+        void send('/api/stamps/pause', {
+          idempotency_key: crypto.randomUUID(),
+          work_no: workNo,
+          shown_target: { state: check.state, last_transition_seq: check.last_transition_seq },
+          reason,
+        }, '一時停止');
+      });
+      host.appendChild(pauseInput);
+      host.appendChild(pauseBtn);
+    }
+    if (!terminal) {
+      const cancelInput = document.createElement('input');
+      cancelInput.type = 'text';
+      cancelInput.placeholder = '取消しの理由';
+      cancelInput.value = lifecycleDraft.cancel;
+      cancelInput.addEventListener('input', () => { lifecycleDraft.cancel = cancelInput.value; });
+      const cancelBtn = makeEl('button', 'danger', '取消し');
+      cancelBtn.type = 'button';
+      cancelBtn.addEventListener('click', () => {
+        const reason = cancelInput.value.trim();
+        if (reason.length === 0) { resultBox.textContent = '取消しの理由を入力してください。'; return; }
+        if (!window.confirm('作業番号 ' + workNo + ' を取り消します（元に戻せません）。追跡済みファイルの未コミット差分: ' + clonesText() + '。作業クローンと作業ブランチは残します。よろしいですか。')) return;
+        void send('/api/stamps/cancel', {
+          idempotency_key: crypto.randomUUID(),
+          work_no: workNo,
+          shown_target: { state: check.state, last_transition_seq: check.last_transition_seq },
+          reason,
+          shown_clones: check.clones || [],
+        }, '取消し');
+      });
+      host.appendChild(cancelInput);
+      host.appendChild(cancelBtn);
+    }
+    host.appendChild(resultBox);
   }
 
   function renderBoard(board, externalList) {

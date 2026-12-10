@@ -2251,13 +2251,13 @@ describe('Issue 5 通しの1回目を受けた修正（A-11〜A-13）', () => {
                WHERE t.work_no = ? AND p.kind = 'notice'`,
             )
             .all(post.hub.work_no) as { author_kind: string; to_json: string; summary: string; refs_json: string }[];
-          // 当該チケットの notice を全件数える。起票時の遷移通知（統括宛て）と、クローン失敗の通知（統括・監督宛て）だけ
-          assert.equal(notices.length, 2, `${c.name}: ${JSON.stringify(notices.map((n) => n.summary))}`);
+          // Issue 28 の 2.8：状態遷移による予約のクローン作成の拒否は一時停止（cli_failure）へ移すので、
+          // 遷移の通知と後追いの通知も付く。クローン失敗の通知（統括・監督宛て）は1件だけである
           const creation = notices.filter((n) => n.summary.includes('起票しました（遷移 No.1）'));
           assert.equal(creation.length, 1, c.name);
           assert.deepEqual(JSON.parse(creation[0]?.to_json ?? 'null'), ['orchestrator']);
-          const failureNotices = notices.filter((n) => !creation.includes(n));
-          assert.equal(failureNotices.length, 1, c.name);
+          const failureNotices = notices.filter((n) => n.summary.includes('作業クローンの作成に失敗したため'));
+          assert.equal(failureNotices.length, 1, `${c.name}: ${JSON.stringify(notices.map((n) => n.summary))}`);
           const notice = failureNotices[0];
           assert.ok(notice !== undefined);
           assert.equal(notice.author_kind, 'hub');

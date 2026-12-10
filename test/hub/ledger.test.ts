@@ -78,10 +78,10 @@ describe('台帳・状態機械・冪等性（A-04）', () => {
     assert.equal(verifyWorkNo(w1), true);
   });
 
-  it('A-04: 遷移表の全31行と初回範囲（No.17と、Issue 16 で足した No.20 を含む13行）が設計書 §3.2 と一致する', () => {
+  it('A-04: 遷移表の全31行と初回範囲（No.17と、Issue 16 で足した No.20 と、Issue 28 で足した No.22・24 を含む15行）が設計書 §3.2 と一致する', () => {
     assert.equal(TRANSITION_TABLE.length, 31);
     const firstScopeNos = TRANSITION_TABLE.filter((r) => r.inFirstScope).map((r) => r.no);
-    assert.deepEqual(firstScopeNos, [1, 2, 4, 5, 6, 8, 11, 12, 13, 14, 17, 20, 29]);
+    assert.deepEqual(firstScopeNos, [1, 2, 4, 5, 6, 8, 11, 12, 13, 14, 17, 20, 22, 24, 29]);
 
     const nonTerminal = [
       'opened',
@@ -348,7 +348,7 @@ describe('台帳・状態機械・冪等性（A-04）', () => {
         countsReturn: 'none',
         checksScope: false,
         procs: ['PR-214', 'PR-208'],
-        inFirstScope: false,
+        inFirstScope: true,
       },
       {
         no: 23,
@@ -370,7 +370,7 @@ describe('台帳・状態機械・冪等性（A-04）', () => {
         countsReturn: 'none',
         checksScope: false,
         procs: ['PR-208'],
-        inFirstScope: false,
+        inFirstScope: true,
       },
       {
         no: 25,

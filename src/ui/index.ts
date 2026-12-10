@@ -7,9 +7,12 @@ import type { StampService } from '../contracts/ports.ts';
 import type { RejectCategory } from '../contracts/rejection.ts';
 import {
   BoardQuery,
+  CancelStampInput,
   DesignApprovalInput,
   LoginInput,
   LogoutInput,
+  PauseStampInput,
+  ResumeStampInput,
   rejectCategoryHttpStatus,
   TicketListQuery,
 } from '../contracts/ui-api.ts';
@@ -42,6 +45,10 @@ type MatchedRoute =
   | { readonly kind: 'ticket_detail'; readonly allowedMethods: readonly ['GET']; readonly rawWorkNo: string }
   | { readonly kind: 'pending_stamps'; readonly allowedMethods: readonly ['GET'] }
   | { readonly kind: 'design_approval'; readonly allowedMethods: readonly ['POST'] }
+  | { readonly kind: 'stamp_pause'; readonly allowedMethods: readonly ['POST'] }
+  | { readonly kind: 'stamp_resume'; readonly allowedMethods: readonly ['POST'] }
+  | { readonly kind: 'stamp_cancel'; readonly allowedMethods: readonly ['POST'] }
+  | { readonly kind: 'stamp_check'; readonly allowedMethods: readonly ['GET']; readonly rawWorkNo: string }
   | { readonly kind: 'board'; readonly allowedMethods: readonly ['GET']; readonly rawWorkNo: string };
 
 function getRawHeaderValues(rawHeaders: readonly string[], targetName: string): string[] {
@@ -76,8 +83,24 @@ function matchRoute(pathname: string): MatchedRoute | null {
   if (pathname === '/api/stamps/design-approval') {
     return { kind: 'design_approval', allowedMethods: ['POST'] };
   }
+  if (pathname === '/api/stamps/pause') {
+    return { kind: 'stamp_pause', allowedMethods: ['POST'] };
+  }
+  if (pathname === '/api/stamps/resume') {
+    return { kind: 'stamp_resume', allowedMethods: ['POST'] };
+  }
+  if (pathname === '/api/stamps/cancel') {
+    return { kind: 'stamp_cancel', allowedMethods: ['POST'] };
+  }
   if (pathname.startsWith('/api/tickets/')) {
     const rest = pathname.slice('/api/tickets/'.length);
+    if (rest.endsWith('/stamp-check')) {
+      const rawWorkNo = rest.slice(0, -'/stamp-check'.length);
+      if (rawWorkNo.length > 0 && !rawWorkNo.includes('/')) {
+        return { kind: 'stamp_check', allowedMethods: ['GET'], rawWorkNo };
+      }
+      return null;
+    }
     if (rest.endsWith('/board')) {
       const rawWorkNo = rest.slice(0, -'/board'.length);
       if (rawWorkNo.length > 0 && !rawWorkNo.includes('/')) {
@@ -447,6 +470,44 @@ export async function startStampUi(options: StampUiOptions): Promise<StampUiHand
         return;
       }
 
+      if (route.kind === 'stamp_pause' || route.kind === 'stamp_resume' || route.kind === 'stamp_cancel') {
+        if (authResult === null) {
+          sendRejected(res, 401, 'unauthenticated', 'unauthenticated', 'ログインが必要です');
+          return;
+        }
+        const session = { session_ref: authResult.sessionRef };
+        try {
+          if (route.kind === 'stamp_pause') {
+            const parsed = PauseStampInput.safeParse(bodyResult.data);
+            if (!parsed.success) {
+              sendRejected(res, 400, 'invalid_input', 'invalid_body', '一時停止の入力が不正です');
+              return;
+            }
+            const envelope = await options.stampService.submitPause(parsed.data, session);
+            sendJson(res, envelopeHttpStatus(envelope), envelope);
+          } else if (route.kind === 'stamp_resume') {
+            const parsed = ResumeStampInput.safeParse(bodyResult.data);
+            if (!parsed.success) {
+              sendRejected(res, 400, 'invalid_input', 'invalid_body', '再開の入力が不正です');
+              return;
+            }
+            const envelope = await options.stampService.submitResume(parsed.data, session);
+            sendJson(res, envelopeHttpStatus(envelope), envelope);
+          } else {
+            const parsed = CancelStampInput.safeParse(bodyResult.data);
+            if (!parsed.success) {
+              sendRejected(res, 400, 'invalid_input', 'invalid_body', '取消しの入力が不正です');
+              return;
+            }
+            const envelope = await options.stampService.submitCancel(parsed.data, session);
+            sendJson(res, envelopeHttpStatus(envelope), envelope);
+          }
+        } catch {
+          sendRejected(res, 503, 'transient', 'service_error', '一時的な障害により処理できませんでした');
+        }
+        return;
+      }
+
       if (route.kind === 'design_approval') {
         const parsed = DesignApprovalInput.safeParse(bodyResult.data);
         if (!parsed.success) {
@@ -470,6 +531,33 @@ export async function startStampUi(options: StampUiOptions): Promise<StampUiHand
     }
 
     // GET API の入力検査と処理
+    if (route.kind === 'stamp_check') {
+      let decodedWorkNo: string;
+      try {
+        decodedWorkNo = decodeURIComponent(route.rawWorkNo);
+      } catch {
+        sendRejected(res, 400, 'invalid_input', 'invalid_work_no', '作業番号の形式が不正です');
+        return;
+      }
+      const workNoParsed = WorkNo.safeParse(decodedWorkNo);
+      if (!workNoParsed.success) {
+        sendRejected(res, 400, 'invalid_input', 'invalid_work_no', '作業番号の形式が不正です');
+        return;
+      }
+      const query = parseStrictQuery(rawQuery, []);
+      if (!query.ok) {
+        sendRejected(res, 400, 'invalid_input', 'invalid_query', '不要なクエリパラメータが含まれています');
+        return;
+      }
+      try {
+        const envelope = await options.stampService.getStampCheck(workNoParsed.data);
+        sendJson(res, envelopeHttpStatus(envelope), envelope);
+      } catch {
+        sendRejected(res, 503, 'transient', 'service_error', '一時的な障害により処理できませんでした');
+      }
+      return;
+    }
+
     if (route.kind === 'tickets') {
       const query = parseStrictQuery(rawQuery, ['project']);
       if (!query.ok) {

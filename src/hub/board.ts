@@ -23,6 +23,7 @@ import type { BoardPostSummary, GetBoardHubOutput, TicketSummary } from '../cont
 import type {
   BoardOutput,
   BoardOutputPost,
+  PauseView,
   PendingQuestionView,
   PendingStamp,
   PendingStampsOutput,
@@ -425,6 +426,7 @@ export function projectUiTicketList(
 export function projectUiTicketDetail(
   db: DatabaseSync,
   ticket: TicketRow,
+  frozen: boolean,
 ): { hub: TicketDetailOutput; external: ExternalItem[] } {
   const project = ProjectRow.parse(db.prepare('SELECT * FROM projects WHERE id = ?').get(ticket.project_id));
   const external: ExternalItem[] = [];
@@ -467,6 +469,14 @@ export function projectUiTicketDetail(
       checks,
       approved_design_commit: ticket.approved_design_commit,
       accepted_commit: ticket.accepted_commit,
+      pause:
+        ticket.state === 'paused'
+          ? {
+              paused_from_state: ticket.paused_from_state,
+              reasons: JSON.parse(ticket.pause_reasons_json) as PauseView['reasons'],
+            }
+          : null,
+      frozen,
     },
     external,
   };

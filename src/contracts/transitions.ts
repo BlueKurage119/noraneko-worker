@@ -61,6 +61,8 @@ export const TransitionRow = z
     from: z.union([z.literal('none'), StateSet]), // No.1 だけ 'none'
     to: TransitionTarget,
     steps: z.array(TransitionStep).min(1), // きっかけの操作と実行者の組の並び
+    // commit の段の代わりに使える、操作と実行者の組（監督の判子による経路など。Issue 28）。各要素の role は commit
+    altCommits: z.array(TransitionStep).optional(),
     routes: z.array(Route).min(1), // その遷移が許されるルート
     countsReturn: z.enum(['none', 'increment', 'reset']), // 差し戻し回数への作用（BR-010）
     checksScope: z.boolean(), // 承認スコープの判定をするか（3.4.3）
@@ -72,7 +74,8 @@ export const TransitionRow = z
   .refine(
     (r) => r.steps.filter((s) => s.role === 'commit').length === 1 && r.steps[r.steps.length - 1]?.role === 'commit',
     'steps は record が0個以上の後に commit が1つ',
-  );
+  )
+  .refine((r) => (r.altCommits ?? []).every((s) => s.role === 'commit'), 'altCommits の各要素は role が commit');
 export type TransitionRow = z.infer<typeof TransitionRow>;
 
 // 遷移表全体（31本、No. は 1〜31 の昇順で欠けなし）
