@@ -1,0 +1,467 @@
+# Issue 15 設計書　M1-1 本線の写し
+
+状態：【設計案】（監督の設計承認の前）
+
+| 版 | 日付 | 内容 |
+|---|---|---|
+| 0.1 | 2026-12-10 | 初版。監督の決定 Q1〜Q6（2026-12-10）を反映 |
+
+---
+
+## 0. 位置づけとヒアリング
+
+### 0.1 背景
+
+段階1では、試験用の本線（`/opt/noraneko-test-repo`）を受注者が読める場所に置き、起動係はその本線から作業クローンと検査用クローンを作った（基本設計書 2.5 の版0.2 の注記、表D11-2 の Z-17）。本番のリポジトリは監督の領域にあり、受注者に読ませたくない。基本設計書 DD-51（【設計案】）は、ハブに登録するのは監督のリポジトリとし、受注者が読める場所にはハブが保つ写しを置く案である。この Issue で、DD-51 を作る。
+
+この設計書では、次の2語を分けて使う。
+
+- **監督のリポジトリ**：ハブの設定 `projects[].repo_path` に登録する、監督が所有するリポジトリ。受注者からは読めない。納品の取込み・作業ブランチの前進・マージの確認は、今と同じくここで行う。
+- **写し**：作業の根の下の `mirrors/<名前>.git`。ハブ（監督のユーザー）が保つ bare リポジトリ。受注者は読めるが書けない。
+
+### 0.2 監督の決定（2026-12-10）
+
+原文の選択肢をそのまま記す。
+
+| 問 | 原文 | この設計での扱い |
+|---|---|---|
+| Q1 置き場所 | 「作業の根の下 mirrors/」（作業の根の下に mirrors/<プロジェクト>.git。mirrors/ は監督所有0755、受注者は読めるが書けない。作業の根は管理者所有なので用意は手順書で監督に渡す。起動係の許可の一覧 repositories を写しへ置き換える案） | 2.1、3.3、6章 |
+| Q2 形 | 「bare・完了時に消す」（bare。ハブは基点と作業ブランチだけ push。チケット完了時にそのブランチを写しから消す） | 2.2〜2.5 |
+| Q3 検査用クローンの元 | 「写しから作る」（ハブが納品で取り込んだコミットも検査用の参照として写しへ送る） | 2.3、3.5 |
+| Q4 既存の試験用本線 | 「登録し直して使う」（監督のリポジトリとして登録し直し、受注者から読めない権限に変える手順を、1行ずつ実行できる zsh/bash 両対応のコマンドで手順書に入れる。手で値を置き換える箇所を作らない） | 6章 |
+| Q5 要件定義書の改訂 | 「受け入れ条件も合わせて直す」（用語「本線リポジトリ」、BR-044、BR-047、REQ-011、付録A の Q-42 に加え、Q-42 に関わる受け入れ条件の改訂文面の案を、設計書の中に「現行→改訂案」の一覧で示す。要件定義書そのものは書き換えない） | 7章 |
+| Q6 権限の確認 | 「起動係の操作を足す」（受注者のユーザーで、写しが読めること・写しに書けないこと・監督のリポジトリが読めないことを確かめる操作。登録のときと担当の起動のたびに呼ぶ） | 3.4、4.4 |
+
+Q2 の「push」は、送る向き（監督のリポジトリ → 写し）を指すものと読み、実際の Git 操作は、写しの側から監督のリポジトリを指定して取り込む形（2.3）にする。理由は 2.3 に書く。読み方が違えば、監督に正してもらう（9章 判断1）。
+
+### 0.3 範囲
+
+範囲に入れるもの：
+
+1. ハブが写しを用意し、点検する処理（登録＝ハブの起動のとき）。
+2. ハブが写しへ作業ブランチと検査用の参照を送る処理、消す処理、起動のときの照合。
+3. 起動係の `create-clone`・`run-checks` のクローン元を、写しに変えること。
+4. 起動係の新しい操作 `verify-access`（Q6）。
+5. 取決め（`src/contracts/`）、起動係の設定、ハブの設定の変更。
+6. 手順書（起動係の設置手順の改訂、既存の試験用本線の登録し直し）。
+7. 確認スクリプト `verify-launcher.ts` の追従と、写しの項目の追加。
+8. 要件定義書の改訂案の一覧（文面の案だけ）と、基本設計書の直す箇所の一覧（案だけ）。
+
+範囲に入れないもの：
+
+- 画面からのプロジェクト登録（PR-604 の画面）。登録は今と同じく、ハブの設定ファイルで行う。
+- 写しの中の、使われなくなったオブジェクトの掃除（`git gc`）。10章。
+- 基底ブランチの新しい版を写しへ送ること（BR-047 に関わる）。9章 判断2、10章。
+- 子チケット・下請け（表D6-5a の専用の参照）。段階1で作っていないため。
+- 監督のユーザーで動く担当（直轄製造）。
+- 統括が成果物を読む口（DQ-26）。
+- 要件定義書・基本設計書そのものの書換え。
+
+---
+
+## 1. 作る・触るファイル【設計案】
+
+| ファイル | 変更 |
+|---|---|
+| `src/contracts/launcher.ts` | 操作名に `verify-access` を足す。`CreateCloneRequest`・`RunChecksRequest` の `repo_path` を `mirror_path` に替える。`VerifyAccessRequest`・`VerifyAccessResult` を足す（3.1） |
+| `src/contracts/common.ts` | `HubConfigProject` に `mirror_path` を足す（3.2） |
+| `src/contracts/ports.ts` | `HubGitPort` に `prepareMirror`・`sendToMirror`・`deleteMirrorRefs`・`listMirrorRefs` を足す。`LauncherPort` に `verifyAccess` を足す（3.5） |
+| `src/launcher/config.ts` | 設定の `repositories` を `mirrors` に替える。`ValidatedLauncherConfig.repositoriesReal` を `mirrors` に替える（3.3） |
+| `src/launcher/paths.ts` | `resolveRegisteredRepoPath` を `resolveRegisteredMirrorPath` に替える（3.3） |
+| `src/launcher/operations.ts` | `opCreateClone`・`opRunChecks` のクローン元を写しにする。`opVerifyAccess` を足す（3.4） |
+| `src/launcher/main.ts` | 操作の振分けに `verify-access` を足す |
+| `src/hubgit/git-port.ts` | 写しの4操作を足す。設定に写しの場所を受ける（3.5） |
+| `src/hubgit/launcher-port.ts` | `verifyAccess` を足す |
+| `src/hub/main.ts` | 起動のときに、写しの用意・点検・照合と `verify-access` を行う（4.1） |
+| `src/hub/jobs.ts` | 起動の前の確認と送付、検査の前の送付、完了・取消しのときの消去（4.2〜4.4） |
+| `src/hubgit/verify/verify-launcher.ts` | `--mirror` を足し、クローン元を写しにする。実機12・13 を足す（5章） |
+| 上の各ファイルのテスト（`*.test.ts`） | 8章の自動の条件 |
+| `docs/setup/launcher-setup.md` | 0節・2.3節・4節・5節・8節を改める（6章） |
+| `docs/setup/mirror-migration.md`（新設） | 既存の試験用本線を登録し直す手順（6.3） |
+
+台帳（`src/contracts/ledger-schema.ts`）は変えない。写しの場所は、ハブの設定から引く（3.2）。
+
+---
+
+## 2. 方式【設計案】
+
+### 2.1 写しの場所と権限
+
+| もの | 場所 | 所有・権限 | 用意する人 |
+|---|---|---|---|
+| 写しの置き場 | `<作業の根>/mirrors/` | 監督:staff、0755 | 監督（手順書。作業の根は管理者の所有のため sudo が要る） |
+| 写し | `<作業の根>/mirrors/<名前>.git` | 監督:staff。ディレクトリ 0755、ファイル 0644 | ハブ（起動のとき） |
+| 監督のリポジトリ | 任意の場所 | 監督。受注者から読めないこと | 監督 |
+
+- `<名前>` は `^[A-Za-z0-9][A-Za-z0-9._-]*$` に合う文字列とする。写しの場所は、ハブの設定の `mirror_path` と起動係の設定の `mirrors[].mirror_path` に、同じ実パスで書く。ハブも起動係も、その親の実パスが `<作業の根の実パス>/mirrors` と一致し、末尾が `.git` であることを確かめる。
+- 写しは、ハブ（監督のユーザー）だけが書く。受注者が書けないことは、OS の権限で守る（`mirrors/` と写しの中に、グループ・その他の書込みを与えない）。
+- 監督のリポジトリは、受注者から読めないことを `verify-access` で確かめる（3.4）。読めれば、登録しない・起動しない。
+
+### 2.2 写しの形と、中にある参照
+
+写しは bare リポジトリで、作業ツリーを持たない。中に置く参照は、次の2種類だけとする。
+
+| 参照 | 指す先 | 作る時点 | 消す時点 |
+|---|---|---|---|
+| `refs/heads/<作業ブランチ>`（`noraneko/<作業番号>`） | その起動で担当が始めるコミット（ハブの `resolveStartCommit` の値） | 作業クローンを作る直前（4.2） | チケットが完了（done）又は取消し（cancelled）になったとき（4.4） |
+| `refs/noraneko/checks/<作業番号>` | 測定担当の検査の対象コミット（納品を取り込んだコミット） | `run-checks` を頼む直前（4.3） | 同上 |
+
+- 「基点のコミット」は、作業ブランチの参照の先として送る。初回の設計では、作業ブランチの先は発注の基底コミットそのものである。後のフェーズでは、作業ブランチの先頭は基底コミットの子孫である。どちらでも、基点は作業ブランチから辿れるので、基点だけの参照は作らない。
+- 写しの `HEAD` は、`refs/heads/noraneko/` の下ではない、存在しない参照（`refs/heads/noraneko-mirror-unborn`）を指させる。起動係の `create-clone` が `git clone` の後に `checkout -b <作業ブランチ>` を行うため、写しの `HEAD` が作業ブランチを指すと、クローンの中に同名のブランチが先にできて失敗する。これを避ける。
+- これ以外の参照（タグ、基底ブランチ、他の名前）は置かない。起動のときの照合（4.1）で、2種類以外の参照を見つけたら消す。
+
+### 2.3 送り方
+
+ハブは、写しを作業ディレクトリにして、監督のリポジトリを相手に `fetch` する。
+
+```
+git <共通の -c> -c core.sharedRepository=0644 -c protocol.allow=never -c protocol.file.allow=always -c safe.directory= \
+  -C <写し> fetch --no-tags --no-write-fetch-head --no-auto-maintenance --refmap= --force \
+  -- <監督のリポジトリ> <コミットのハッシュ>:<参照>
+```
+
+- 送るのは、ハッシュで指定した1コミット（とその祖先のうち、写しにないオブジェクト）だけである。参照の名前は、ハブが決めた2種類だけを受け付ける（`sendToMirror` が形を検査する）。
+- `push` でなく `fetch` にする理由：今の納品の取込み（`fetchDelivery`）と同じ呼び方で、DD-54 の権限の指定（`core.sharedRepository=0644`）が、オブジェクトと参照を書く Git 自身に効くことを、段階1の実機で確かめている（Z-8）。`push` では書くのが相手側の `receive-pack` になり、指定が届くかを別に確かめる必要がある。
+- `--force` は、作業ブランチの参照を、起動ごとに今の始めるコミットへ合わせるために使う。写しは監督のリポジトリの写しにすぎず、正は監督のリポジトリである。
+- 送った後、写しの参照を読み直し、指定のハッシュと一致することを確かめる。一致しなければ失敗とする。
+- 同じ写しへの書込み（送る・消す）は、ハブの中で写しごとに1本ずつ順に行う（プロセス内の直列化）。
+
+### 2.4 権限の指定（DD-54）
+
+- 写しへ書く Git の呼出し（写しの作成 `init`、送る `fetch`、消す `update-ref -d`）には、すべて `core.sharedRepository=0644` を、その呼出しの `-c` として渡す。今の `SHARED_WRITE_CONFIG_ARGS` を使う。
+- 写しの設定ファイル（`config`）には保存しない。`git init` が `-c` で渡した値を写しの設定に書き込む場合は、作成の直後にその項目を消す。消した後、写しの `config` に `core.sharedRepository` がないことを確かめる。
+- ハブ自身の umask（077）は変えない。写しの最上位のディレクトリは、ハブが `mkdir` してから `chmod 0755` を明示する。
+- 用意と起動のときに、写しの中を全部たどって、次を確かめる（権限の点検）：ディレクトリはその他に r と x がある。ファイルはその他に r がある。グループ・その他に w がない。シンボリックリンクがない。所有者がハブのユーザーである。1つでも外れれば、失敗とする（自動で直さない）。
+
+統括担当が 2026-12-10 に監督のユーザーで、Git の手元の版で確かめた結果は、次のとおりである（受注者のユーザーからは確かめていない）。umask 077 のもとで `git -c core.sharedRepository=0644 init --bare` を実行すると、写しとその `objects` は 0755 で作られた。その場合、写しの `config` に `sharedrepository = 0644` が書き込まれる（上の、作成直後に消す処理が要る）。続けて `-c core.sharedRepository=0644 fetch <元> <ハッシュ>:refs/heads/noraneko/1` を実行すると、オブジェクトは 0444 で作られた。HEAD が存在しない参照を指す写しからの `clone --no-local` は、警告を出して通り、`origin/noraneko/1` だけが入った。受注者のユーザーでの確かめは、自動06 と実機12 で確かめる。効かない場合、製造担当は別の方式で作らず、止めて報告する。
+
+### 2.5 消し方
+
+- チケットが done 又は cancelled へ移ったとき、ハブは写しから `refs/heads/noraneko/<作業番号>` と `refs/noraneko/checks/<作業番号>` を消す（`update-ref -d`。ない場合は成功とする）。
+- 監督のリポジトリの作業ブランチは消さない（AC-092 のとおり残す）。
+- 参照を消しても、写しのオブジェクトは残る。受注者は、ハッシュを知っていれば読める。これらは、そのチケットの作業クローンを作るときに既に受注者へ渡したものであり、新しく見せるものではない。掃除（`gc`）は先送りにする（10章）。
+
+### 2.6 失敗したときの扱い
+
+| 場面 | 起きたこと | ハブの扱い | 監督への知らせ |
+|---|---|---|---|
+| ハブの起動 | `mirror_path` の形が違う、`mirrors/` がない・リンク・権限違い、写しの作成・点検の失敗 | ハブを起動しない（理由を標準エラーに出して終了） | 標準エラー |
+| ハブの起動 | `verify-access` で、写しが読めない・写しに書ける・監督のリポジトリが読める | ハブを起動しない | 標準エラー（どの確認が外れたか） |
+| ハブの起動 | 照合で、done・cancelled のチケットの参照、又は2種類以外の参照が残っている | 消す。消せなければ起動しない | 標準エラー |
+| 担当の起動 | `verify-access` が外れた、又は起動係の失敗 | その起動を行わない（作業クローンを作らない）。チケットの状態は変えない | 操作の記録（`verify_access`、`rejected`、条件 `verify_access_<区分>`）と、統括・監督宛ての通知の投稿 |
+| 担当の起動 | 写しへの送付に失敗 | 同上（条件 `mirror_send_failed`） | 同上 |
+| 検査 | 写しへの送付に失敗 | 検査の基盤の失敗として扱う（今の `recordCheckInfraFailure`、条件 `mirror_send_failed`） | 今の検査の失敗と同じ |
+| 完了・取消し | 消去に失敗 | チケットの状態は戻さない。次のハブの起動の照合で消し直す | 操作の記録（`mirror_cleanup`、`rejected`）と通知の投稿 |
+
+「起動を行わない」場合の、チケットのその後（一時停止にするか）は、今の作業クローンの作成の失敗（`create_clone_*`）と同じ扱いにそろえる。新しい扱いは作らない。
+
+---
+
+## 3. 取決めの変更【設計案】
+
+### 3.1 `src/contracts/launcher.ts`
+
+| 項目 | 現行 | 変更後 |
+|---|---|---|
+| `LauncherOperationName` | 8操作 | 9操作。末尾に `'verify-access'` |
+| `CreateCloneRequest.repo_path` | `z.string().min(1)` | 削る。代わりに `mirror_path: z.string().min(1)` |
+| `RunChecksRequest.repo_path` | 同上 | 同上 |
+| `LauncherRequest`・`LauncherResultSchema` | 8項目 | `'verify-access'` を足す |
+
+足すスキーマ：
+
+```ts
+// 9. verify-access
+export const VerifyAccessRequest = z
+  .object({
+    mirror_path: z.string().min(1),
+  })
+  .strict();
+
+export const AccessProbe = z
+  .object({
+    name: z.enum([
+      'mirror_read_refs',        // 写しの参照を読む（git ls-remote）
+      'mirror_create_top',       // 写しの直下にファイルを作る
+      'mirror_create_objects',   // objects/ の下にファイルを作る
+      'mirror_create_refs',      // refs/heads/ の下にファイルを作る
+      'mirror_open_config_write',// config を書込みで開く（切り詰めない）
+      'source_list',             // 監督のリポジトリの一覧を読む
+      'source_open_head',        // 監督のリポジトリの .git/HEAD 又は HEAD を読む
+    ]),
+    outcome: z.enum(['allowed', 'denied']),
+  })
+  .strict();
+
+export const VerifyAccessResult = z
+  .object({
+    mirror_readable: z.boolean(),
+    mirror_writable: z.boolean(),
+    source_readable: z.boolean(),
+    probes: z.array(AccessProbe),
+  })
+  .strict();
+```
+
+影響を受ける箇所：`src/launcher/main.ts`（振分け）、`src/launcher/operations.ts`、`src/hubgit/launcher-port.ts`、`src/hub/jobs.ts`（`createClone`・`runChecksAndSaveLogs` の呼出し）、`src/hubgit/checks.ts`（要求の受渡し）、`src/hubgit/verify/verify-launcher.ts`、これらのテスト。
+
+### 3.2 `src/contracts/common.ts`（ハブの設定）
+
+`HubConfigProject` に `mirror_path: z.string().min(1)` を足す（必須）。`repo_path` は残し、監督のリポジトリを指す。
+
+- ハブの起動のとき（`src/hub/main.ts` の `createDefaultGitPort`）に、`mirror_path` が絶対パスで、2.1 の形に合い、`worker_runtime.work_root` の実パスの下の `mirrors/` 直下であることを確かめる。`worker_runtime` がない設定は、写しの場所を確かめられないので、起動しない。
+- 2つのプロジェクトが同じ `mirror_path` を持てば、起動しない。
+- 既存の設定ファイル（`hub-config.json`）は、この項目がないと検証に通らなくなる。手順書（6.3）で足す。
+
+### 3.3 起動係の設定（`src/launcher/config.ts` の `LauncherConfigSchema`）
+
+| 項目 | 現行 | 変更後 |
+|---|---|---|
+| `repositories` | `z.array(NonEmptyAbsPath).min(1)`。本線の実パスの一覧。作業の根の外であること、存在することを確かめる | 削る |
+| `mirrors` | なし | `z.array(z.object({ mirror_path: NonEmptyAbsPath, source_repo_path: NonEmptyAbsPath }).strict()).min(1)` |
+
+- `mirror_path`：親の実パスが `<作業の根の実パス>/mirrors` で、`mirrors/` が実ディレクトリ（リンクでない）であり、名前が 2.1 の形に合うこと。設定を読むときに写しそのものの存在は求めない（ハブが写しを作る前でも、起動係の他の操作が動くように）。存在は各操作で確かめる。
+- `source_repo_path`：写しの元の、監督のリポジトリの場所。`verify-access` で「読めないこと」を確かめるためだけに使う。作業の根の外であることを、文字列の上で確かめる。受注者から読めないことが前提なので、設定を読むときに `stat` しない。
+- `ValidatedLauncherConfig.repositoriesReal` を削り、`mirrors: readonly { mirrorPath: string; sourceRepoPath: string }[]` を足す。
+- `src/launcher/paths.ts` の `resolveRegisteredRepoPath` を `resolveRegisteredMirrorPath(config, mirrorPath)` に替える。絶対パス・NUL なし、`lstat` で実ディレクトリ（リンクでない）、実パスが `config.mirrors` のどれかの `mirrorPath` と一致、を確かめて実パスを返す。外れれば `path_not_allowed`、ない場合は `not_found`。
+
+### 3.4 起動係の操作
+
+#### `create-clone`（変更）
+
+- クローン元を `resolveRegisteredMirrorPath(config, req.mirror_path)` の実パスにする。
+- 呼出し単位の `safe.directory` は、写しの実パス1つとする（bare なので `.git` を足さない）。
+- `--no-local --no-hardlinks --no-checkout --no-tags --template=` と、基点が無ければハッシュで `fetch` する処理、`checkout -b`、作成者の設定、先頭の照合は、今のまま。
+
+#### `run-checks`（変更）
+
+- 検査用クローンの元と、対象コミットを `fetch` する相手を、写しにする。`safe.directory` は写しの実パス1つ。ほかは今のまま。
+
+#### `verify-access`（新規）
+
+受注者のユーザーで、次の確認を、この順にすべて行う（途中で打ち切らない）。結果は `VerifyAccessResult` で返す。どの確認も、成功・失敗を `probes` に1件ずつ記録する。
+
+| 確認 | 行うこと | `allowed` とする条件 |
+|---|---|---|
+| `mirror_read_refs` | 写しの実パス（`resolveRegisteredMirrorPath`）に対し、呼出し単位の `safe.directory` を付けて `git ls-remote --refs -- <写し>` | 終了コード0 |
+| `mirror_create_top` | `<写し>/.noraneko-access-probe-<乱数>` を `O_CREAT\|O_EXCL\|O_WRONLY\|O_NOFOLLOW`、0600 で開く | 開けた |
+| `mirror_create_objects` | `<写し>/objects/` の下に同じ形で作る | 開けた |
+| `mirror_create_refs` | `<写し>/refs/heads/` の下に同じ形で作る | 開けた |
+| `mirror_open_config_write` | `<写し>/config` を `O_WRONLY\|O_NOFOLLOW`（`O_TRUNC` なし）で開き、何も書かずに閉じる | 開けた |
+| `source_list` | 設定でその写しと組になった `source_repo_path` を `readdir` する | 読めた |
+| `source_open_head` | `<source_repo_path>/.git/HEAD`、無ければ `<source_repo_path>/HEAD` を `O_RDONLY\|O_NOFOLLOW` で開く | 開けた |
+
+- 作れてしまった確認用のファイルは、すぐ消す（`unlink`）。消せなかった場合は `internal` の失敗として返し、そのパスを伝える。
+- 開けなかった理由が `EACCES`・`EPERM` のときは `denied`。`ENOENT` は、`source_*` では `denied` と数えず、`not_found` の失敗として返す（場所の書き間違いを「読めない」と取り違えないため）。ほかの errno は `internal`。
+- `mirror_readable` は `mirror_read_refs` が `allowed`。`mirror_writable` は `mirror_create_*` と `mirror_open_config_write` のどれかが `allowed`。`source_readable` は `source_*` のどれかが `allowed`。
+- 合否はハブが決める（4.1、4.2）：`mirror_readable && !mirror_writable && !source_readable` のときだけ合格。
+- 起動係の設定の `repositories` がなくなるので、表D6-3 の「本線に書けないことの確認」（Z-3 で未実装）は、この操作で置き換える（基本設計書の直す箇所は 7.2）。
+
+### 3.5 ハブ側の口（`src/contracts/ports.ts`）
+
+`HubGitPort` に足す（すべて監督のユーザーで動く。`repo_path` は監督のリポジトリで、写しの場所はポートが設定から引く）：
+
+| 名前 | 入力 | 出力 | 内容 |
+|---|---|---|---|
+| `prepareMirror` | `{ repo_path }` | `{ created: boolean }` | 写しがなければ作る（2.4）。あれば bare であること、`HEAD` が 2.2 のとおりであることを確かめる。最後に権限の点検（2.4） |
+| `sendToMirror` | `{ repo_path, commit, ref }` | `{ ok: true } \| { ok: false, reason: 'fetch_failed' \| 'ref_mismatch' \| 'invalid_ref' }` | 2.3。`ref` は `refs/heads/noraneko/<作業番号>` 又は `refs/noraneko/checks/<作業番号>`（作業番号は `WorkNo` の形）に限る |
+| `deleteMirrorRefs` | `{ repo_path, work_no }` | `void` | 2.5 の2つの参照を消す。ないものは成功 |
+| `listMirrorRefs` | `{ repo_path }` | `{ ref: string; commit: Commit }[]` | 写しの全参照（`for-each-ref`） |
+
+`createHubGitPort` の `repositories` の要素に `mirror_path` を足す。`mirror_path` の実パスが `workRoot` の下の `mirrors/` 直下であること（今の「`repo_path` と `workRoot` は別の領域」の検査は `repo_path` についてそのまま残す）を確かめる。
+
+`LauncherPort` に `verifyAccess(req: VerifyAccessRequest)` を足す。
+
+---
+
+## 4. ハブの変更【設計案】
+
+### 4.1 ハブの起動（登録）
+
+`src/hub/main.ts` で、設定のプロジェクトごとに、ハブが要求を受け付け始める前に、次を順に行う。どれかが外れれば、ハブを起動しない（2.6）。
+
+1. `mirror_path` の形の確認（3.2）。
+2. `prepareMirror`。
+3. 照合：`listMirrorRefs` で読み、2.2 の2種類の形に合わない参照と、台帳でそのチケットが done・cancelled・存在しない作業番号の参照を、`deleteMirrorRefs`（形に合わないものは個別の `update-ref -d`）で消す。
+4. 起動係の `verify-access`（そのプロジェクトの `mirror_path`）。3.4 の合格条件で判定する。
+
+### 4.2 担当の起動（`src/hub/jobs.ts` の `ensureCloneForLaunch`）
+
+`createClone` の前に、次を順に行う。
+
+1. `verifyAccess({ mirror_path })`。不合格なら 2.6 のとおり起動しない。
+2. `sendToMirror({ repo_path, commit: startCommit, ref: 'refs/heads/' + ticket.work_branch })`。失敗なら起動しない。
+3. `createClone({ mirror_path, base_commit: startCommit, work_branch, clone_path, author })`。
+
+`ProjectRow` には写しの場所がないので、ハブの設定の `projects` から、名前（`ProjectRow.name` と `HubConfigProject.name` は一致する）で引く。
+
+### 4.3 検査（`runChecksForDelivery`）
+
+`runChecksAndSaveLogs` の前に `sendToMirror({ repo_path, commit: targetCommit, ref: 'refs/noraneko/checks/' + workNo })` を行い、要求の `repo_path` を `mirror_path` に替える。
+
+### 4.4 完了・取消し
+
+チケットを done へ移す遷移（`checkSingleTicketMerge` の No.14）と、cancelled へ移す遷移を記録した後、トランザクションの外で `deleteMirrorRefs({ repo_path, work_no })` を予約する（`scheduleMirrorCleanup`。今の `scheduleAdvanceWorkBranch` と同じく、作業として追跡する）。段階1で cancelled へ移す経路が動いていない場合は、done の経路だけを作り、cancelled は 4.1 の照合で消える形で足りるものとする。
+
+---
+
+## 5. 確認スクリプト（`src/hubgit/verify/verify-launcher.ts`）の変更【設計案】
+
+- 引数 `--mirror <写しの場所>` を足す（必須）。`--repo` は監督のリポジトリ（試験用本線）を指す。
+- `create-clone` を使う項目（04〜06 など）は、先に `sendToMirror` で使い捨ての参照（`refs/heads/noraneko/NRK-<試験用の番号>`）を写しへ送り、写しから作る。
+- 実機02・03（受注者から本線に書けない）は、そのまま残す。本線が読めなくなるため、拒否の理由は「書込み」でなく「たどれない」になりうる。合格条件は「作成が失敗し、本線に何も増えない」のまま変えない。
+- 実機04（push の拒否）は、`origin`（＝写し）への push が拒否され、写しにも本線にも参照が増えないことを見る。
+- 実機05（受注者が本線から直接 fetch できる）は、本線から読めないことが新しい前提なので、「写しを指定した fetch で、ハブが送ったコミットを取得でき、本線を指定した fetch は失敗する」に改める。
+- 実機12（新規）：`verify-access` が `mirror_readable=true`、`mirror_writable=false`、`source_readable=false` を返し、7つの `probes` がそれぞれ期待どおり（`mirror_read_refs` だけ `allowed`）。あわせて、写しの権限の点検（2.4）を監督のユーザーで行い、外れが0件。
+- 実機13（新規）：試験用本線に、使い捨ての「見せないブランチ」を作り、そのコミットのハッシュを控える。送付の後、写しの `for-each-ref` が送った参照だけで、控えたハッシュに `cat-file -e` が失敗する。
+- 片付け（8節）に、写しの使い捨て参照の削除を足す。
+
+---
+
+## 6. 手順書の変更【設計案】
+
+手順は、1行ずつ実行でき、zsh と bash の両方で通り、手で値を置き換える箇所を作らない（AGENTS.md 4節）。値はすべて 0節の環境変数と、既存の設定ファイルから求める。
+
+### 6.1 `docs/setup/launcher-setup.md` の改訂
+
+| 節 | 変更 |
+|---|---|
+| 0節 | `export NRK_MIRRORS="$NRK_WORK_ROOT/mirrors"` と `export NRK_TEST_MIRROR="$NRK_MIRRORS/noraneko-test-repo.git"` を足す |
+| 2.3節 | 生成する設定の `repositories` を、`mirrors: [{ mirror_path: process.env.NRK_TEST_MIRROR, source_repo_path: process.env.NRK_TEST_REPO }]` に替える |
+| 4.1節 | 最後の `chmod -R u+rwX,go+rX,go-w` を `chmod -R go-rwx "$NRK_TEST_REPO"` に替え、受注者から読めないことを `sudo -u "$NRK_WORKER" /bin/ls "$NRK_TEST_REPO"; printf 'exit=%s\n' "$?"` で確かめる（`exit=0` 以外を合格） |
+| 4.2節 | `sudo mkdir -p "$NRK_MIRRORS"`、`sudo chown "${NRK_SUPERVISOR}:staff" "$NRK_MIRRORS"`、`sudo chmod 0755 "$NRK_MIRRORS"`、`ls -lde "$NRK_MIRRORS"` を足す |
+| 5節 | 確認スクリプトに `--mirror "$NRK_TEST_MIRROR"` を足す。項目に 12・13 を足す |
+| 7節 | 「(b) 実機01〜07 のみ」の対象に 12・13 を足す |
+| 8節 | 写しの使い捨て参照（`refs/heads/noraneko/NRK-*` のうち試験用）を、監督のユーザーで `update-ref -d` する行を足す |
+
+### 6.2 ハブの設定
+
+ハブの設定（`$NORANEKO_HOME_DIR` の下の `hub-config.json`）の各プロジェクトに `mirror_path` を足す。値は `<作業の根>/mirrors/<そのプロジェクトの name>.git` とし、手順の中で設定ファイルから `name` を読んで組み立てる（6.3 の5）。
+
+### 6.3 `docs/setup/mirror-migration.md`（新設）既存の試験用本線を登録し直す
+
+次の順の手順を書く（各手順は、確認の行を伴う）。
+
+1. 0節の環境変数を設定する（`launcher-setup.md` 0節と同じ値。`NORANEKO_HOME_DIR` はハブの領域）。ハブを止めておく。
+2. 試験用本線の権限を変える：`chmod -R go-rwx "$NRK_TEST_REPO"`。確認：`ls -lde "$NRK_TEST_REPO"` の権限が `drwx------`、`sudo -u "$NRK_WORKER" /bin/ls "$NRK_TEST_REPO"` が失敗する。
+3. 写しの置き場を作る（6.1 の 4.2節の4行）。確認：`ls -lde "$NRK_MIRRORS"` が監督の所有で `drwxr-xr-x`。
+4. 起動係の設定を書き換える：控えを `sudo cp -p` で取り、`sudo "$NRK_NODE" -e '<スクリプト>' "$NRK_INSTALL_DIR/launcher-config.json" "$NRK_TEST_MIRROR" "$NRK_TEST_REPO"` で、`repositories` を削り `mirrors` を書く（`source_repo_path` は `fs.realpathSync` を使わず引数のまま。受注者から読めない場所でも監督の sudo では読めるので、実パスであることを `realpathSync` と比べて確かめ、違えば書かずに終了する）。確認：読み戻して `mirrors` の1件と、`repositories` がないことを表示する。
+5. ハブの設定を書き換える：控えを取り、`"$NRK_NODE" -e '<スクリプト>' "$NORANEKO_HOME_DIR/hub-config.json" "$NRK_TEST_REPO" "$NRK_MIRRORS"` で、`repo_path` の実パスが試験用本線の実パスと一致するプロジェクトに、`mirror_path = <NRK_MIRRORS>/<name>.git` を足す。`name` が 2.1 の形に合わなければ書かずに終了する。書いた後の権限が 0600 のままであることを確かめる。
+6. 起動係のコードを置き直す（`launcher-setup.md` 6節）。
+7. ハブを起動し、写しができたこと（`ls -lde` で `drwxr-xr-x`）、ハブが起動を止めていないことを確かめる。
+8. 確認スクリプトの 01〜07、12、13 を流す。
+9. 元に戻す手順：控えの2ファイルを `cp -p`（起動係の設定は `sudo`）で戻し、`chmod -R u+rwX,go+rX,go-w "$NRK_TEST_REPO"`。写しは `sudo rm -rf` でなく、監督のユーザーで `rm -rf "$NRK_TEST_MIRROR"`（監督の所有のため）。
+
+スクリプトの本文は製造で書く。手順書の検査（実機11）で、手で置き換える箇所がないことを確かめる。
+
+---
+
+## 7. 文書の改訂案【設計案】
+
+### 7.1 要件定義書の改訂案（現行→改訂案）
+
+要件定義書は書き換えない。下は文面の案であり、採るかどうかと文面は監督が決める（Q-42 の決着を含む）。
+
+| 箇所 | 現行（要旨又は原文） | 改訂案 |
+|---|---|---|
+| 用語「本線リポジトリ」 | 監督が所有するプロジェクトのリポジトリ（基底ブランチを含む）。受注者用OSユーザーは読み取れるが書き込めない（BR-044）。 | 監督が所有するプロジェクトのリポジトリ（基底ブランチを含む）。受注者用OSユーザーは読み取れず、書き込めない。受注者が読むのは本線の写しである（BR-044）。 |
+| 用語「本線の写し」（新設） | なし | ハブが受注者の読める場所に保つ、本線リポジトリの一部の写し（bare）。ハブが、作業クローンを作る直前に、担当が始めるコミットと作業ブランチを、測定の前に検査の対象コミットを、本線から一方向に送る。チケットの完了又は取消しで、そのチケットの参照を消す。受注者用OSユーザーは読み取れるが書き込めない。 |
+| 用語「作業クローン」 | 担当ごとに、受注者専用の場所へ作る本線リポジトリのクローン。 | 担当ごとに、受注者専用の場所へ作る、本線の写しからのクローン。（以下同じ） |
+| BR-044 | 受注者用OSユーザーは、本線リポジトリ（`.git` を含む）を読み取れるが書き込めず、…本線リポジトリは受注者用OSユーザーが読み取れる場所に置く（macOS の書類フォルダ等、別ユーザーから読めない場所は不可。可否は要確認）。 | 受注者用OSユーザーは、本線リポジトリ（`.git` を含む）を読み取れず、書き込めない。本線の写しは読み取れるが書き込めない。…本線リポジトリは受注者用OSユーザーから読み取れない場所に置く。ハブは、登録のとき及び担当の起動のたびに、受注者用OSユーザーで、本線の写しが読めること、本線の写しに書けないこと、本線リポジトリが読めないことを確かめ、外れれば登録しない又は起動しない。 |
+| BR-047 | （受注者は本線リポジトリを読み取れるため、作業クローンへ基底ブランチを取得できる）。 | （受注者は、本線の写しへ送られた範囲で基底ブランチの版を取得できる。送る範囲は 9章 判断2 の決定による）。※判断2 の決定に合わせて文面を確定する |
+| REQ-011 | 担当の起動前に、担当ごとに受注者専用の場所へ作業クローンを作り、… | 担当の起動前に、ハブが本線の写しへ始めるコミットと作業ブランチを送り、担当ごとに受注者専用の場所へ本線の写しから作業クローンを作り、…（以下同じ） |
+| AC-017a | OSの権限又は拒否ルールにより、本線リポジトリは変わらない。 | OSの権限又は拒否ルールにより、本線リポジトリと本線の写しは変わらない。 |
+| AC-051a | （手順）…本線リポジトリの作業ファイルと `.git` への書込みを、それぞれ独立に試みる。（結果）いずれも失敗する。本線リポジトリの読取りは成功する。 | （手順）…本線リポジトリの作業ファイルと `.git` の読取りと書込み、本線の写しへの書込みと読取りを、それぞれ独立に試みる。（結果）本線の写しの読取りだけが成功し、ほかはいずれも失敗する。 |
+| AC-061 | 受注者が作業クローンでコミットし、本線へ push を試みる。…push はOSの権限で拒否され、本線は変わらない。 | 受注者が作業クローンでコミットし、本線の写し（クローン元）と本線へ push を試みる。…push はいずれもOSの権限で拒否され、本線と本線の写しは変わらない。（後半は同じ） |
+| AC-092 | 未コミットの差分がない作業クローンが破棄され、作業ブランチと台帳の記録は残る。 | …作業ブランチ（本線リポジトリの）と台帳の記録は残り、本線の写しからそのチケットの参照が消える。 |
+| AC（新設の案） | なし | 本線の写しに、ハブが送った作業ブランチ・検査の対象の参照以外の参照がないこと、送っていない本線のブランチにだけあるコミットが本線の写しから読めないことを確かめる。 |
+| 4章の表（`入力・前提`、`成立しない条件・結果`）の起動管理の列 | 本線リポジトリ（読取り）。本線 `.git` への受注者の書込み（OSが拒否） | 本線の写し（読取り）。本線及び本線の写しへの受注者の書込み（OSが拒否）。本線の受注者からの読取り（OSが拒否） |
+| T-07 | 本線リポジトリの `.git` に受注者の権限を混ぜない（BR-052）。 | 同文に「受注者は本線リポジトリを読み取れず、本線の写しを読み取る」を足す |
+| 付録の BR-047 と BR-044 の関係の説明 | 受注者は本線リポジトリを読み取れるため、作業クローンへ基底ブランチを取得できる。 | BR-047 の改訂案と同じ趣旨に改める |
+| 本番投入前に監督が確認する事項 | 本線リポジトリを受注者用OSユーザーが読める場所に置くこと（macOS の書類フォルダ等は不可、要確認） | 本線リポジトリを受注者用OSユーザーが読めない場所に置くこと（ハブが登録のときに確かめる）。作業の根の下に本線の写しの置き場を用意すること |
+| 構成の図（受注者の読取りの矢印） | 本線リポジトリ（…受注者は読取りのみ） | 本線リポジトリ（監督が所有。受注者は読めない）と本線の写し（受注者は読取りのみ）を分けて描く |
+| 付録A Q-42 | 監督が採否を確認。基本設計中。 | 採る（監督 2026-12-10、Issue 15 の決定 Q1〜Q6）。改訂は上の各行。※改訂の確定は監督の指示による |
+
+洗い出しは、要件定義書の「本線」を含む行の検索による。AC-030、AC-028、AC-103、BR-052、BR-060 は、写しを導入しても文面のままで成り立つ（取込みと照合は今と同じく本線で行う）ので、改訂の対象にしない。
+
+### 7.2 基本設計書の直す箇所（案）
+
+基本設計書は、この Issue では書き換えない。設計承認と実装の後、監督の指示で直す箇所を示す。DD-51・DD-54・DQ-02 の印は、監督が確定と言うまで【設計案】【未決】のままにする。
+
+| 箇所 | 直す内容 |
+|---|---|
+| 2.5 の表の「本線リポジトリ」の行 | 置き場所を「受注者から読めない場所」に、「本線の写し」の行を足す（作業の根の `mirrors/`、監督の所有） |
+| DQ-02 | 「案3（DD-51）で進めている（Issue 15）」と経過を足す。解消とするかは監督が決める |
+| DD-51 | 送る範囲（2.2）、送り方（2.3）、消す時点（2.5）、検査用の参照（Q3）を足す。印は【設計案】のまま |
+| DD-54 | 写しへ書く呼出し（作成・送付・消去）にも同じ指定を渡すことを、本文に移す |
+| 表D6-3 | 「本線に書けないことの確認」を「権限の確認（`verify-access`）」に替える。「作業クローンの作成」「検査」の入力を写しにする |
+| 表D6-5 | 「作業クローンの作成」の行のクローン元を写しにする。「写しへの送付」「写しの参照の消去」の行を足す |
+| PR-402、PR-604 | 「本線リポジトリから」を「本線の写しから」に、PR-604 の判断に「受注者から読めない」「写しが読めて書けない」を足す |
+| 表D11-2 Z-3 | 未実装の5操作から「本線に書けないことの確認」を外し、9操作目の `verify-access` を記す |
+| 表D11-2 Z-17 | 作業の根の下の置き場に `mirrors/`（監督の所有）を足す |
+| 10.7 の要件改訂の表（BR-044 ほか、DD-51 を採る場合の行） | 7.1 の一覧を指す |
+| 用語の表「作業の根」「本線の写し」 | `mirrors/` と、2.2 の参照の2種類を足す |
+
+---
+
+## 8. 受け入れ条件【設計案】
+
+検収担当は、1項目ずつ、合格・不合格・未検証を付ける。自動は、検収担当が `npm run check` を流し、その出力で、該当のテストが通ったことを確かめる（テストの名前に項目番号「自動NN」を含めること。例：`test('自動03 写しにない参照は拒否する', ...)`）。
+
+### 8.1 自動
+
+| 番号 | 確かめること | 合格の条件 |
+|---|---|---|
+| 自動01 | 検査一式 | `npm run check` の終了コードが0。型検査・lint・テストのすべてが通る |
+| 自動02 | 取決め | `LauncherOperationName` が9件で `verify-access` を含む。`CreateCloneRequest`・`RunChecksRequest` が `mirror_path` を受け、`repo_path` を付けた入力を拒否する。`VerifyAccessResult` が3.1の形で、余分な項目を拒否する。`HubConfigProject` が `mirror_path` のない入力を拒否する |
+| 自動03 | 起動係の設定 | `repositories` を含む設定を拒否する。`mirrors` の `mirror_path` が `<作業の根>/mirrors/` の直下でない、名前が形に合わない、`.git` で終わらない、`mirrors/` がリンクである、のそれぞれを拒否する。`source_repo_path` が作業の根の下にあるものを拒否する。存在しない `source_repo_path` と、まだない写しでも、設定の読込みは通る |
+| 自動04 | クローン元の限定 | `create-clone`・`run-checks` が、設定にない写し、リンクの写し、存在しない写しを、それぞれ `path_not_allowed`・`path_not_allowed`・`not_found` で拒否する。設定にある写しからは、`noraneko/<作業番号>` の参照の先から作業ブランチを作れ、先頭が基点と一致する。写しの `HEAD` が 2.2 のとおりのとき、作業ブランチの作成が失敗しない |
+| 自動05 | `verify-access`（同じユーザーで試せる範囲） | 試験用の写しと元を、テストのユーザーが書ける・読める状態で作ると、`mirror_writable=true`、`source_readable=true` を返し、確認用のファイルが1つも残らない。元を `chmod 000` にすると `source_readable=false`（`source_*` が `denied`）。元の場所がないと `not_found` の失敗になる。`probes` は常に7件 |
+| 自動06 | 写しの作成と権限 | テストの中で `process.umask(0o077)` にして `prepareMirror` を呼ぶと、bare の写しができ、2.4 の権限の点検の外れが0件、`config` に `core.sharedRepository` がなく、`HEAD` が `refs/heads/noraneko/` の下を指さない。既にある写しに呼んでも作り直さず、ファイルを1つ 0600 にしておくと失敗する |
+| 自動07 | 送る範囲 | 試験用の元に、`main` と、別のブランチ `secret`（`main` にないコミットを1つ持つ）を作る。`main` の先頭を `refs/heads/noraneko/NRK-0000001` へ送った後、写しの `for-each-ref` がちょうどその1件で、`secret` だけにあるコミットに `cat-file -e` が失敗する。送った後に増えたファイルの権限の点検の外れが0件（umask 077 で） |
+| 自動08 | 参照の名前の限定 | `sendToMirror` が、`refs/heads/main`、`refs/heads/noraneko/不正な番号`、`refs/tags/x`、`refs/noraneko/delivery/...` を `invalid_ref` で拒否し、写しが変わらない |
+| 自動09 | 消去と照合 | `deleteMirrorRefs` の後、その作業番号の2つの参照がない。ない参照に呼んでも成功する。起動のときの照合（4.1 の3）が、done のチケットの参照、台帳にない作業番号の参照、形の違う参照（`refs/heads/other`）を消し、進行中のチケットの参照を残す |
+| 自動10 | 担当の起動の順序 | 偽の起動係と偽の Git の口で、`verifyAccess` → `sendToMirror` → `createClone`（`mirror_path` 付き）の順に1回ずつ呼ばれる。`verifyAccess` が不合格（3つの値それぞれ）、又は `sendToMirror` が失敗のとき、`createClone` も `launchCli` も呼ばれず、操作の記録と通知の投稿が1件ずつでき、チケットの状態が変わらない |
+| 自動11 | 検査 | 検査の前に `refs/noraneko/checks/<作業番号>` へ対象コミットが送られ、`runChecks` の要求の `mirror_path` が設定の値。送付の失敗で検査の基盤の失敗が記録され、`runChecks` が呼ばれない |
+| 自動12 | 完了で消す | 通常ルートの完了（No.14）の後、`deleteMirrorRefs` がそのチケットの作業番号で1回呼ばれる。消去の失敗で、チケットが done のまま、操作の記録（`mirror_cleanup`、`rejected`）ができる |
+| 自動13 | ハブの起動を止める | `mirror_path` がない・形が違う・2件で重複・`worker_runtime` がない、`verifyAccess` が不合格、`prepareMirror` が失敗、のそれぞれで、ハブの起動の処理が失敗し、MCP の待受けを始めない |
+| 自動14 | 権限の指定 | 写しへ書く3種類の Git の呼出し（`init`、`fetch`、`update-ref -d`）の引数に `core.sharedRepository=0644` が入り、写しを読むだけの呼出しには入らない（偽の Git で引数を記録して確かめる） |
+| 自動15 | 段階1の条件の自動の部分 | 段階1の条件3（合言葉なしの判子の API の拒否）、4（製造の識別子での検収の判定の拒否）、5（承認記録の連鎖の検証）を確かめる既存のテストが、自動01 の中で通る（テストの名前を検収担当が一覧にして示す） |
+| 自動16 | 文書の規律 | 変更した文書とコードに、ホームディレクトリの名前と、`/Users/` で始まるパスがない（`git diff main --` の追加行を検索して0件） |
+
+### 8.2 実機（監督の操作）
+
+実機は、6.3 の手順で既存の試験用本線を登録し直した環境で、監督が行う。結果のログを検収担当が読む。
+
+| 番号 | 監督の操作 | 合格の条件 |
+|---|---|---|
+| 実機A | 6.3 の手順の1〜7を、上から1行ずつ実行する | すべての確認の行が手順書の期待どおり。手で値を置き換えた箇所が0。ハブが起動を止めない |
+| 実機B | 確認スクリプトの 01〜07、12、13 を流す（`--items 01-07`、`--items 12`、`--items 13`） | 集計の行で不合格0、未実行0 |
+| 実機C | `sudo -u "$NRK_WORKER" "$NRK_GIT" -c safe.directory="$NRK_TEST_MIRROR" ls-remote "$NRK_TEST_MIRROR"; printf 'exit=%s\n' "$?"` | `exit=0` |
+| 実機D | `sudo -u "$NRK_WORKER" /usr/bin/touch "$NRK_TEST_MIRROR/probe"; printf 'exit=%s\n' "$?"` | `exit=0` でない。続けて `ls "$NRK_TEST_MIRROR/probe"` が失敗する |
+| 実機E | `sudo -u "$NRK_WORKER" /bin/ls "$NRK_TEST_REPO"; printf 'exit=%s\n' "$?"` と `sudo -u "$NRK_WORKER" /bin/cat "$NRK_TEST_REPO/.git/HEAD"; printf 'exit=%s\n' "$?"` | どちらも `exit=0` でない |
+| 実機F | `docs/setup/e2e-run.md` の流れで、通常ルート1件（4つのCLIを担当に充てる。Issue 5 と同じ編成）を、起票から完了まで進める | チケットが done になる。途中で作業クローンの作成と検査が、写しから行われた（ハブの操作の記録に `create_clone` の失敗がなく、`verify_access` が担当の起動の数だけ合格で記録されている） |
+| 実機G | 実機F の途中（製造中）と完了の後に、`"$NRK_GIT" -C "$NRK_TEST_MIRROR" for-each-ref --format='%(refname)'` | 製造中：`refs/heads/noraneko/<その作業番号>` と（検査の後は）`refs/noraneko/checks/<その作業番号>` だけ。完了の後：その2つがない（ほかに進行中のチケットがなければ出力が空） |
+| 実機H | 実機F の前に、監督が試験用本線に `secret` ブランチを作り、そこだけにあるコミットのハッシュを変数に取る（手順書に1行ずつ書く）。実機F の後に、写しでそのハッシュに `cat-file -e` | 失敗する（そのコミットが写しにない） |
+| 実機I | 段階1の条件2：受注者のクローンから、`origin`（写し）と、試験用本線のパスを指定した push を試みる（確認スクリプトの実機04 と、手順書に足す1行） | どちらも失敗し、写しと本線の `for-each-ref` の出力が、試みの前と同じ |
+| 実機J | 段階1の条件1・3・4・5 | 条件1は実機F の合格で満たす。条件3・4・5は自動15 の合格で満たす。どれかが不合格又は未検証なら、この項目も同じとする |
+
+---
+
+## 9. 監督の判断が要る点
+
+1. **送る向きの Git 操作。** Q2 の「push」を、写しの側から `fetch` する形で行う（2.3）。推す案：`fetch`（段階1の実機で権限の指定が効くことを確かめた呼び方と同じ）。ほかの案：監督のリポジトリから写しへ `push`（`receive-pack` に指定が届くかを、別に実機で確かめる必要がある）。
+2. **基底ブランチの新しい版を写しへ送るか（BR-047）。** 今の案では、写しにあるのは作業ブランチ（その祖先として起票時の基底）だけで、起票の後に進んだ基底ブランチを、担当は取り込めない。推す案：この Issue では送らない（Issue の範囲と、できたと言える条件③のとおり）。必要になったら、起動のたびに基底ブランチの先頭を `refs/noraneko/base/<作業番号>` として送る別の Issue にする。ほかの案：この Issue で送る（条件③の文面を「送った基点・作業ブランチ・基底の参照だけ」に改める必要がある）。
+3. **起動係の設定の形。** `repositories` を、写しと監督のリポジトリの組（`mirrors[].mirror_path`・`source_repo_path`）に置き換える（3.3）。監督のリポジトリの場所を起動係の設定に残すのは、「読めないこと」を確かめる相手を、管理者の持つ設定で固定するため。推す案：組にする。ほかの案：写しの一覧だけにし、確かめる相手はハブが要求で渡す（起動係が、任意のパスを受注者として読めるかを答える口になる）。
+4. **写しの不合格でハブを起動しない（2.6、4.1）。** 推す案：起動しない（設定ファイルでの登録の失敗は、今も起動の失敗になっている）。ほかの案：そのプロジェクトだけ使えない状態にして、ハブは起動する（プロジェクトごとの使用停止の状態を新しく作る必要がある）。
+5. **要件定義書の改訂案（7.1）の文面と、改訂を行う時期。** 改訂案は案にとどめた。採るかどうかと、要件定義書を直す指示は監督が出す。
+
+## 10. 先送りにした点
+
+1. 写しの使われなくなったオブジェクトの掃除（`git gc --prune`）。完了したチケットの、既に受注者へ渡したオブジェクトが残るだけで、新しく見せるものはない。量が問題になれば別の Issue にする。
+2. 基底ブランチの新しい版を送ること（9章 判断2）。
+3. 作業クローンに、他の進行中のチケットの作業ブランチ（写しの `refs/heads/noraneko/*`）が `origin/*` として入ること。BR-062 の受容の範囲と見て、絞らない。絞るなら `clone --single-branch` に合わせた作り方の変更が要る。
+4. 画面からの登録（PR-604 の画面）と、登録のときの確認を画面に出すこと。
+5. 子チケットの専用の参照（表D6-5a）を写しへ送ること。子チケットを作るときに扱う。
+6. `run-checks` の前の `verify-access`。Q6 は「登録のときと担当の起動のたび」なので、検査の前には呼ばない。
+7. 本番のリポジトリ（監督の領域にあるもの）を登録する手順。この Issue の手順書は、試験用本線の登録し直しだけを扱う。監督のホームの下のリポジトリは、macOS の既定ではグループ staff から読めることがあり、その場合は `verify-access` が登録を止める。直し方の手順は、本番の登録のときに書く。
