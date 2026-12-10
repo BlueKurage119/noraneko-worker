@@ -171,6 +171,8 @@ export const BoardOutputPost = z
     to: z.array(z.string()),
     at: z.string(),
     external_index: z.number().int(),
+    // 回答の投稿に限り、回答先の質問の投稿 ID（なければキーを省略する）
+    reply_to_post_id: z.number().int().optional(),
   })
   .strict();
 export type BoardOutputPost = z.infer<typeof BoardOutputPost>;

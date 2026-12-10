@@ -125,6 +125,15 @@ export const HubConfig = z
     worker_user: z.string().min(1).default('noraneko-worker'),
     launch_timeout_ms: z.number().int().positive(),
     return_limit: z.number().int().positive().default(3),
+    wait_for_event_timeout_ms: z.number().int().positive().default(50000),
+    orchestrator_waiting_window_ms: z.number().int().positive().default(60000),
+    wake_limit: z
+      .object({
+        count: z.number().int().positive().default(5),
+        window_minutes: z.number().int().positive().default(60),
+      })
+      .strict()
+      .default({ count: 5, window_minutes: 60 }),
     model_table: z.array(HubConfigModelEntry),
     projects: z.array(HubConfigProject),
     worker_runtime: WorkerRuntimeConfig.optional(),

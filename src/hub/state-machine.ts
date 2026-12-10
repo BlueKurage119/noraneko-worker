@@ -1,9 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { DeliveryRef, IsoTime } from '../contracts/common.ts';
+import type { DeliveryRef, IsoTime, WorkNo } from '../contracts/common.ts';
 import {
   type Actor,
   type ApprovalScope,
   type AuthorKind,
+  type PauseReason,
   type PostKind,
   type Route,
   stateLabel,
@@ -11,6 +12,7 @@ import {
 } from '../contracts/domain.ts';
 import { LedgerTransitionRow, TicketRow } from '../contracts/ledger-schema.ts';
 import type { TriggerOp } from '../contracts/transitions.ts';
+import { enqueueCommitItem } from './commit-hooks.ts';
 import { getTransitionRow } from './transition-table.ts';
 
 export type EvidenceKind =
@@ -30,6 +32,8 @@ export interface InsertPostParams {
   summary: string;
   refs: readonly DeliveryRef[];
   at: IsoTime;
+  // 回答の投稿に限り、回答先の質問の投稿 ID
+  replyToPostId?: number | null;
 }
 
 // DT-09 へ投稿を1件追記し、採番された post_id と thread_seq を返す
@@ -42,8 +46,8 @@ export function insertPost(db: DatabaseSync, params: InsertPostParams): { postId
   const res = db
     .prepare(
       `INSERT INTO posts (
-        ticket_id, thread_seq, kind, author_kind, author_ref, to_json, summary, refs_json, at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ticket_id, thread_seq, kind, author_kind, author_ref, to_json, summary, refs_json, at, reply_to_post_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       params.ticketId,
@@ -55,7 +59,11 @@ export function insertPost(db: DatabaseSync, params: InsertPostParams): { postId
       params.summary,
       JSON.stringify(params.refs),
       params.at,
+      params.replyToPostId ?? null,
     );
+
+  // 確定の後に、待っている統括へ知らせる（commit-hooks.ts）
+  enqueueCommitItem(db, { type: 'post' });
 
   return {
     postId: Number(res.lastInsertRowid),
@@ -78,6 +86,8 @@ export interface ApplyTransitionParams {
   evidenceRef: string | null;
   at: IsoTime;
   noticeSummary?: string;
+  // 一時停止（遷移 No.20）へ移すときの停止の理由（tickets.pause_reasons_json に入れる）
+  pauseReasons?: readonly PauseReason[];
 }
 
 // 遷移表の照合を行い、tickets 更新・DT-04 追記・ハブ通知投稿を同一トランザクション内で実行する
@@ -205,12 +215,21 @@ export function applyTransition(db: DatabaseSync, params: ApplyTransitionParams)
      WHERE id = ?`,
   ).run(params.toState, toScope, toReturnCount, nextSeq, params.at, params.ticketId);
 
+  // 一時停止へ移すときは、停止前の状態と停止の理由を残す（表D3-5。Issue 16）
+  if (params.toState === 'paused' && !isCreation) {
+    db.prepare('UPDATE tickets SET paused_from_state = ?, pause_reasons_json = ? WHERE id = ?').run(
+      ticket.state,
+      JSON.stringify(params.pauseReasons ?? []),
+      params.ticketId,
+    );
+  }
+
   // 遷移ごとにハブ名義の通知を投稿する
   const defaultSummary = isCreation
     ? `状態を「${stateLabel[params.toState]}」で起票しました（遷移 No.1）`
     : `状態が「${stateLabel[ticket.state]}」から「${stateLabel[params.toState]}」へ遷移しました（遷移 No.${params.transitionNo}）`;
 
-  insertPost(db, {
+  const notice = insertPost(db, {
     ticketId: params.ticketId,
     kind: 'notice',
     authorKind: 'hub',
@@ -220,6 +239,22 @@ export function applyTransition(db: DatabaseSync, params: ApplyTransitionParams)
     refs: [],
     at: params.at,
   });
+
+  // 監督の手が要る状態（判子待ち・一時停止）へ移ったことを、確定の後に知らせる（2.2）
+  if (
+    params.toState === 'awaiting_design_approval' ||
+    params.toState === 'awaiting_merge' ||
+    params.toState === 'paused'
+  ) {
+    enqueueCommitItem(db, {
+      type: 'attention',
+      ticketId: params.ticketId,
+      workNo: ticket.work_no as WorkNo,
+      toState: params.toState,
+      postId: notice.postId,
+      at: params.at,
+    });
+  }
 
   return { seq: nextSeq, ticketSeq: nextTicketSeq };
 }

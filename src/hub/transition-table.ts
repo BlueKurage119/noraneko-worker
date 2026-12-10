@@ -266,7 +266,7 @@ const RAW_TRANSITION_ROWS: TransitionRow[] = [
     countsReturn: 'none',
     checksScope: false,
     basicDesignProcess: ['PR-214'],
-    inFirstScope: false,
+    inFirstScope: true,
     note: '障害時。監督の場合は stamp_pause。停止前の状態を保持',
   },
   {

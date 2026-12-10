@@ -10,9 +10,9 @@ import {
   Summary,
   WorkNo,
 } from './common.ts';
-import { ApprovalScope, CliKind, Phase, PostKind, Role, Route, TicketState, Vendor } from './domain.ts';
+import { ApprovalScope, AuthorKind, CliKind, Phase, PostKind, Role, Route, TicketState, Vendor } from './domain.ts';
 
-// ツール名の一覧（11本）
+// ツール名の一覧（12本。Issue 16 で wait_for_event を足した）
 export const ToolName = z.enum([
   'register',
   'post_contract',
@@ -25,6 +25,7 @@ export const ToolName = z.enum([
   'get_board',
   'submit_approval_request',
   'declare_mergeable',
+  'wait_for_event',
 ]);
 export type ToolName = z.infer<typeof ToolName>;
 
@@ -41,6 +42,7 @@ export const toolRoles: Record<ToolName, readonly Role[]> = {
   get_board: ['orchestrator', 'design', 'build', 'accept'],
   submit_approval_request: ['orchestrator'],
   declare_mergeable: ['orchestrator'],
+  wait_for_event: ['orchestrator'],
 };
 
 // 1. register（PR-105）
@@ -256,6 +258,8 @@ export const PostMessageShape = {
   to: z.array(PostMessageTo).optional(),
   summary: Summary,
   refs: z.array(DeliveryRef).optional(),
+  // 回答先の質問の投稿 ID（kind が answer のときだけ。Issue 16）
+  reply_to_post_id: z.number().int().positive().optional(),
 };
 export const PostMessageInput = z.object(PostMessageShape).strict();
 export type PostMessageInput = z.infer<typeof PostMessageInput>;
@@ -347,6 +351,8 @@ export const BoardPostSummary = z
     findings_external_index: z.number().int().nonnegative().optional(),
     verification_done_external_index: z.number().int().nonnegative().optional(),
     not_verified_external_index: z.number().int().nonnegative().optional(),
+    // 回答の投稿に限り、回答先の質問の投稿 ID（なければキーを省略する）
+    reply_to_post_id: z.number().int().positive().optional(),
   })
   .strict();
 export type BoardPostSummary = z.infer<typeof BoardPostSummary>;
@@ -412,6 +418,43 @@ export const DeclareMergeableHubOutput = z
   })
   .strict();
 export type DeclareMergeableHubOutput = z.infer<typeof DeclareMergeableHubOutput>;
+
+// 12. wait_for_event（PR-106、PR-C09 の④。Issue 16）
+export const WaitForEventShape = {
+  after_event_id: z.number().int().min(0).optional(),
+  work_no: WorkNo.optional(),
+};
+export const WaitForEventInput = z.object(WaitForEventShape).strict();
+export type WaitForEventInput = z.infer<typeof WaitForEventInput>;
+
+export const WaitForEventItem = z
+  .object({
+    event_id: z.number().int().positive(),
+    work_no: WorkNo,
+    thread_seq: z.number().int().positive(),
+    kind: PostKind,
+    author_kind: AuthorKind,
+    to: z.array(PostMessageTo),
+    reply_to_post_id: z.number().int().positive().nullable(),
+    at: z.string(),
+    // 要約（外部のデータ）の位置。応答の external の添字
+    external_index: z.number().int().nonnegative(),
+  })
+  .strict();
+export type WaitForEventItem = z.infer<typeof WaitForEventItem>;
+
+export const WaitForEventHubOutput = z
+  .object({
+    events: z.array(WaitForEventItem),
+    last_event_id: z.number().int().nonnegative(),
+    timed_out: z.boolean(),
+    has_more: z.boolean(),
+  })
+  .strict();
+export type WaitForEventHubOutput = z.infer<typeof WaitForEventHubOutput>;
+
+// 1回の応答で返す出来事の最大件数
+export const WAIT_FOR_EVENT_MAX_EVENTS = 50;
 
 // Issue 2 が tools/list 用の JSON Schema を z.toJSONSchema(z.object(tool.shape).strict(), MCP_JSON_SCHEMA_OPTIONS) で生成する際は、
 // .default(...) が付いた項目（register.available・get_board.limit）が required に入らないよう、必ずこのオプションを使うこと。
@@ -533,5 +576,13 @@ export const mcpTools: readonly McpToolDefinition[] = [
     inputKind: 'common',
     input: DeclareMergeableInput,
     hubOutput: DeclareMergeableHubOutput,
+  },
+  {
+    name: 'wait_for_event',
+    roles: toolRoles.wait_for_event,
+    shape: WaitForEventShape,
+    inputKind: 'common',
+    input: WaitForEventInput,
+    hubOutput: WaitForEventHubOutput,
   },
 ];
