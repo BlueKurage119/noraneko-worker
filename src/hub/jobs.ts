@@ -113,8 +113,8 @@ export class JobCoordinator {
   private readonly pendingBranchUpdates = new Set<number>();
   private readonly failedBranchUpdates = new Set<number>();
   private readonly blockedSlots = new Set<number>();
-  private readonly pendingKillReasons = new Map<number, 'delivered' | 'verdict' | 'timeout'>();
-  private readonly requestedEndReasons = new Map<number, 'delivered' | 'verdict' | 'timeout'>();
+  private readonly pendingKillReasons = new Map<number, 'delivered' | 'verdict' | 'timeout' | 'killed'>();
+  private readonly requestedEndReasons = new Map<number, 'delivered' | 'verdict' | 'timeout' | 'killed'>();
   private readonly runningLaunchPromises = new Map<number, Promise<void>>();
   private readonly launchTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private readonly deliveryIdReservations = new Map<string, number>();
@@ -263,12 +263,12 @@ export class JobCoordinator {
   }
 
   // 納品・判定後のプロセス終了要求（§7.1.8）
-  scheduleKillLaunch(launchId: number, reason: 'delivered' | 'verdict' | 'timeout'): void {
+  scheduleKillLaunch(launchId: number, reason: 'delivered' | 'verdict' | 'timeout' | 'killed'): void {
     const task = this.killLaunch(launchId, reason);
     this.trackTask(task);
   }
 
-  async killLaunch(launchId: number, reason: 'delivered' | 'verdict' | 'timeout'): Promise<void> {
+  async killLaunch(launchId: number, reason: 'delivered' | 'verdict' | 'timeout' | 'killed'): Promise<void> {
     this.requestedEndReasons.set(launchId, reason);
     const raw = this.deps.db.prepare('SELECT * FROM launches WHERE id = ?').get(launchId);
     if (raw === undefined) {
@@ -333,9 +333,8 @@ export class JobCoordinator {
         this.deps.db
           .prepare('UPDATE launches SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL')
           .run(now, endReason, launchId);
-      } else if (reason === 'timeout' && current.end_reason !== 'timeout') {
-        this.deps.db.prepare('UPDATE launches SET end_reason = ? WHERE id = ?').run('timeout', launchId);
       }
+      // 記録済みの end_reason は後から上書きしない（2.6.2）
     });
   }
 
@@ -655,8 +654,9 @@ export class JobCoordinator {
         .all(slot.id)
         .map((r) => LaunchRow.parse(r));
       for (const old of openPrev) {
-        const killReason: 'delivered' | 'verdict' | 'timeout' =
-          old.revoke_reason === 'delivered' || old.revoke_reason === 'verdict' ? old.revoke_reason : 'timeout';
+        // 同じ枠の次の起動の前の後始末は killed で止める。判定も通知もしない（2.6.2 の順2）
+        const killReason: 'delivered' | 'verdict' | 'killed' =
+          old.revoke_reason === 'delivered' || old.revoke_reason === 'verdict' ? old.revoke_reason : 'killed';
         await this.killLaunch(old.id, killReason);
         if (this.blockedSlots.has(slot.id)) {
           return;

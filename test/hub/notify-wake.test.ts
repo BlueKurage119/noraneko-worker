@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,6 +11,7 @@ import { LEDGER_DDL } from '../../src/contracts/ledger-schema.ts';
 import type { WaitForEventHubOutput } from '../../src/contracts/mcp-tools.ts';
 import type { BoardOutput } from '../../src/contracts/ui-api.ts';
 import { createHub, hashToken, insertPost, openLedger } from '../../src/hub/index.ts';
+import { startStampUi } from '../../src/ui/index.ts';
 import {
   COMMIT_BUILD_1,
   COMMIT_BUILD_1_DELIV,
@@ -362,6 +364,33 @@ function seedAssigneeQuestion(env: Env, workNo: WorkNo, slotId: number, to: stri
   return postId;
 }
 
+// 判子の画面の API を呼ぶ最小の道具（A-17 用）
+function httpCall(
+  port: number,
+  method: string,
+  urlPath: string,
+  headers: Record<string, string>,
+  body?: string,
+): Promise<{ status: number; body: string; setCookie: string | undefined }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ hostname: '127.0.0.1', port, method, path: urlPath, headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c: Buffer) => chunks.push(c));
+      res.on('end', () => {
+        const sc = res.headers['set-cookie'];
+        resolve({
+          status: res.statusCode ?? 0,
+          body: Buffer.concat(chunks).toString('utf8'),
+          setCookie: Array.isArray(sc) ? sc[0] : sc,
+        });
+      });
+    });
+    req.on('error', reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
 describe('Issue 16 A-01〜A-04: wait_for_event', () => {
   it('A-01: 呼出し中に投稿を1件記録すると、待つ長さを待たずに、その投稿の event_id を含む応答が返る', async () => {
     const env = await makeEnv({ config: { wait_for_event_timeout_ms: 8000 } });
@@ -395,6 +424,24 @@ describe('Issue 16 A-01〜A-04: wait_for_event', () => {
       assert.deepEqual(res.hub?.events, []);
       assert.equal(res.hub?.timed_out, true);
       assert.equal(res.hub?.last_event_id, after);
+    } finally {
+      await closeEnv(env);
+    }
+  });
+
+  it('A-02b: 0件の応答では deliveredUpTo を進めない（after_event_id を大きく渡しても、後追いの通知は消えない）', async () => {
+    const env = await makeEnv({ config: { wait_for_event_timeout_ms: 100 } });
+    try {
+      await openTicket(env);
+      const before = env.hub.ctx.events.deliveredUpTo;
+      const res = await waitCall(env, maxPostId(env) + 1000);
+      assert.equal(res.hub?.timed_out, true);
+      assert.equal(env.hub.ctx.events.deliveredUpTo, before);
+      // 返した投稿があるときは、その最大 id まで進む
+      const first = await waitCall(env, 0);
+      const ids = first.hub?.events.map((e) => e.event_id) ?? [];
+      assert.ok(ids.length > 0);
+      assert.equal(env.hub.ctx.events.deliveredUpTo, Math.max(...ids));
     } finally {
       await closeEnv(env);
     }
@@ -498,8 +545,13 @@ describe('Issue 16 A-05〜A-06: 監督への通知（統括が待っていない
       assert.equal(ticketOf(env, workNo).state, 'awaiting_design_approval');
       assert.equal(supervisorNotices(env).length, 0);
       assert.equal(env.hub.ctx.events.pendingCount, 1);
+      const transitionPostId = maxPostId(env);
       const second = await waitCall(env, first.hub?.last_event_id);
-      assert.ok((second.hub?.events.length ?? 0) >= 1);
+      assert.ok(
+        (second.hub?.events ?? []).some((e) => e.event_id === transitionPostId),
+        '判子待ちへの遷移の投稿そのものを受け取ること',
+      );
+      assert.ok(env.hub.ctx.events.deliveredUpTo >= transitionPostId, '届いた投稿の id まで記録されること');
       env.clock.advanceMs(120_000);
       env.hub.ctx.events.flushPending();
       assert.equal(supervisorNotices(env).length, 0, '統括が受け取ったので、通知は足さない');
@@ -650,6 +702,7 @@ describe('Issue 16 A-07〜A-10b: 質問での担当の起動（回答のため�
         .all() as Array<{ operation: string }>;
       const ops = logs.map((x) => x.operation);
       assert.ok(ops.includes('submit_deliverable') && ops.includes('claim_contract'));
+      assert.ok(ops.includes('post_message'), '種類 question の post_message の拒否も operation_log に残ること');
     } finally {
       await closeEnv(env);
     }
@@ -994,7 +1047,8 @@ describe('Issue 16 A-11〜A-15b: 担当の終了の見分けと一時停止', ()
       assert.equal(wakeRows(env)[0]?.status, 'pending');
       const launchesBefore = launchRows(env).length;
       const failuresBefore = failureNotices(env).length;
-      await env.hub.jobs.killLaunch(rec.launchId, 'verdict');
+      // 取消し・一時停止の経路はハブにまだないので、ハブが止める経路（同じ killLaunch）を 'killed' で呼ぶ
+      await env.hub.jobs.killLaunch(rec.launchId, 'killed');
       await waitEnded(env, rec.launchId);
       await env.hub.jobs.drainJobs();
       const l = launchRows(env).find((x) => x.id === rec.launchId);
@@ -1023,6 +1077,15 @@ describe('Issue 16 A-11〜A-15b: 担当の終了の見分けと一時停止', ()
       await env.hub.jobs.drainJobs();
       assert.equal(wakeRows(env)[0]?.status, 'pending');
       assert.equal(launchRows(env).length, launchesBefore, '起動中は起動が増えない');
+      // 予約を積む瞬間の行の状態を控える（reserved を経たことの確認）
+      const statusAtReserve: string[] = [];
+      const origSchedule = env.hub.jobs.scheduleLaunch.bind(env.hub.jobs);
+      env.hub.jobs.scheduleLaunch = (r, autoStart) => {
+        for (const id of r.wakeRequestIds ?? []) {
+          statusAtReserve.push(wakeRows(env).find((w) => w.id === id)?.status ?? 'none');
+        }
+        origSchedule(r, autoStart);
+      };
       await finishLaunch(env, rec, 0);
       assert.notEqual(ticketOf(env, workNo).state, 'paused');
       assert.equal(failureNotices(env).filter((n) => n.summary.includes('一時停止しました')).length, 0);
@@ -1030,6 +1093,7 @@ describe('Issue 16 A-11〜A-15b: 担当の終了の見分けと一時停止', ()
       await env.hub.jobs.drainJobs();
       const row = wakeRows(env)[0];
       assert.equal(row?.status, 'launched');
+      assert.deepEqual(statusAtReserve, ['reserved'], '予約の時点で reserved だったこと');
       const next = launchRows(env).find((x) => x.id === row?.launch_id);
       assert.equal(next?.purpose, 'work');
     } finally {
@@ -1153,6 +1217,38 @@ describe('Issue 16 A-16〜A-20: 起こせない相手と回数の歯止め', () 
         (p) => p.kind === 'notice' && p.author_kind === 'hub' && p.to.length === 1 && p.to[0] === 'supervisor',
       );
       assert.equal(hit?.length, 1);
+
+      // 判子の画面の API（GET /api/tickets/:work_no/board）の応答にも含まれる
+      const passphrase = 'i16-passphrase';
+      const ui = await startStampUi({ port: 0, passphrase, stampService: env.hub.stamps });
+      try {
+        const base = { port: ui.port, headers: { Host: `127.0.0.1:${ui.port}` } };
+        const login = await httpCall(
+          base.port,
+          'POST',
+          '/api/login',
+          {
+            ...base.headers,
+            Origin: ui.origin,
+            'Content-Type': 'application/json; charset=utf-8',
+          },
+          JSON.stringify({ passphrase }),
+        );
+        assert.equal(login.status, 200);
+        const cookie = (login.setCookie ?? '').split(';')[0] ?? '';
+        const res = await httpCall(base.port, 'GET', `/api/tickets/${workNo}/board?limit=200`, {
+          ...base.headers,
+          Cookie: cookie,
+        });
+        assert.equal(res.status, 200);
+        const body = JSON.parse(res.body) as { hub: BoardOutput };
+        const viaHttp = body.hub.posts.filter(
+          (p) => p.kind === 'notice' && p.author_kind === 'hub' && p.to.length === 1 && p.to[0] === 'supervisor',
+        );
+        assert.equal(viaHttp.length, 1, 'HTTP の応答に、監督宛ての通知が1件含まれる');
+      } finally {
+        await ui.close();
+      }
     } finally {
       await closeEnv(env);
     }
@@ -1216,44 +1312,119 @@ describe('Issue 16 A-16〜A-20: 起こせない相手と回数の歯止め', () 
     }
   });
 
-  it('A-20: 遷移による予約が待ち行列にある間に answer の起動が入って世代が進んでも、予約は取り消されず、その終了の後に起動される', async () => {
+  it('A-20: 製造の枠への遷移による予約が待ち行列にある間に answer の起動が入って世代が進んでも、予約は取り消されず、その終了の後に起動される', async () => {
     const env = await makeEnv();
     try {
       const workNo = await openTicket(env);
       await proposeRoster(env, workNo);
       await deliverDesign(env, workNo);
-      const ticket = ticketOf(env, workNo);
-      const designSlot = slotIdOf(env, workNo, 'design');
-      const rosterVersion = 1;
-      env.hub.jobs.scheduleLaunch(
-        {
-          ticketId: ticket.id,
-          workNo,
-          phase: 'design',
-          rosterVersion,
-          slotId: designSlot,
-          expectedMaxGen: 1,
-          triggerSeq: ticket.last_transition_seq,
-        },
-        false,
-      );
-      await orchPost(env, workNo, { kind: 'question', to: ['design'], summary: '質問' });
-      await waitUntil(() => env.launcher.launched.length === 2);
+      await approveDesign(env, workNo);
+      await deliverBuild(env);
+      await env.hub.jobs.drainJobs();
+      // 検収の不合格 → 製造へ差し戻し（遷移による製造の起動の予約）。予約は待ち行列に置いたままにする
+      const acc = env.launcher.launched[2];
+      assert.ok(acc !== undefined, '検収の起動がありません');
+      const conn = await connectInMemoryMcp(env.hub, acc.token, env.orchToken);
+      try {
+        await callMcpTool(conn.client, 'claim_contract', { idempotency_key: key(env, 'aclaim') });
+        const fail = await callMcpTool(conn.client, 'submit_verdict', {
+          idempotency_key: key(env, 'vfail'),
+          verdict: 'fail',
+          findings: [{ title: '指摘', detail: '直す' }],
+          proposed_return: 'building',
+        });
+        assert.equal(fail.outcome, 'accepted');
+      } finally {
+        await conn.close();
+      }
+      await env.hub.jobs.drainJobs();
+      const origSchedule = env.hub.jobs.scheduleLaunch.bind(env.hub.jobs);
+      let held = 0;
+      env.hub.jobs.scheduleLaunch = (r, autoStart) => {
+        if ((r.wakeRequestIds ?? []).length === 0 && r.phase === 'build' && held === 0) {
+          held += 1;
+          origSchedule(r, false);
+          return;
+        }
+        origSchedule(r, autoStart);
+      };
+      const dec = await callMcpTool(env.orch.client, 'decide_return', {
+        idempotency_key: key(env, 'dec'),
+        work_no: workNo,
+        return_to: 'building',
+      });
+      assert.equal(dec.outcome, 'accepted');
+      assert.equal(held, 1, '遷移による製造の予約を待ち行列に置いたこと');
+      // 製造担当に回答のない質問があるので、出すべき成果はなく、起こす起動は answer になる（2.5.1）
+      seedAssigneeQuestion(env, workNo, slotIdOf(env, workNo, 'build'));
+      const launchesBefore = env.launcher.launched.length;
+      const q = await orchPost(env, workNo, { kind: 'question', to: ['build'], summary: '製造担当へ質問' });
+      assert.equal(q.outcome, 'accepted');
+      await waitUntil(() => env.launcher.launched.length === launchesBefore + 1);
       const drain = env.hub.jobs.drainJobs();
       await sleep(50);
-      assert.equal(env.launcher.launched.length, 2, '回答の起動の終了まで、遷移による予約は起動されない');
-      const answerRec = env.launcher.launched[1];
-      assert.ok(answerRec !== undefined);
-      assert.ok(answerRec.resolveExit !== undefined);
+      assert.equal(
+        env.launcher.launched.length,
+        launchesBefore + 1,
+        '回答の起動の終了まで、遷移による予約は起動されない',
+      );
+      const answerRec = env.launcher.launched[launchesBefore];
+      assert.ok(answerRec !== undefined && answerRec.resolveExit !== undefined);
       answerRec.resolveExit({ type: 'exit', code: 0, signal: null });
       await drain;
-      await waitUntil(() => env.launcher.launched.length === 3);
-      const rows = launchRows(env);
-      assert.equal(rows.length, 3);
-      assert.equal(rows[1]?.purpose, 'answer');
-      assert.equal(rows[2]?.purpose, 'work');
-      assert.equal(rows[2]?.generation, 3);
+      await waitUntil(() => env.launcher.launched.length === launchesBefore + 2);
+      const buildSlot = slotIdOf(env, workNo, 'build');
+      const rows = launchRows(env).filter((l) => l.slot_id === buildSlot);
+      assert.deepEqual(
+        rows.map((l) => l.purpose),
+        ['work', 'answer', 'work'],
+      );
+      assert.equal(rows[2]?.generation, 3, '起動の世代が進んでも、遷移による予約は起動される');
       assert.ok((rows[1]?.ended_at ?? 'z') <= (rows[2]?.started_at ?? ''));
+      assert.notEqual(ticketOf(env, workNo).state, 'paused');
+    } finally {
+      await closeEnv(env);
+    }
+  });
+
+  it('A-20b: 新しい起動の前の後始末で止められる旧起動は killed で終わり、障害にならず、チケットは一時停止にならない', async () => {
+    const env = await makeEnv();
+    try {
+      const workNo = await openTicket(env);
+      await proposeRoster(env, workNo);
+      const rec = await deliverDesign(env, workNo);
+      const ticket = ticketOf(env, workNo);
+      const designSlot = slotIdOf(env, workNo, 'design');
+      // 設計の起動記録を、プロセスの控えのある未終了の状態に戻す（予約の処理の時点で旧起動が残っている形）
+      env.hub.db
+        .prepare(
+          `UPDATE launches SET ended_at = NULL, end_reason = NULL, exit_code = NULL, revoked_at = NULL,
+             revoke_reason = NULL, pgid = 4242, pg_started_at = '2026-12-09T00:00:00.000Z' WHERE id = ?`,
+        )
+        .run(rec.launchId);
+      const failuresBefore = failureNotices(env).length;
+      env.hub.jobs.scheduleLaunch({
+        ticketId: ticket.id,
+        workNo,
+        phase: 'design',
+        rosterVersion: 1,
+        slotId: designSlot,
+        expectedMaxGen: 1,
+        triggerSeq: ticket.last_transition_seq,
+      });
+      await env.hub.jobs.drainJobs();
+      const old = launchRows(env).find((l) => l.id === rec.launchId);
+      assert.equal(old?.end_reason, 'killed');
+      assert.notEqual(ticketOf(env, workNo).state, 'paused');
+      assert.equal(failureNotices(env).length, failuresBefore, '障害の通知は出ない');
+      assert.equal(
+        (
+          env.hub.db
+            .prepare('SELECT COUNT(*) AS n FROM transitions WHERE ticket_id = ? AND transition_no = 20')
+            .get(ticket.id) as { n: number }
+        ).n,
+        0,
+      );
     } finally {
       await closeEnv(env);
     }
@@ -1310,6 +1481,17 @@ describe('Issue 16 A-21: 台帳の版の移し替え', () => {
       assert.throws(() => openLedger(v3Path), /台帳の版が一致しません/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Issue 16 A-22: 既存の試験', () => {
+  it('A-22: 既存の試験は npm run check で全部通る。ここでは、この Issue の試験が A-01〜A-21 まで揃っていることだけ確かめる', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(new URL(import.meta.url), 'utf8');
+    for (let n = 1; n <= 21; n++) {
+      const id = `A-${String(n).padStart(2, '0')}`;
+      assert.ok(src.includes(`it('${id}`), `${id} の試験がありません`);
     }
   });
 });

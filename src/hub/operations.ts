@@ -2437,8 +2437,10 @@ export async function handleWaitForEvent(
   const lastEventId = page.length > 0 ? (page[page.length - 1]?.id ?? after) : after;
 
   // 統括へ返した最後の出来事を記録する（work_no 指定の呼出しでは更新しない。2.1）
-  if (input.work_no === undefined) {
-    ctx.events.markDelivered(lastEventId);
+  // 実際に返した投稿の最大 id だけを渡す。0件なら更新しない（after_event_id で通知を消させない）
+  const lastReturnedPostId = page.length > 0 ? page[page.length - 1]?.id : undefined;
+  if (input.work_no === undefined && lastReturnedPostId !== undefined) {
+    ctx.events.markDelivered(lastReturnedPostId);
   }
   const ticketIds = [...new Set(page.map((p) => p.ticket_id))];
   recordOperationLog(ctx.db, {
