@@ -1318,6 +1318,54 @@ describe('M1-1 本線の写しの受け入れテスト（自動06・07・08・09
     }
   });
 
+  it('自動17: setgid の付いた写しと mirrors/ は点検を通り、グループの w が付くと失敗する', async () => {
+    const savedUmask = process.umask();
+    const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'noraneko-auto17-')));
+    try {
+      process.umask(0o077);
+      const workRoot = path.join(tmpRoot, 'work');
+      const mirrorsDir = path.join(workRoot, 'mirrors');
+      const repoDir = path.join(tmpRoot, 'repo');
+      const mirrorDir = path.join(mirrorsDir, 'm.git');
+      mkdirSync(workRoot, { mode: 0o755 });
+      mkdirSync(mirrorsDir, { mode: 0o755 });
+      chmodSync(workRoot, 0o755);
+      chmodSync(mirrorsDir, 0o755);
+      initRepo(repoDir);
+
+      const port = createHubGitPort({
+        gitPath: GIT_PATH,
+        workRoot,
+        repositories: [{ repo_path: repoDir, mirror_path: mirrorDir, default_base_branch: 'main' }],
+        author: { name: 'Sup', email: 'sup@example.com' },
+      });
+      await port.prepareMirror({ repo_path: repoDir });
+
+      // 写しの最上位を setgid にする。付かなければ失敗とする（飛ばさない）
+      chmodSync(mirrorDir, 0o2755);
+      assert.equal(statSync(mirrorDir).mode & 0o2000, 0o2000, '写しの最上位に setgid が付いていること');
+      const res = await port.prepareMirror({ repo_path: repoDir });
+      assert.equal(res.created, false);
+      chmodSync(mirrorDir, 0o755);
+
+      // mirrors/ を setgid にしても成功する
+      chmodSync(mirrorsDir, 0o2755);
+      assert.equal(statSync(mirrorsDir).mode & 0o2000, 0o2000, 'mirrors/ に setgid が付いていること');
+      await port.prepareMirror({ repo_path: repoDir });
+      chmodSync(mirrorsDir, 0o755);
+
+      // setgid とグループの w（0o2775）は失敗する
+      chmodSync(mirrorDir, 0o2775);
+      assert.equal(statSync(mirrorDir).mode & 0o2000, 0o2000, '写しの最上位に setgid が付いていること');
+      await assert.rejects(() => port.prepareMirror({ repo_path: repoDir }));
+      chmodSync(mirrorDir, 0o755);
+      await port.prepareMirror({ repo_path: repoDir });
+    } finally {
+      process.umask(savedUmask);
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it('自動07: 送る範囲（main だけ送り secret ブランチのコミットを含めない・umask 077 権限維持）', async () => {
     const savedUmask = process.umask();
     const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'noraneko-auto07-')));

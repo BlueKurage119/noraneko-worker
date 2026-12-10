@@ -13,6 +13,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -1400,6 +1401,115 @@ describe('M1-1 起動係の受け入れテスト（自動03・04・05）', () =>
         run_id: 4,
       })) as { items: { ok: boolean; output_b64?: string }[] };
       assert.equal(checkRes.items[0]?.ok, true, JSON.stringify(checkRes));
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('自動18: 組違いの verify-access は確認用ファイルを一時的にも作らない（mtime で観測）', async () => {
+    const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'noraneko-auto18-')));
+    try {
+      const workRoot = path.join(tmpRoot, 'work');
+      const mirrorsDir = path.join(workRoot, 'mirrors');
+      const mirrorOk = path.join(mirrorsDir, 'ok.git');
+      const mirrorOther = path.join(mirrorsDir, 'other.git');
+      const srcRepo = path.join(tmpRoot, 'src');
+      const missingSrcRepo = path.join(tmpRoot, 'missing-src');
+      mkdirSync(workRoot, { mode: 0o755 });
+      mkdirSync(mirrorsDir, { mode: 0o755 });
+      mkdirSync(srcRepo, { mode: 0o755 });
+      initGitRepo(srcRepo);
+      execFileSync(GIT_PATH, ['init', '--bare', '--template=', '--initial-branch=noraneko-mirror-unborn', mirrorOk]);
+      execFileSync(GIT_PATH, ['init', '--bare', '--template=', '--initial-branch=noraneko-mirror-unborn', mirrorOther]);
+
+      const rawCfg = {
+        work_root: workRoot,
+        mirrors: [
+          { mirror_path: mirrorOk, source_repo_path: srcRepo },
+          { mirror_path: mirrorOther, source_repo_path: missingSrcRepo },
+        ],
+        git_path: GIT_PATH,
+        path: [path.dirname(GIT_PATH), path.dirname(process.execPath), '/usr/bin', '/bin'],
+        clis: {
+          claude: {
+            executable: FAKE_CLI,
+            models: [],
+            allowed_tools: ['Read'],
+            mcp_file: { kind: 'launch_dir', rel_path: 'claude-mcp.json' },
+          },
+          codex: { executable: FAKE_CLI, models: [] },
+          copilot: {
+            executable: FAKE_CLI,
+            models: [],
+            mcp_file: { kind: 'launch_dir', rel_path: 'copilot-mcp.json' },
+          },
+          agy: {
+            executable: FAKE_CLI,
+            models: [],
+            skip_permissions: true,
+            mcp_file: { kind: 'clone', rel_path: '.agents/mcp_config.json' },
+          },
+        },
+        write_file: {
+          clone: ['.agents/mcp_config.json'],
+          launch_dir: ['claude-mcp.json', 'copilot-mcp.json'],
+        },
+        check_executables: [FAKE_CHECK],
+      };
+      const deps = createLauncherDeps({ config: validateLauncherConfigObject(rawCfg) });
+      const rawCfgPath = path.join(tmpRoot, 'launcher-config-auto18.json');
+      writeFileSync(rawCfgPath, JSON.stringify(rawCfg, null, 2), 'utf8');
+
+      const watched = [mirrorOk, path.join(mirrorOk, 'objects'), path.join(mirrorOk, 'refs', 'heads')];
+      const past = new Date('2000-01-01T00:00:00Z');
+      const resetMtimes = (): bigint[] => {
+        for (const dir of watched) {
+          utimesSync(dir, past, past);
+        }
+        return watched.map((dir) => statSync(dir, { bigint: true }).mtimeNs);
+      };
+      const currentMtimes = (): bigint[] => watched.map((dir) => statSync(dir, { bigint: true }).mtimeNs);
+
+      // 組違い（runMainCli と dispatchStandardOperation の両方）
+      const fixed = resetMtimes();
+      const mismatchCli = await runMainCli(
+        ['--config', rawCfgPath, 'verify-access'],
+        JSON.stringify({ mirror_path: mirrorOk, source_repo_path: missingSrcRepo }),
+      );
+      assert.equal(mismatchCli.code, 1);
+      assert.equal(LauncherErr.parse(JSON.parse(mismatchCli.stdout)).error.code, 'path_not_allowed');
+      await assert.rejects(
+        () =>
+          dispatchStandardOperation(deps, 'verify-access', {
+            mirror_path: mirrorOk,
+            source_repo_path: missingSrcRepo,
+          }),
+        (err: unknown) => (err as { code?: string }).code === 'path_not_allowed',
+      );
+      assert.deepEqual(currentMtimes(), fixed, '組違いでは3つのディレクトリの mtime が変わらないこと');
+
+      // 観測の方法そのものが効くことの確かめ：組の合った要求では3つとも変わる
+      const fixed2 = resetMtimes();
+      await dispatchStandardOperation(deps, 'verify-access', {
+        mirror_path: mirrorOk,
+        source_repo_path: srcRepo,
+      });
+      const after = currentMtimes();
+      for (let i = 0; i < watched.length; i += 1) {
+        assert.notEqual(after[i], fixed2[i], `組の合った要求で mtime が変わること(dispatch): ${watched[i]}`);
+      }
+
+      // runMainCli（別のプロセス）の経路でも変わる
+      const fixed3 = resetMtimes();
+      const okCli = await runMainCli(
+        ['--config', rawCfgPath, 'verify-access'],
+        JSON.stringify({ mirror_path: mirrorOk, source_repo_path: srcRepo }),
+      );
+      assert.equal(okCli.code, 0, okCli.stdout);
+      const afterCli = currentMtimes();
+      for (let i = 0; i < watched.length; i += 1) {
+        assert.notEqual(afterCli[i], fixed3[i], `組の合った要求で mtime が変わること(CLI): ${watched[i]}`);
+      }
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

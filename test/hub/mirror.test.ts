@@ -814,4 +814,294 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('自動19: deleteMirrorRefs が呼ばれた時点で、チケットが done で遷移 No.14 が記録済みである（正常・消去失敗の両方）', async () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'nrk-auto19-hub-'));
+    try {
+      const clock = new FakeClock();
+      const sharedCalls: PortCallRecord[] = [];
+      const git = new FakeHubGitPort(sharedCalls);
+      const launcher = new FakeLauncherPort(git, sharedCalls);
+      const dbPath = path.join(tmpRoot, 'ledger.db');
+      const hub = createHub({
+        dbPath,
+        config: makeTestConfig(),
+        orchestratorTokenHash: hashToken('orch-secret-token-auto19'),
+        hubHomeDir: tmpRoot,
+        launcher,
+        git,
+        workerRuntime: createTestWorkerRuntime(tmpRoot),
+        now: clock.now,
+        startPeriodicMergeCheck: false,
+      });
+      try {
+        const projId = (hub.db.prepare('SELECT id FROM projects WHERE name = ?').get('demo') as { id: number }).id;
+        const now = clock.now();
+        let workSeq = 200;
+        const prepareAwaitingMerge = (workNo: WorkNo) => {
+          workSeq += 1;
+          const tRes = hub.db
+            .prepare(
+              `INSERT INTO tickets (project_id, work_seq, work_no, requirement, acceptance_json, base_branch, work_branch, created_by, state, route, return_count, last_transition_seq, accepted_commit, created_at, updated_at)
+               VALUES (?, ?, ?, 'req', '["ok"]', 'main', ?, 'supervisor', 'awaiting_merge', 'normal', 0, 1, ?, ?, ?)`,
+            )
+            .run(projId, workSeq, workNo, `noraneko/${workNo}`, COMMIT_BASE, now, now);
+          return Number(tRes.lastInsertRowid);
+        };
+        git.mergeEvidenceValue = {
+          base_head: COMMIT_MERGE_1,
+          merged: true,
+          how: 'merge_commit',
+          merge_commit: COMMIT_MERGE_1,
+          work_side_head: COMMIT_BASE,
+          committer: { name: 'Supervisor', email: 'supervisor@example.invalid' },
+          by_supervisor: true,
+          commits_after_accept: [],
+        };
+
+        // 呼ばれた時点の台帳を、テストの変数に控える（本番のコードには口を足さない）
+        const observed: { work_no: string; state: string | null; transitions: { transition_no: number }[] }[] = [];
+        // ハブの書込みとは別の読取り専用の接続で読む（WAL なので、コミット済みの値だけが見える）
+        git.onDeleteMirrorRefs = (req) => {
+          const reader = new DatabaseSync(dbPath, { readOnly: true });
+          try {
+            const row = reader.prepare('SELECT id, state FROM tickets WHERE work_no = ?').get(req.work_no) as
+              | { id: number; state: string }
+              | undefined;
+            const trs =
+              row === undefined
+                ? []
+                : (reader
+                    .prepare("SELECT transition_no FROM transitions WHERE ticket_id = ? AND to_state = 'done'")
+                    .all(row.id) as { transition_no: number }[]);
+            observed.push({ work_no: req.work_no, state: row?.state ?? null, transitions: trs });
+          } finally {
+            reader.close();
+          }
+        };
+
+        // 1. 正常
+        prepareAwaitingMerge('NRK-0000014');
+        git.mirrorRefs.set('refs/heads/noraneko/NRK-0000014', COMMIT_BASE);
+        await hub.jobs.runMergeCheckOnce();
+        await waitFor(() => observed.some((o) => o.work_no === 'NRK-0000014'));
+
+        // 2. 消去失敗
+        prepareAwaitingMerge('NRK-0000021');
+        git.failDeleteMirrorRefs = true;
+        await hub.jobs.runMergeCheckOnce();
+        await waitFor(() => observed.some((o) => o.work_no === 'NRK-0000021'));
+
+        for (const workNo of ['NRK-0000014', 'NRK-0000021']) {
+          const hits = observed.filter((o) => o.work_no === workNo);
+          assert.equal(hits.length, 1, `${workNo}: 呼ばれた回数`);
+          assert.equal(hits[0]?.state, 'done', `${workNo}: 呼ばれた時点で done`);
+          assert.equal(hits[0]?.transitions.length, 1, `${workNo}: to_state = done の遷移が1件`);
+          assert.equal(hits[0]?.transitions[0]?.transition_no, 14, `${workNo}: transition_no = 14`);
+        }
+      } finally {
+        await hub.close();
+      }
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('自動20: 起動を止める途中で startHttp・startUi が一度も呼ばれない（4つの場合）', async () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'nrk-auto20-hub-'));
+    try {
+      const runFailBoot = async (
+        setup: (git: FakeHubGitPort, launcher: FakeLauncherPort) => void,
+        expected: RegExp,
+      ) => {
+        const home = path.join(tmpRoot, `hub-fail-${Math.random().toString(16).slice(2, 8)}`);
+        mkdirSync(home, { mode: 0o700 });
+        chmodSync(home, 0o700);
+        const mPort = await allocateFreePort();
+        const uPort = await allocateFreePort();
+        writeFileSync(
+          path.join(home, 'hub-config.json'),
+          JSON.stringify(makeTestConfig({ mcp_port: mPort, ui_port: uPort })),
+          { mode: 0o600 },
+        );
+        chmodSync(path.join(home, 'hub-config.json'), 0o600);
+
+        const git = new FakeHubGitPort();
+        const launcher = new FakeLauncherPort(git);
+        setup(git, launcher);
+
+        let closeDone = false;
+        let hubRef: ReturnType<typeof createHub> | null = null;
+        let startHttpCount = 0;
+        let startUiCount = 0;
+        await assert.rejects(
+          () =>
+            startMain({
+              env: { ...process.env, NORANEKO_HOME_DIR: home },
+              git,
+              launcher,
+              workerRuntime: createTestWorkerRuntime(tmpRoot),
+              startUi: async () => {
+                startUiCount += 1;
+                return async () => undefined;
+              },
+              startPeriodicMergeCheck: false,
+              createHub: (opts) => {
+                const h = createHub(opts);
+                hubRef = h;
+                const origClose = h.close.bind(h);
+                const origStartHttp = h.startHttp.bind(h);
+                return {
+                  ...h,
+                  startHttp: async (port?: number) => {
+                    startHttpCount += 1;
+                    return origStartHttp(port);
+                  },
+                  close: async () => {
+                    await origClose();
+                    closeDone = true;
+                  },
+                };
+              },
+            }),
+          expected,
+        );
+        assert.equal(closeDone, true, '台帳の close() が正常に戻っていること');
+        assert.ok(hubRef !== null);
+        const closedHub: ReturnType<typeof createHub> = hubRef;
+        assert.throws(() => closedHub.db.prepare('SELECT 1').get(), '閉じた後の台帳は使えないこと');
+        assert.equal(startHttpCount, 0, 'startHttp が一度も呼ばれないこと');
+        assert.equal(startUiCount, 0, 'startUi が一度も呼ばれないこと');
+        assert.equal(await canConnectTcp(mPort), false, 'MCP の待受けが始まっていないこと');
+      };
+
+      await runFailBoot((_g, l) => {
+        l.overrideVerifyAccess = () => ({
+          ok: true,
+          result: { mirror_readable: true, mirror_writable: true, source_readable: false, probes: [] },
+        });
+      }, /権限が要件を満たしません/);
+      await runFailBoot((g) => {
+        g.failPrepareMirror = true;
+      }, /prepareMirror 強制失敗/);
+      await runFailBoot((g) => {
+        g.mirrorRefs.set('refs/heads/unknown-ref', COMMIT_BASE);
+        g.failDeleteMirrorRef = true;
+      }, /deleteMirrorRef 強制失敗/);
+      await runFailBoot((g) => {
+        g.mirrorRefs.set('refs/heads/noraneko/NRK-0000099', COMMIT_BASE);
+        g.failDeleteMirrorRefs = true;
+      }, /deleteMirrorRefs 強制失敗/);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('自動21: worker_runtime を省けるのは git と workerRuntime の両方を差し込む起動だけ', async () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'nrk-auto21-hub-'));
+    try {
+      const prepareHome = async () => {
+        const home = path.join(tmpRoot, `hub-${Math.random().toString(16).slice(2, 8)}`);
+        mkdirSync(home, { mode: 0o700 });
+        chmodSync(home, 0o700);
+        const mPort = await allocateFreePort();
+        const uPort = await allocateFreePort();
+        // worker_runtime のない設定
+        writeFileSync(
+          path.join(home, 'hub-config.json'),
+          JSON.stringify(makeTestConfig({ mcp_port: mPort, ui_port: uPort })),
+          { mode: 0o600 },
+        );
+        chmodSync(path.join(home, 'hub-config.json'), 0o600);
+        return { home, mPort };
+      };
+
+      const reason = /通常起動には hub-config\.json の worker_runtime が必須です/;
+      const makeCounters = () => {
+        const c = { startHttp: 0, startUi: 0 };
+        return {
+          c,
+          startUi: async () => {
+            c.startUi += 1;
+            return async () => undefined;
+          },
+          createHub: ((opts: Parameters<typeof createHub>[0]) => {
+            const h = createHub(opts);
+            const orig = h.startHttp.bind(h);
+            return {
+              ...h,
+              startHttp: async (port?: number) => {
+                c.startHttp += 1;
+                return orig(port);
+              },
+            };
+          }) as typeof createHub,
+        };
+      };
+
+      // ① git だけを差し込む
+      {
+        const { home, mPort } = await prepareHome();
+        const git = new FakeHubGitPort();
+        const k = makeCounters();
+        await assert.rejects(
+          () =>
+            startMain({
+              env: { ...process.env, NORANEKO_HOME_DIR: home },
+              git,
+              launcher: new FakeLauncherPort(git),
+              startUi: k.startUi,
+              createHub: k.createHub,
+              startPeriodicMergeCheck: false,
+            }),
+          reason,
+        );
+        assert.equal(k.c.startHttp, 0, '①: startHttp が呼ばれないこと');
+        assert.equal(k.c.startUi, 0, '①: startUi が呼ばれないこと');
+        assert.equal(await canConnectTcp(mPort), false, '①: MCP の待受けが始まっていないこと');
+      }
+
+      // ② workerRuntime だけを差し込む
+      {
+        const { home, mPort } = await prepareHome();
+        const k = makeCounters();
+        await assert.rejects(
+          () =>
+            startMain({
+              env: { ...process.env, NORANEKO_HOME_DIR: home },
+              launcher: new FakeLauncherPort(new FakeHubGitPort()),
+              workerRuntime: createTestWorkerRuntime(tmpRoot),
+              startUi: k.startUi,
+              createHub: k.createHub,
+              startPeriodicMergeCheck: false,
+            }),
+          reason,
+        );
+        assert.equal(k.c.startHttp, 0, '②: startHttp が呼ばれないこと');
+        assert.equal(k.c.startUi, 0, '②: startUi が呼ばれないこと');
+        assert.equal(await canConnectTcp(mPort), false, '②: MCP の待受けが始まっていないこと');
+      }
+
+      // ③ 両方を差し込む
+      {
+        const { home } = await prepareHome();
+        const git = new FakeHubGitPort();
+        const handle = await startMain({
+          env: { ...process.env, NORANEKO_HOME_DIR: home },
+          git,
+          launcher: new FakeLauncherPort(git),
+          workerRuntime: createTestWorkerRuntime(tmpRoot),
+          startUi: async () => async () => undefined,
+          startPeriodicMergeCheck: false,
+        });
+        try {
+          assert.ok(handle.mcpPort > 0);
+        } finally {
+          await handle.close();
+        }
+      }
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

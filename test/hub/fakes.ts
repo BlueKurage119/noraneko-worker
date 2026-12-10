@@ -128,6 +128,8 @@ export class FakeHubGitPort implements HubGitPort {
   failNextSendToMirror = false;
   failDeleteMirrorRefs = false;
   failDeleteMirrorRef = false;
+  // deleteMirrorRefs の呼出しの時点（記録の後、強制失敗の前）で呼ぶ観測用の関数（テストの側だけが設定する）
+  onDeleteMirrorRefs: ((req: { repo_path: string; work_no: WorkNo }) => void) | null = null;
   overrideFetchResult: ((req: FetchDeliveryRequest) => FetchDeliveryResult | null) | null = null;
   // 設定すると、mergeEvidence の応答をこの Promise の解決まで遅らせる
   mergeEvidenceGate: Promise<void> | null = null;
@@ -270,6 +272,9 @@ export class FakeHubGitPort implements HubGitPort {
       op: 'deleteMirrorRefs',
       detail: { repo_path: req.repo_path, work_no: req.work_no },
     });
+    if (this.onDeleteMirrorRefs !== null) {
+      this.onDeleteMirrorRefs(req);
+    }
     if (this.failDeleteMirrorRefs) {
       throw new Error('deleteMirrorRefs 強制失敗');
     }
