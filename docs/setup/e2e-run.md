@@ -144,7 +144,17 @@ sudo -u "$NRK_WORKER" find "${NRK_WORK_ROOT}/checks" -mindepth 1 -depth -delete
 find "${NRK_WORK_ROOT}/clones" -maxdepth 1 -name 'verify-*' -exec sudo rm -rf {} +
 ```
 
-ハブが止まっていること（4.2 の `lsof` で待受けが無いこと）を確かめてから行う。最初のコマンドの表示が、確認スクリプトの残り（数字の名前のフォルダーと、その中の接続設定）だけであることを確かめてから、続く3行を実行する。ほかに見覚えのないものがあれば、消さずに統括へ知らせる。通しをやり直すときに新しいハブ領域（新しい台帳）を使う場合は、作業番号が最初の番号（`NRK-0000013`。`NRK-` に6桁の通番と1桁の検査数字）から振り直されるので、前回の通しが残した `clones/<作業番号>` も、4.2 の5.で終了を確かめたうえで片付けてから始める。
+ハブが止まっていること（4.2 の `lsof` で待受けが無いこと）を確かめてから行う。最初のコマンドの表示が、確認スクリプトの残り（数字の名前のフォルダーと、その中の接続設定）だけであることを確かめてから、続く3行を実行する。ほかに見覚えのないものがあれば、消さずに統括へ知らせる。
+
+**2回目以降の通しの前**：新しいハブ領域（新しい台帳）でも、作業番号は `NRK-0000013` から振り直される。前回の通しが残した `clones/NRK-…` があると、新しいチケットのクローンと名前がぶつかる。前回のハブが止まっていること（4.2 の 3. で待受けが無く、`remaining: 0`）を確かめてから、前回分のクローンを片付ける。クローンは受注者の持ち物なので、`sudo` で消す。
+
+```sh
+ls -la "${NRK_WORK_ROOT}/clones"
+```
+```sh
+find "${NRK_WORK_ROOT}/clones" -mindepth 1 -maxdepth 1 -name 'NRK-*' -exec sudo rm -rf {} +
+```
+通しをやり直すときに新しいハブ領域（新しい台帳）を使う場合は、作業番号が最初の番号（`NRK-0000013`。`NRK-` に6桁の通番と1桁の検査数字）から振り直されるので、前回の通しが残した `clones/<作業番号>` も、4.2 の5.で終了を確かめたうえで片付けてから始める。
 
 ### 2.4 設定ファイルと統括 MCP 設定の作成
 
@@ -281,7 +291,7 @@ NRK_MERGE_COMMIT="$("$NRK_GIT" -C "$NRK_TEST_REPO" rev-parse HEAD)" && export NR
 lsof -nP -iTCP:47100 -sTCP:LISTEN || true
 lsof -nP -iTCP:47101 -sTCP:LISTEN || true
 "$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { console.log(db.prepare("SELECT id, cli, pgid, ended_at, end_reason FROM launches ORDER BY id").all()); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"
-for pgid in $("$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { const rows = db.prepare("SELECT DISTINCT pgid FROM launches WHERE pgid IS NOT NULL ORDER BY pgid").all(); process.stdout.write(rows.map((r) => String(r.pgid)).join(" ")); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"); do echo "=== PGID $pgid ==="; ps -axo pid,pgid,command | awk -v g="$pgid" '$2 == g'; done
+"$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; import { execFileSync } from "node:child_process"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); let pgids; try { pgids = db.prepare("SELECT DISTINCT pgid FROM launches WHERE pgid IS NOT NULL").all().map((r) => Number(r.pgid)); } finally { db.close(); } const rows = execFileSync("/bin/ps", ["-axo", "pid=,pgid=,command="], { encoding: "utf8" }).split("\n").map((l) => l.trim().split(/\s+/)).filter((c) => c.length >= 2 && pgids.includes(Number(c[1]))); console.log({ pgids, remaining: rows.length }); for (const r of rows) console.log(r.join(" ")); if (rows.length > 0) process.exitCode = 1;' "${NORANEKO_HOME_DIR}/ledger.db"
 ```
 
 4. **M-05（承認記録連鎖の検証）**：ハブ停止後、リポジトリルートで台帳を読取り専用に開き、`verifyApprovalChain` の検証結果（`ok: true` と `count`）および同じ台帳上の設計承認（`design_approval`）と合格判定（`acceptance_pass`）の記録番号 `seq` を取得し、両方の記録番号が検証対象（`1..count`）に含まれることを照合する。
@@ -298,12 +308,15 @@ sudo find "${NRK_WORK_ROOT}/launches" -maxdepth 2 -type f
 sudo find "${NRK_WORK_ROOT}/clones" -maxdepth 4 -path "*/.agents/mcp_config.json"
 ```
 
-確認した起動 ID・クローンパスごとに、`rm -rf` は使わず、対象ファイルを個別に指定して `sudo rm -f` と `sudo rmdir` で削除する（`<LAUNCH_ID>` と `<CLONE_PATH>` は上で確認した個別の値に置き換えて実行する）。
+3. で `remaining: 0` を確かめてから、次の2行を1行ずつ実行する。どちらも、台帳で終了を確かめた起動（`ended_at` と `end_reason` がある起動）だけを対象にし、起動 ID とクローンのパスを台帳から取るので、値を手で置き換える必要はない。1行目は起動ごとのフォルダー（`brief.json` と接続設定）を、2行目は AGY のクローン内の接続設定を消す。`rm -rf` は使わない。
 
 ```sh
-sudo rm -f "${NRK_WORK_ROOT}/launches/<LAUNCH_ID>/brief.json" "${NRK_WORK_ROOT}/launches/<LAUNCH_ID>/claude-mcp.json" "${NRK_WORK_ROOT}/launches/<LAUNCH_ID>/copilot-mcp.json"
-sudo rm -f "<CLONE_PATH>/.agents/mcp_config.json"
-sudo rmdir "${NRK_WORK_ROOT}/launches/<LAUNCH_ID>"
+for id in $("$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { process.stdout.write(db.prepare("SELECT id FROM launches WHERE ended_at IS NOT NULL AND end_reason IS NOT NULL ORDER BY id").all().map((r) => String(r.id)).join(" ")); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"); do echo "launch ${id}"; sudo rm -f "${NRK_WORK_ROOT}/launches/${id}/brief.json" "${NRK_WORK_ROOT}/launches/${id}/claude-mcp.json" "${NRK_WORK_ROOT}/launches/${id}/copilot-mcp.json"; sudo rmdir "${NRK_WORK_ROOT}/launches/${id}"; done
 ```
+```sh
+for clone in $("$NRK_NODE" --input-type=module -e 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { process.stdout.write(db.prepare("SELECT DISTINCT c.path AS p FROM launches l JOIN clones c ON c.id = l.clone_id WHERE l.cli = ? AND l.ended_at IS NOT NULL AND l.end_reason IS NOT NULL").all("agy").map((r) => r.p).join(" ")); } finally { db.close(); }' "${NORANEKO_HOME_DIR}/ledger.db"); do echo "clone ${clone}"; sudo rm -f "${clone}/.agents/mcp_config.json"; done
+```
+
+`rmdir` が「空でない」と出たら、そのフォルダーには台帳にない残りがある。消さずに統括へ知らせる。起動行の登録前に中止したもの（5. の最初のコマンドの `pre_launch_aborts` に出て、`launches` に行がないもの）は、起動 ID が台帳に無いので、この2行では消えない。`sudo find "${NRK_WORK_ROOT}/launches" -maxdepth 2 -type f` で残りを見て、統括へ知らせる。
 
 6. 試行をやり直す場合は、新規チケットを使うか、別の試験用本線・ハブ領域を用意する。
