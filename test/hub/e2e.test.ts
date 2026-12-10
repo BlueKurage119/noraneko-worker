@@ -88,6 +88,7 @@ function wrapLauncher(base: LauncherPort, overrides: Partial<LauncherPort>): Lau
     runChecks: overrides.runChecks ?? ((req) => base.runChecks(req)),
     killProcessGroup: overrides.killProcessGroup ?? ((req) => base.killProcessGroup(req)),
     verifyInstructions: overrides.verifyInstructions ?? ((req) => base.verifyInstructions(req)),
+    verifyAccess: overrides.verifyAccess ?? ((req) => base.verifyAccess(req)),
   };
 }
 
@@ -140,7 +141,10 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       const repoB = path.join(tmpRoot, 'repo-b');
       mkdirSync(hubHome, { mode: 0o700 });
       chmodSync(hubHome, 0o700);
-      mkdirSync(workRoot, { mode: 0o700 });
+      mkdirSync(workRoot, { mode: 0o755 });
+      chmodSync(workRoot, 0o755);
+      mkdirSync(path.join(workRoot, 'mirrors'), { mode: 0o755 });
+      chmodSync(path.join(workRoot, 'mirrors'), 0o755);
       mkdirSync(workerHome, { mode: 0o700 });
       initGitRepo(repoA);
       initGitRepo(repoB);
@@ -161,6 +165,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
               {
                 name: 'proj-a',
                 repo_path: repoA,
+                mirror_path: path.join(workRoot, 'mirrors', 'proj-a.git'),
                 default_base_branch: 'main',
                 supervisor_git: { name: 'Sup A', email: 'sup-a@example.invalid' },
                 checks: [],
@@ -218,6 +223,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
               {
                 name: 'proj-a',
                 repo_path: repoA,
+                mirror_path: path.join(workRoot, 'mirrors', 'proj-a.git'),
                 default_base_branch: 'main',
                 supervisor_git: { name: 'Sup A', email: 'sup-a@example.invalid' },
                 checks: [],
@@ -225,6 +231,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
               {
                 name: 'proj-a-dup',
                 repo_path: repoALink,
+                mirror_path: path.join(workRoot, 'mirrors', 'proj-a-dup.git'),
                 default_base_branch: 'main',
                 supervisor_git: { name: 'Sup B', email: 'sup-b@example.invalid' },
                 checks: [],
@@ -280,6 +287,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
             {
               name: 'proj-a',
               repo_path: repoA,
+              mirror_path: path.join(workRoot, 'mirrors', 'proj-a.git'),
               default_base_branch: 'main',
               supervisor_git: { name: 'Supervisor A', email: 'sup-a@example.invalid' },
               checks: [{ name: 'unit', argv: [process.execPath, '-v'], required: true, timeout_ms: 5000 }],
@@ -287,6 +295,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
             {
               name: 'proj-b',
               repo_path: repoB,
+              mirror_path: path.join(workRoot, 'mirrors', 'proj-b.git'),
               default_base_branch: 'main',
               supervisor_git: { name: 'Supervisor B', email: 'sup-b@example.invalid' },
               checks: [{ name: 'unit', argv: [process.execPath, '-v'], required: true, timeout_ms: 5000 }],
@@ -402,7 +411,12 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
           `const recordPath = ${JSON.stringify(fakeSudoRecordPath)};`,
           'const stdinText = readFileSync(0, "utf8");',
           'writeFileSync(recordPath, JSON.stringify({ argv: process.argv.slice(2), stdin: stdinText }), "utf8");',
-          'process.stdout.write(JSON.stringify({ ok: true, result: { head: "0000000000000000000000000000000000000000", branch: "main", dirty_tracked: false } }) + "\\n");',
+          'const op = process.argv[process.argv.length - 1];',
+          'if (op === "verify-access") {',
+          '  process.stdout.write(JSON.stringify({ ok: true, result: { mirror_readable: true, mirror_writable: false, source_readable: false, probes: [{ name: "mirror_read_refs", outcome: "allowed" }, { name: "mirror_create_top", outcome: "denied" }, { name: "mirror_create_objects", outcome: "denied" }, { name: "mirror_create_refs", outcome: "denied" }, { name: "mirror_open_config_write", outcome: "denied" }, { name: "source_list", outcome: "denied" }, { name: "source_open_head", outcome: "denied" }] } }) + "\\n");',
+          '} else {',
+          '  process.stdout.write(JSON.stringify({ ok: true, result: { head: "0000000000000000000000000000000000000000", branch: "main", dirty_tracked: false } }) + "\\n");',
+          '}',
         ].join('\n'),
         { mode: 0o755 },
       );
@@ -420,6 +434,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
             {
               name: 'proj-a',
               repo_path: repoA,
+              mirror_path: path.join(workRoot, 'mirrors', 'proj-a.git'),
               default_base_branch: 'main',
               supervisor_git: { name: 'Supervisor A', email: 'sup-a@example.invalid' },
               checks: [],
@@ -1411,7 +1426,11 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       const stateDir = path.join(tmpRoot, 'cli-state');
       mkdirSync(hubHome, { mode: 0o700 });
       chmodSync(hubHome, 0o700);
-      mkdirSync(workRoot, { mode: 0o700 });
+      mkdirSync(workRoot, { mode: 0o755 });
+      chmodSync(workRoot, 0o755);
+      const mirrorPath = path.join(workRoot, 'mirrors', 'demo.git');
+      mkdirSync(path.join(workRoot, 'mirrors'), { mode: 0o755 });
+      chmodSync(path.join(workRoot, 'mirrors'), 0o755);
       mkdirSync(workerHome, { mode: 0o700 });
       mkdirSync(stateDir, { mode: 0o700 });
       initGitRepo(repoPath);
@@ -1610,7 +1629,7 @@ if (phase === 'design') {
         launcherConfigPath,
         JSON.stringify({
           work_root: workRoot,
-          repositories: [repoPath],
+          mirrors: [{ mirror_path: mirrorPath, source_repo_path: repoPath }],
           git_path: GIT_PATH,
           path: wr.path,
           write_file: {
@@ -1645,9 +1664,28 @@ if (phase === 'design') {
         { mode: 0o600 },
       );
 
-      const realLauncherPort = createLauncherPort({
+      const baseRealLauncherPort = createLauncherPort({
         executable: process.execPath,
         fixedArgs: [LAUNCHER_MAIN_TS, '--config', launcherConfigPath],
+      });
+      const realLauncherPort = wrapLauncher(baseRealLauncherPort, {
+        verifyAccess: async () => ({
+          ok: true,
+          result: {
+            mirror_readable: true,
+            mirror_writable: false,
+            source_readable: false,
+            probes: [
+              { name: 'mirror_read_refs', outcome: 'allowed' },
+              { name: 'mirror_create_top', outcome: 'denied' },
+              { name: 'mirror_create_objects', outcome: 'denied' },
+              { name: 'mirror_create_refs', outcome: 'denied' },
+              { name: 'mirror_open_config_write', outcome: 'denied' },
+              { name: 'source_list', outcome: 'denied' },
+              { name: 'source_open_head', outcome: 'denied' },
+            ],
+          },
+        }),
       });
 
       const mcpPort = await allocateFreePort();
@@ -1671,6 +1709,7 @@ if (phase === 'design') {
             {
               name: 'demo',
               repo_path: repoPath,
+              mirror_path: mirrorPath,
               default_base_branch: 'main',
               supervisor_git: { name: 'Supervisor', email: 'supervisor@example.invalid' },
               checks: [

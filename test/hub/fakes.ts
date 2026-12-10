@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
-import type { Commit, HubConfig, IsoTime } from '../../src/contracts/common.ts';
+import type { Commit, HubConfig, IsoTime, WorkNo } from '../../src/contracts/common.ts';
 import type { Envelope } from '../../src/contracts/envelope.ts';
 import type {
   CloneStatusRequest,
@@ -18,6 +18,8 @@ import type {
   MakeDeliveryCommitResult,
   RunChecksRequest,
   RunChecksResult,
+  VerifyAccessRequest,
+  VerifyAccessResult,
   VerifyInstructionsRequest,
   VerifyInstructionsResult,
   WriteFileRequestInput,
@@ -33,6 +35,7 @@ import type {
   LauncherResult,
   MergeEvidence,
   MergeEvidenceRequest,
+  SendToMirrorResult,
 } from '../../src/contracts/ports.ts';
 import type { HubInstance } from '../../src/hub/hub.ts';
 import { authenticateBearerToken, hashToken, type WorkerRuntime } from '../../src/hub/index.ts';
@@ -67,6 +70,7 @@ export function makeTestConfig(overrides: Partial<HubConfig> = {}): HubConfig {
       {
         name: 'demo',
         repo_path: '/tmp/noraneko-demo-repo',
+        mirror_path: '/tmp/noraneko-work/mirrors/demo.git',
         default_base_branch: 'main',
         supervisor_git: { name: 'Supervisor', email: 'supervisor@example.invalid' },
         checks: [
@@ -117,8 +121,13 @@ export class FakeHubGitPort implements HubGitPort {
   readonly branches = new Map<string, Commit>();
   readonly files = new Map<string, string>();
   readonly fetchedRefs = new Map<string, { commit: Commit; parents: Commit[]; trailer: string | null }>();
+  readonly mirrorRefs = new Map<string, Commit>();
   failNextFetchCount = 0;
   failAdvanceBranch = false;
+  failPrepareMirror = false;
+  failNextSendToMirror = false;
+  failDeleteMirrorRefs = false;
+  failDeleteMirrorRef = false;
   overrideFetchResult: ((req: FetchDeliveryRequest) => FetchDeliveryResult | null) | null = null;
   // 設定すると、mergeEvidence の応答をこの Promise の解決まで遅らせる
   mergeEvidenceGate: Promise<void> | null = null;
@@ -231,6 +240,59 @@ export class FakeHubGitPort implements HubGitPort {
     this.calls.push({ port: 'git', op: 'readFileAt', commit: req.commit, detail: { path: req.path } });
     return this.files.get(`${req.commit}:${req.path}`) ?? null;
   }
+
+  async prepareMirror(req: { repo_path: string }): Promise<{ created: boolean }> {
+    this.calls.push({ port: 'git', op: 'prepareMirror', detail: { repo_path: req.repo_path } });
+    if (this.failPrepareMirror) {
+      throw new Error('prepareMirror 強制失敗');
+    }
+    return { created: false };
+  }
+
+  async sendToMirror(req: { repo_path: string; commit: Commit; ref: string }): Promise<SendToMirrorResult> {
+    this.calls.push({
+      port: 'git',
+      op: 'sendToMirror',
+      commit: req.commit,
+      detail: { repo_path: req.repo_path, ref: req.ref },
+    });
+    if (this.failNextSendToMirror) {
+      this.failNextSendToMirror = false;
+      return { ok: false, reason: 'fetch_failed' };
+    }
+    this.mirrorRefs.set(req.ref, req.commit);
+    return { ok: true };
+  }
+
+  async deleteMirrorRefs(req: { repo_path: string; work_no: WorkNo }): Promise<void> {
+    this.calls.push({
+      port: 'git',
+      op: 'deleteMirrorRefs',
+      detail: { repo_path: req.repo_path, work_no: req.work_no },
+    });
+    if (this.failDeleteMirrorRefs) {
+      throw new Error('deleteMirrorRefs 強制失敗');
+    }
+    this.mirrorRefs.delete(`refs/heads/noraneko/${req.work_no}`);
+    this.mirrorRefs.delete(`refs/noraneko/checks/${req.work_no}`);
+  }
+
+  async deleteMirrorRef(req: { repo_path: string; ref: string }): Promise<void> {
+    this.calls.push({
+      port: 'git',
+      op: 'deleteMirrorRef',
+      detail: { repo_path: req.repo_path, ref: req.ref },
+    });
+    if (this.failDeleteMirrorRef) {
+      throw new Error('deleteMirrorRef 強制失敗');
+    }
+    this.mirrorRefs.delete(req.ref);
+  }
+
+  async listMirrorRefs(req: { repo_path: string }): Promise<{ ref: string; commit: Commit }[]> {
+    this.calls.push({ port: 'git', op: 'listMirrorRefs', detail: { repo_path: req.repo_path } });
+    return [...this.mirrorRefs.entries()].map(([ref, commit]) => ({ ref, commit }));
+  }
 }
 
 export interface LaunchedWorkerRecord {
@@ -255,6 +317,7 @@ export class FakeLauncherPort implements LauncherPort {
   checkItemsFailMode = false;
   checkOutputB64 = Buffer.from('ok\n', 'utf8').toString('base64');
   verifyInstructionsMismatch = false;
+  overrideVerifyAccess: ((req: VerifyAccessRequest) => LauncherResult<VerifyAccessResult>) | null = null;
   // 設定すると、起動通知（started）の送出をこの Promise の解決まで遅らせる
   startedGate: Promise<void> | null = null;
   // 正の値の間、killProcessGroup を一時失敗として返す
@@ -286,7 +349,7 @@ export class FakeLauncherPort implements LauncherPort {
       port: 'launcher',
       op: 'createClone',
       commit: req.base_commit,
-      detail: { clone_path: req.clone_path, author: req.author },
+      detail: { mirror_path: req.mirror_path, clone_path: req.clone_path, author: req.author },
     });
     this.clones.set(req.clone_path, { head: req.base_commit, branch: req.work_branch, dirty: false });
     return { ok: true, result: { head: req.base_commit } };
@@ -400,7 +463,12 @@ export class FakeLauncherPort implements LauncherPort {
   }
 
   async runChecks(req: RunChecksRequest): Promise<LauncherResult<RunChecksResult>> {
-    this.calls.push({ port: 'launcher', op: 'runChecks', commit: req.target_commit, detail: { run_id: req.run_id } });
+    this.calls.push({
+      port: 'launcher',
+      op: 'runChecks',
+      commit: req.target_commit,
+      detail: { mirror_path: req.mirror_path, run_id: req.run_id },
+    });
     return {
       ok: true,
       result: {
@@ -452,6 +520,34 @@ export class FakeLauncherPort implements LauncherPort {
       };
     }
     return { ok: true, result: { mismatches: [] } };
+  }
+
+  async verifyAccess(req: VerifyAccessRequest): Promise<LauncherResult<VerifyAccessResult>> {
+    this.calls.push({
+      port: 'launcher',
+      op: 'verifyAccess',
+      detail: { mirror_path: req.mirror_path, source_repo_path: req.source_repo_path },
+    });
+    if (this.overrideVerifyAccess !== null) {
+      return this.overrideVerifyAccess(req);
+    }
+    return {
+      ok: true,
+      result: {
+        mirror_readable: true,
+        mirror_writable: false,
+        source_readable: false,
+        probes: [
+          { name: 'mirror_read_refs', outcome: 'allowed' },
+          { name: 'mirror_create_top', outcome: 'denied' },
+          { name: 'mirror_create_objects', outcome: 'denied' },
+          { name: 'mirror_create_refs', outcome: 'denied' },
+          { name: 'mirror_open_config_write', outcome: 'denied' },
+          { name: 'source_list', outcome: 'denied' },
+          { name: 'source_open_head', outcome: 'denied' },
+        ],
+      },
+    };
   }
 }
 
