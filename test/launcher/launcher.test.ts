@@ -1203,6 +1203,19 @@ describe('M1-1 起動係の受け入れテスト（自動03・04・05）', () =>
         );
       }
 
+      // 同じ mirror_path の重複を拒否する
+      assert.throws(
+        () =>
+          validateLauncherConfigObject({
+            ...baseCfg,
+            mirrors: [
+              { mirror_path: missingMirror, source_repo_path: missingSource },
+              { mirror_path: missingMirror, source_repo_path: path.join(tmpRoot, 'src2') },
+            ],
+          }),
+        /重複/,
+      );
+
       // mirrors/ がシンボリックリンクである設定を拒否する
       const linkWorkRoot = path.join(tmpRoot, 'link-work');
       const realMirrorsTarget = path.join(tmpRoot, 'real-mirrors-target');
@@ -1293,28 +1306,35 @@ describe('M1-1 起動係の受け入れテスト（自動03・04・05）', () =>
       });
       const deps = createLauncherDeps({ config: cfg });
 
-      // 未登録（存在しないパス含む）-> path_not_allowed
-      await assert.rejects(
-        () =>
-          dispatchStandardOperation(deps, 'create-clone', {
-            mirror_path: mirrorUnregistered,
-            base_commit: baseCommit,
-            work_branch: 'noraneko/NRK-0000014',
-            clone_path: path.join(workRoot, 'clones', 'c-unreg'),
-            author: { name: 'Worker', email: 'worker@example.com' },
-          }),
-        (err: unknown) => (err as { code?: string }).code === 'path_not_allowed',
-      );
-      await assert.rejects(
-        () =>
-          dispatchStandardOperation(deps, 'run-checks', {
-            mirror_path: path.join(mirrorsDir, 'no-such-unreg.git'),
-            target_commit: baseCommit,
-            commands: [],
-            run_id: 1,
-          }),
-        (err: unknown) => (err as { code?: string }).code === 'path_not_allowed',
-      );
+      // 未登録の写し（存在するパス・存在しないパスの両方）-> create-clone・run-checks のどちらでも path_not_allowed
+      for (const [label, unregPath] of [
+        ['存在する', mirrorUnregistered],
+        ['存在しない', path.join(mirrorsDir, 'no-such-unreg.git')],
+      ] as const) {
+        await assert.rejects(
+          () =>
+            dispatchStandardOperation(deps, 'create-clone', {
+              mirror_path: unregPath,
+              base_commit: baseCommit,
+              work_branch: 'noraneko/NRK-0000014',
+              clone_path: path.join(workRoot, 'clones', 'c-unreg'),
+              author: { name: 'Worker', email: 'worker@example.com' },
+            }),
+          (err: unknown) => (err as { code?: string }).code === 'path_not_allowed',
+          `create-clone・未登録（${label}パス）`,
+        );
+        await assert.rejects(
+          () =>
+            dispatchStandardOperation(deps, 'run-checks', {
+              mirror_path: unregPath,
+              target_commit: baseCommit,
+              commands: [],
+              run_id: 1,
+            }),
+          (err: unknown) => (err as { code?: string }).code === 'path_not_allowed',
+          `run-checks・未登録（${label}パス）`,
+        );
+      }
 
       // リンクの写し -> path_not_allowed
       await assert.rejects(
@@ -1394,18 +1414,24 @@ describe('M1-1 起動係の受け入れテスト（自動03・04・05）', () =>
       const mirrorsDir = path.join(workRoot, 'mirrors');
       const mirrorOk = path.join(mirrorsDir, 'ok.git');
       const mirrorOther = path.join(mirrorsDir, 'other.git');
+      const mirrorBare = path.join(mirrorsDir, 'bare.git');
+      const srcBare = path.join(tmpRoot, 'src-bare');
       mkdirSync(workRoot, { mode: 0o755 });
       mkdirSync(mirrorsDir, { mode: 0o755 });
       mkdirSync(srcRepo, { mode: 0o755 });
       initGitRepo(srcRepo);
       execFileSync(GIT_PATH, ['init', '--bare', '--template=', '--initial-branch=noraneko-mirror-unborn', mirrorOk]);
       execFileSync(GIT_PATH, ['init', '--bare', '--template=', '--initial-branch=noraneko-mirror-unborn', mirrorOther]);
+      execFileSync(GIT_PATH, ['init', '--bare', '--template=', '--initial-branch=noraneko-mirror-unborn', mirrorBare]);
+      // 監督のリポジトリが bare の場合（<source>/HEAD への切替え）
+      execFileSync(GIT_PATH, ['init', '--bare', srcBare]);
 
-      const cfg = validateLauncherConfigObject({
+      const rawCfg = {
         work_root: workRoot,
         mirrors: [
           { mirror_path: mirrorOk, source_repo_path: srcRepo },
           { mirror_path: mirrorOther, source_repo_path: missingSrcRepo },
+          { mirror_path: mirrorBare, source_repo_path: srcBare },
         ],
         git_path: GIT_PATH,
         path: [path.dirname(GIT_PATH), path.dirname(process.execPath), '/usr/bin', '/bin'],
@@ -1434,8 +1460,11 @@ describe('M1-1 起動係の受け入れテスト（自動03・04・05）', () =>
           launch_dir: ['claude-mcp.json', 'copilot-mcp.json'],
         },
         check_executables: [FAKE_CHECK],
-      });
+      };
+      const cfg = validateLauncherConfigObject(rawCfg);
       const deps = createLauncherDeps({ config: cfg });
+      const rawCfgPath = path.join(tmpRoot, 'launcher-config-auto05.json');
+      writeFileSync(rawCfgPath, JSON.stringify(rawCfg, null, 2), 'utf8');
 
       // 1. 同一ユーザーで読書き可能な場合
       const res1 = (await dispatchStandardOperation(deps, 'verify-access', {
@@ -1459,6 +1488,25 @@ describe('M1-1 起動係の受け入れテスト（自動03・04・05）', () =>
       assert.equal(hasProbeFile(path.join(mirrorOk, 'refs', 'heads')), false);
 
       // 2. mirror_path と source_repo_path の組違いは path_not_allowed になり、確認用ファイルが作られない
+      const countProbeFiles = (dir: string): number => {
+        let n = 0;
+        for (const name of readdirSync(dir, { withFileTypes: true })) {
+          if (name.name.startsWith('.noraneko-access-probe-')) {
+            n += 1;
+          }
+          if (name.isDirectory()) {
+            n += countProbeFiles(path.join(dir, name.name));
+          }
+        }
+        return n;
+      };
+      const mismatchCli = await runMainCli(
+        ['--config', rawCfgPath, 'verify-access'],
+        JSON.stringify({ mirror_path: mirrorOk, source_repo_path: missingSrcRepo }),
+      );
+      assert.equal(mismatchCli.code, 1);
+      assert.equal(LauncherErr.parse(JSON.parse(mismatchCli.stdout)).error.code, 'path_not_allowed');
+      assert.equal(countProbeFiles(mirrorsDir), 0, '組違いでは確認用ファイルが作られないこと');
       await assert.rejects(
         () =>
           dispatchStandardOperation(deps, 'verify-access', {
@@ -1476,7 +1524,17 @@ describe('M1-1 起動係の受け入れテスト（自動03・04・05）', () =>
         (err: unknown) => (err as { code?: string }).code === 'path_not_allowed',
       );
 
-      // 3. 元の場所がないと not_found（probes なし）
+      // 3. 元の場所がないと not_found（probes なし）。runMainCli 経由の JSON で、probes がないことを確かめる
+      const notFoundCli = await runMainCli(
+        ['--config', rawCfgPath, 'verify-access'],
+        JSON.stringify({ mirror_path: mirrorOther, source_repo_path: missingSrcRepo }),
+      );
+      assert.equal(notFoundCli.code, 1);
+      const notFoundJson = JSON.parse(notFoundCli.stdout) as Record<string, unknown>;
+      assert.equal(LauncherErr.parse(notFoundJson).error.code, 'not_found');
+      assert.equal('probes' in notFoundJson, false);
+      assert.equal(notFoundCli.stdout.includes('probes'), false);
+      assert.equal(countProbeFiles(mirrorsDir), 0);
       await assert.rejects(
         () =>
           dispatchStandardOperation(deps, 'verify-access', {
@@ -1505,6 +1563,25 @@ describe('M1-1 起動係の受け入れテスト（自動03・04・05）', () =>
         assert.equal(resHeadDenied.source_readable, true);
       } finally {
         chmodSync(dotGitHead, 0o644);
+      }
+
+      // 4b. 監督のリポジトリが bare のとき、<source>/HEAD に切り替えて開く（.git/HEAD は ENOENT）
+      const resBare = (await dispatchStandardOperation(deps, 'verify-access', {
+        mirror_path: mirrorBare,
+        source_repo_path: srcBare,
+      })) as { source_readable: boolean; probes: { name: string; outcome: string }[] };
+      assert.equal(resBare.probes.find((p) => p.name === 'source_open_head')?.outcome, 'allowed');
+      assert.equal(resBare.source_readable, true);
+      const bareHead = path.join(srcBare, 'HEAD');
+      chmodSync(bareHead, 0o000);
+      try {
+        const resBareDenied = (await dispatchStandardOperation(deps, 'verify-access', {
+          mirror_path: mirrorBare,
+          source_repo_path: srcBare,
+        })) as { probes: { name: string; outcome: string }[] };
+        assert.equal(resBareDenied.probes.find((p) => p.name === 'source_open_head')?.outcome, 'denied');
+      } finally {
+        chmodSync(bareHead, 0o644);
       }
 
       // 5. 元を chmod 000 にすると source_readable=false（source_* が denied）

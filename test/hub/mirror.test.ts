@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -223,6 +224,12 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
           vaIdx >= 0 && sendIdx > vaIdx && cloneIdx > sendIdx,
           '呼び出し順序が verifyAccess → sendToMirror → createClone であること',
         );
+        // 3操作はちょうど1回ずつ（少し待っても増えない）
+        await new Promise((r) => setTimeout(r, 150));
+        for (const op of ['verifyAccess', 'sendToMirror', 'createClone']) {
+          assert.equal(sharedCalls.filter((c) => c.op === op).length, 1, `${op} がちょうど1回であること`);
+        }
+        assert.equal(sharedCalls[sendIdx]?.detail?.ref, `refs/heads/noraneko/${workNo}`);
         assert.equal(sharedCalls[vaIdx]?.detail?.source_repo_path, '/tmp/noraneko-demo-repo');
         assert.equal(sharedCalls[cloneIdx]?.detail?.mirror_path, '/tmp/noraneko-work/mirrors/demo.git');
 
@@ -302,6 +309,16 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
             expectedCondition: 'verify_access_launcher_not_found',
           },
           {
+            name: 'launcher_throws',
+            setup: () => {
+              launcher.overrideVerifyAccess = () => {
+                throw new Error('verifyAccess 例外');
+              };
+            },
+            expectedOp: 'verify_access',
+            expectedCondition: 'verify_access_launcher_internal',
+          },
+          {
             name: 'sendToMirror_failed',
             setup: () => {
               launcher.overrideVerifyAccess = null;
@@ -327,6 +344,23 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
           assert.equal(p.outcome, 'accepted');
           const fWorkNo = p.hub.work_no;
           fc.setup();
+          const failTicketId = (
+            hub.db.prepare('SELECT id FROM tickets WHERE work_no = ?').get(fWorkNo) as { id: number }
+          ).id;
+          const countRejectedLogs = (): number =>
+            (
+              hub.db
+                .prepare("SELECT COUNT(*) AS cnt FROM operation_log WHERE operation = ? AND result = 'rejected'")
+                .get(fc.expectedOp) as { cnt: number }
+            ).cnt;
+          const countConditionNotices = (): number =>
+            (
+              hub.db
+                .prepare("SELECT COUNT(*) AS cnt FROM posts WHERE ticket_id = ? AND kind = 'notice' AND summary LIKE ?")
+                .get(failTicketId, `%${fc.expectedCondition}%`) as { cnt: number }
+            ).cnt;
+          const logsBefore = countRejectedLogs();
+          const noticesBefore = countConditionNotices();
 
           await callMcpTool(client, 'propose_roster', {
             idempotency_key: `auto10-fail-roster-${i}`,
@@ -342,14 +376,11 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
             id: number;
             state: string;
           };
-          await waitFor(
-            () =>
-              (
-                hub.db
-                  .prepare("SELECT COUNT(*) AS cnt FROM posts WHERE ticket_id = ? AND kind = 'notice'")
-                  .get(ticketRow.id) as { cnt: number }
-              ).cnt >= 2,
-          );
+          await waitFor(() => countConditionNotices() > noticesBefore);
+          await new Promise((r) => setTimeout(r, 150));
+          // 今回の失敗で、記録と通知がちょうど1件ずつ増える
+          assert.equal(countRejectedLogs() - logsBefore, 1, `${fc.name}: 記録がちょうど1件増えること`);
+          assert.equal(countConditionNotices() - noticesBefore, 1, `${fc.name}: 通知がちょうど1件増えること`);
 
           assert.equal(launcher.calls.filter((c) => c.op === 'createClone').length, clonesBefore);
           assert.equal(launcher.launched.length, launchesBefore);
@@ -426,6 +457,10 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         );
         const runChecksIdx = sharedCalls.findIndex((c) => c.op === 'runChecks');
         assert.ok(sendIdx >= 0 && runChecksIdx > sendIdx);
+        // 送付したコミットが、検査の対象コミットと一致する
+        assert.equal(sharedCalls[sendIdx]?.commit, COMMIT_BASE);
+        assert.equal(sharedCalls[sendIdx]?.commit, sharedCalls[runChecksIdx]?.commit);
+        assert.equal(sharedCalls.filter((c) => c.op === 'sendToMirror').length, 1);
         assert.equal(sharedCalls[runChecksIdx]?.detail?.mirror_path, project.mirror_path);
 
         // 2. 送付失敗時は検査の基盤失敗が記録され、runChecks が呼ばれない
@@ -510,6 +545,12 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
           'done',
         );
         assert.equal(git.mirrorRefs.has('refs/heads/noraneko/NRK-0000014'), false);
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(
+          git.calls.filter((c) => c.op === 'deleteMirrorRefs' && c.detail?.work_no === 'NRK-0000014').length,
+          1,
+          'deleteMirrorRefs がちょうど1回であること',
+        );
 
         // 2. 消去失敗時もチケットが done のまま、operation_log と notice ができる
         const t2 = prepareAwaitingMerge('NRK-0000021');
@@ -530,10 +571,23 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
           .prepare("SELECT result FROM operation_log WHERE operation = 'mirror_cleanup' AND target = 'NRK-0000021'")
           .get() as { result: string };
         assert.equal(cleanupLog.result, 'rejected');
-        const noticeRow = hub.db.prepare("SELECT kind FROM posts WHERE ticket_id = ? AND kind = 'notice'").get(t2) as
-          | { kind: string }
-          | undefined;
-        assert.equal(noticeRow?.kind, 'notice');
+        // 完了通知とは別に、mirror_cleanup の失敗通知がちょうど1件（宛先は統括・監督）
+        const cleanupNotices = hub.db
+          .prepare("SELECT summary, to_json FROM posts WHERE ticket_id = ? AND kind = 'notice' AND summary LIKE ?")
+          .all(t2, '%完了後の本線の写し参照の消去に失敗しました%') as { summary: string; to_json: string }[];
+        assert.equal(cleanupNotices.length, 1);
+        assert.match(cleanupNotices[0]?.summary ?? '', /NRK-0000021/);
+        assert.deepEqual(JSON.parse(cleanupNotices[0]?.to_json ?? '[]'), ['orchestrator', 'supervisor']);
+        const doneNotices = hub.db
+          .prepare("SELECT COUNT(*) AS cnt FROM posts WHERE ticket_id = ? AND kind = 'notice' AND summary LIKE ?")
+          .get(t2, '%完了しました（遷移 No.14）%') as { cnt: number };
+        assert.equal(doneNotices.cnt, 1, '完了通知は失敗通知と別に1件あること');
+        const cleanupLogCount = hub.db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM operation_log WHERE operation = 'mirror_cleanup' AND target = 'NRK-0000021'",
+          )
+          .get() as { cnt: number };
+        assert.equal(cleanupLogCount.cnt, 1);
       } finally {
         await hub.close();
       }
@@ -646,6 +700,116 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         g.mirrorRefs.set('refs/heads/unknown-ref', COMMIT_BASE);
         g.failDeleteMirrorRef = true;
       });
+      // deleteMirrorRefs（作業番号の2参照の消去）の失敗でも起動しない
+      await runFailBoot((g) => {
+        g.mirrorRefs.set('refs/heads/noraneko/NRK-0000099', COMMIT_BASE);
+        g.failDeleteMirrorRefs = true;
+      });
+
+      // 4. 不正な設定は、git を差し込む起動でも、待受けを始めずに起動を止める
+      const runBadConfigBoot = async (mutate: (cfg: ReturnType<typeof makeTestConfig>) => unknown) => {
+        const home = path.join(tmpRoot, `hub-bad-${Math.random().toString(16).slice(2, 8)}`);
+        mkdirSync(home, { mode: 0o700 });
+        chmodSync(home, 0o700);
+        const mPort = await allocateFreePort();
+        const uPort = await allocateFreePort();
+        writeFileSync(
+          path.join(home, 'hub-config.json'),
+          JSON.stringify(mutate(makeTestConfig({ mcp_port: mPort, ui_port: uPort }))),
+          { mode: 0o600 },
+        );
+        chmodSync(path.join(home, 'hub-config.json'), 0o600);
+        const git = new FakeHubGitPort();
+        await assert.rejects(() =>
+          startMain({
+            env: { ...process.env, NORANEKO_HOME_DIR: home },
+            git,
+            launcher: new FakeLauncherPort(git),
+            workerRuntime: createTestWorkerRuntime(tmpRoot),
+            startUi: async () => async () => undefined,
+            startPeriodicMergeCheck: false,
+          }),
+        );
+        assert.equal(await canConnectTcp(mPort), false, 'MCP の待受けが始まっていないこと');
+        assert.equal(
+          git.calls.some((c) => c.op === 'prepareMirror'),
+          false,
+          '設定の検査が写しの用意より先であること',
+        );
+      };
+      await runBadConfigBoot((cfg) => ({
+        ...cfg,
+        projects: cfg.projects.map((p) => ({ ...p, mirror_path: '/tmp/noraneko-work/mirrors/no-suffix' })),
+      }));
+      await runBadConfigBoot((cfg) => ({
+        ...cfg,
+        projects: cfg.projects.map(({ mirror_path: _m, ...rest }) => rest),
+      }));
+      await runBadConfigBoot((cfg) => {
+        const p0 = cfg.projects[0];
+        return { ...cfg, projects: [p0, { ...p0, name: 'demo2', repo_path: '/tmp/noraneko-demo-repo-2' }] };
+      });
+
+      // 5. 通常起動（git を差し込まない）で、mirrors/ の不在・リンク・親の不一致があると起動しない
+      const git0 = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+      const runRealGitBoot = async (prepare: (work: string, repo: string) => string, reason: RegExp) => {
+        const base = realpathSync(mkdtempSync(path.join(tmpRoot, 'real-')));
+        const work = path.join(base, 'work');
+        const repo = path.join(base, 'repo');
+        mkdirSync(work, { mode: 0o755 });
+        mkdirSync(repo, { mode: 0o755 });
+        execFileSync(git0, ['init', '-b', 'main', repo]);
+        const mirrorPath = prepare(work, repo);
+        const home = path.join(base, 'hub');
+        mkdirSync(home, { mode: 0o700 });
+        chmodSync(home, 0o700);
+        const mPort = await allocateFreePort();
+        const uPort = await allocateFreePort();
+        const baseCfg0 = makeTestConfig({ mcp_port: mPort, ui_port: uPort });
+        const proj = baseCfg0.projects[0];
+        assert.ok(proj !== undefined);
+        const cfg = {
+          ...baseCfg0,
+          projects: [{ ...proj, repo_path: repo, mirror_path: mirrorPath }],
+          worker_runtime: {
+            work_root: work,
+            git_path: git0,
+            worker_home: path.join(base, 'worker-home'),
+            path: ['/usr/bin', '/bin'],
+            claude_allowed_tools: ['Read'],
+            agy_skip_permissions: true,
+          },
+        };
+        writeFileSync(path.join(home, 'hub-config.json'), JSON.stringify(cfg), { mode: 0o600 });
+        chmodSync(path.join(home, 'hub-config.json'), 0o600);
+        await assert.rejects(
+          () =>
+            startMain({
+              env: { ...process.env, NORANEKO_HOME_DIR: home },
+              launcher: new FakeLauncherPort(new FakeHubGitPort()),
+              workerRuntime: createTestWorkerRuntime(tmpRoot),
+              startUi: async () => async () => undefined,
+              startPeriodicMergeCheck: false,
+            }),
+          reason,
+        );
+        assert.equal(await canConnectTcp(mPort), false, 'MCP の待受けが始まっていないこと');
+      };
+      // mirrors/ がない
+      await runRealGitBoot((work) => path.join(work, 'mirrors', 'demo.git'), /mirrors/);
+      // mirrors/ がリンク
+      await runRealGitBoot((work) => {
+        const target = path.join(path.dirname(work), 'real-mirrors');
+        mkdirSync(target, { mode: 0o755 });
+        symlinkSync(target, path.join(work, 'mirrors'));
+        return path.join(work, 'mirrors', 'demo.git');
+      }, /mirrors/);
+      // mirror_path の親が mirrors/ と一致しない
+      await runRealGitBoot((work) => {
+        mkdirSync(path.join(work, 'mirrors'), { mode: 0o755 });
+        mkdirSync(path.join(work, 'elsewhere'), { mode: 0o755 });
+        return path.join(work, 'elsewhere', 'demo.git');
+      }, /mirror_path/);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

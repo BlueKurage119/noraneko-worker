@@ -1225,6 +1225,23 @@ describe('M1-1 本線の写しの受け入れテスト（自動06・07・08・09
         author: { name: 'Sup', email: 'sup@example.com' },
       });
 
+      // 同じ mirror_path を2件の登録に使うと、ポートを作れない
+      const repoDir2 = path.join(tmpRoot, 'repo2');
+      initRepo(repoDir2);
+      assert.throws(
+        () =>
+          createHubGitPort({
+            gitPath: GIT_PATH,
+            workRoot,
+            repositories: [
+              { repo_path: repoDir, mirror_path: mirrorDir, default_base_branch: 'main' },
+              { repo_path: repoDir2, mirror_path: mirrorDir, default_base_branch: 'main' },
+            ],
+            author: { name: 'Sup', email: 'sup@example.com' },
+          }),
+        /重複/,
+      );
+
       const res1 = await port.prepareMirror({ repo_path: repoDir });
       assert.equal(res1.created, true);
       assertMirrorPermissions(mirrorDir);
@@ -1261,6 +1278,14 @@ describe('M1-1 本線の写しの受け入れテスト（自動06・07・08・09
       chmodSync(mirrorsDir, 0o775);
       await assert.rejects(() => port.prepareMirror({ repo_path: repoDir }));
       chmodSync(mirrorsDir, 0o755);
+
+      // (d2) objects/info/alternates があると失敗
+      const altPath = path.join(mirrorDir, 'objects', 'info', 'alternates');
+      mkdirSync(path.dirname(altPath), { recursive: true, mode: 0o755 });
+      writeFileSync(altPath, `${repoDir}/.git/objects\n`, { mode: 0o644 });
+      await assert.rejects(() => port.prepareMirror({ repo_path: repoDir }), /alternates/);
+      rmSync(altPath);
+      await port.prepareMirror({ repo_path: repoDir });
 
       // (e) config --unset の段で失敗させると、新しく作った写しのディレクトリが残らない
       const failMirror = path.join(mirrorsDir, 'fail-unset.git');
@@ -1318,14 +1343,45 @@ describe('M1-1 本線の写しの受け入れテスト（自動06・07・08・09
       const sendRes = await port.sendToMirror({
         repo_path: repoDir,
         commit: mainHead,
-        ref: 'refs/heads/noraneko/NRK-0000014',
+        ref: 'refs/heads/noraneko/NRK-0000001',
       });
       assert.equal(sendRes.ok, true);
 
       const refs = await port.listMirrorRefs({ repo_path: repoDir });
-      assert.deepEqual(refs, [{ ref: 'refs/heads/noraneko/NRK-0000014', commit: mainHead }]);
+      assert.deepEqual(refs, [{ ref: 'refs/heads/noraneko/NRK-0000001', commit: mainHead }]);
       assert.throws(() => execFileSync(GIT_PATH, ['-C', mirrorDir, 'cat-file', '-e', secretCommit], { stdio: 'pipe' }));
       assertMirrorPermissions(mirrorDir);
+
+      // 監督のリポジトリにないコミットは、例外でなく fetch_failed で返り、写しに参照を増やさない
+      const missingRes = await port.sendToMirror({
+        repo_path: repoDir,
+        commit: '1'.repeat(40),
+        ref: 'refs/heads/noraneko/NRK-0000002',
+      });
+      assert.deepEqual(missingRes, { ok: false, reason: 'fetch_failed' });
+      assert.deepEqual(await port.listMirrorRefs({ repo_path: repoDir }), [
+        { ref: 'refs/heads/noraneko/NRK-0000001', commit: mainHead },
+      ]);
+
+      // 送り先がシンボリック参照になっていても、参照そのものを置き換えて送れる（先を書き換えない）
+      execFileSync(GIT_PATH, [
+        '-C',
+        mirrorDir,
+        'symbolic-ref',
+        'refs/heads/noraneko/NRK-0000003',
+        'refs/heads/noraneko/NRK-0000001',
+      ]);
+      const symSend = await port.sendToMirror({
+        repo_path: repoDir,
+        commit: mainHead,
+        ref: 'refs/heads/noraneko/NRK-0000003',
+      });
+      assert.deepEqual(symSend, { ok: true });
+      assert.throws(() =>
+        execFileSync(GIT_PATH, ['-C', mirrorDir, 'symbolic-ref', '--quiet', 'refs/heads/noraneko/NRK-0000003'], {
+          stdio: 'pipe',
+        }),
+      );
     } finally {
       process.umask(savedUmask);
       rmSync(tmpRoot, { recursive: true, force: true });
@@ -1402,6 +1458,56 @@ describe('M1-1 本線の写しの受け入れテスト（自動06・07・08・09
       await port.deleteMirrorRef({ repo_path: repoDir, ref: 'refs/heads/other' });
       await port.deleteMirrorRef({ repo_path: repoDir, ref: 'refs/heads/other' });
       assert.deepEqual(await port.listMirrorRefs({ repo_path: repoDir }), []);
+
+      // 注釈付きタグ・生きたシンボリック参照・先のない（unborn の）シンボリック参照も、列挙され、消せる
+      execFileSync(GIT_PATH, [
+        '-C',
+        mirrorDir,
+        '-c',
+        'user.name=Sup',
+        '-c',
+        'user.email=sup@example.com',
+        'tag',
+        '-a',
+        '-m',
+        'annotated',
+        'refs-tags-v1',
+        mainHead,
+      ]);
+      execFileSync(GIT_PATH, ['-C', mirrorDir, 'update-ref', 'refs/heads/live', mainHead]);
+      execFileSync(GIT_PATH, ['-C', mirrorDir, 'symbolic-ref', 'refs/heads/sym-live', 'refs/heads/live']);
+      execFileSync(GIT_PATH, ['-C', mirrorDir, 'symbolic-ref', 'refs/heads/sym-unborn', 'refs/heads/nowhere']);
+      const listed = (await port.listMirrorRefs({ repo_path: repoDir })).map((r) => r.ref).sort();
+      assert.deepEqual(listed, [
+        'refs/heads/live',
+        'refs/heads/sym-live',
+        'refs/heads/sym-unborn',
+        'refs/tags/refs-tags-v1',
+      ]);
+      for (const ref of ['refs/tags/refs-tags-v1', 'refs/heads/sym-live', 'refs/heads/sym-unborn']) {
+        await port.deleteMirrorRef({ repo_path: repoDir, ref });
+      }
+      // --no-deref なので、シンボリック参照の先（live）は消えない
+      assert.deepEqual(await port.listMirrorRefs({ repo_path: repoDir }), [
+        { ref: 'refs/heads/live', commit: mainHead },
+      ]);
+      await port.deleteMirrorRef({ repo_path: repoDir, ref: 'refs/heads/live' });
+      assert.deepEqual(await port.listMirrorRefs({ repo_path: repoDir }), []);
+
+      // deleteMirrorRefs も、作業番号の参照がシンボリック参照・注釈付きタグ相当でも消せる
+      execFileSync(GIT_PATH, ['-C', mirrorDir, 'update-ref', 'refs/heads/live', mainHead]);
+      execFileSync(GIT_PATH, ['-C', mirrorDir, 'symbolic-ref', 'refs/heads/noraneko/NRK-0000014', 'refs/heads/live']);
+      execFileSync(GIT_PATH, [
+        '-C',
+        mirrorDir,
+        'symbolic-ref',
+        'refs/noraneko/checks/NRK-0000014',
+        'refs/heads/nowhere',
+      ]);
+      await port.deleteMirrorRefs({ repo_path: repoDir, work_no: 'NRK-0000014' });
+      assert.deepEqual(await port.listMirrorRefs({ repo_path: repoDir }), [
+        { ref: 'refs/heads/live', commit: mainHead },
+      ]);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -1474,6 +1580,19 @@ process.exit(res.status === null ? 1 : res.status);
         return lines;
       };
       const hasSharedArg = (args: string[]): boolean => args.includes('core.sharedRepository=0644');
+      // 写しへ書く4種類の呼出し（init、config --unset、fetch、update-ref -d）
+      const isMirrorWriteCall = (args: string[]): boolean =>
+        args.includes('init') ||
+        args.includes('--unset') ||
+        args.includes('fetch') ||
+        (args.includes('update-ref') && args.includes('-d'));
+      const assertReadCallsClean = (calls: string[][], label: string): void => {
+        const reads = calls.filter((a) => !isMirrorWriteCall(a));
+        assert.ok(reads.length > 0, `${label}: 読取りの呼出しが記録されていること`);
+        for (const a of reads) {
+          assert.equal(hasSharedArg(a), false, `${label}: 読取りの呼出しに指定が入っている: ${a.join(' ')}`);
+        }
+      };
 
       await port.prepareMirror({ repo_path: repoDir });
       const prepCalls = readCalls();
@@ -1483,6 +1602,10 @@ process.exit(res.status === null ? 1 : res.status);
       assert.ok(initCall && hasSharedArg(initCall), 'init に core.sharedRepository=0644 があること');
       assert.ok(unsetCall && hasSharedArg(unsetCall), 'config --unset に core.sharedRepository=0644 があること');
       assert.ok(bareCheckCall && !hasSharedArg(bareCheckCall), '読取り呼出しには入らないこと');
+      assertReadCallsClean(prepCalls, 'prepareMirror（新規作成）');
+      // 既にある写しの点検（読取りだけ）でも入らない
+      await port.prepareMirror({ repo_path: repoDir });
+      assertReadCallsClean(readCalls(), 'prepareMirror（既存）');
 
       await port.sendToMirror({ repo_path: repoDir, commit: mainHead, ref: 'refs/heads/noraneko/NRK-0000014' });
       const sendCalls = readCalls();
@@ -1491,6 +1614,7 @@ process.exit(res.status === null ? 1 : res.status);
         mirrorFetchCall && hasSharedArg(mirrorFetchCall),
         '写しへの fetch に core.sharedRepository=0644 があること',
       );
+      assertReadCallsClean(sendCalls, 'sendToMirror');
 
       await port.listMirrorRefs({ repo_path: repoDir });
       const listCalls = readCalls();
@@ -1503,6 +1627,32 @@ process.exit(res.status === null ? 1 : res.status);
       const delCalls = readCalls();
       const delCall = delCalls.find((a) => a.includes('update-ref') && a.includes('-d'));
       assert.ok(delCall && hasSharedArg(delCall), 'update-ref -d に core.sharedRepository=0644 があること');
+      assert.ok(
+        delCalls.filter((a) => a.includes('update-ref') && a.includes('-d')).every(hasSharedArg),
+        'deleteMirrorRefs のすべての update-ref -d に指定があること',
+      );
+      assert.ok(
+        delCalls.filter((a) => !isMirrorWriteCall(a)).every((a) => !hasSharedArg(a)),
+        'deleteMirrorRefs の読取り呼出しに指定が入らないこと',
+      );
+
+      // deleteMirrorRef の update-ref -d にも指定が入る
+      await port.sendToMirror({ repo_path: repoDir, commit: mainHead, ref: 'refs/heads/noraneko/NRK-0000014' });
+      readCalls();
+      execFileSync(GIT_PATH, ['-C', mirrorDir, 'update-ref', 'refs/heads/other', mainHead]);
+      await port.deleteMirrorRef({ repo_path: repoDir, ref: 'refs/heads/other' });
+      const delOneCalls = readCalls();
+      const delOne = delOneCalls.find((a) => a.includes('update-ref') && a.includes('-d'));
+      assert.ok(
+        delOne && hasSharedArg(delOne),
+        'deleteMirrorRef の update-ref -d に core.sharedRepository=0644 があること',
+      );
+      assert.ok(
+        delOneCalls.filter((a) => !isMirrorWriteCall(a)).every((a) => !hasSharedArg(a)),
+        'deleteMirrorRef の読取り呼出しに指定が入らないこと',
+      );
+      await port.deleteMirrorRefs({ repo_path: repoDir, work_no: 'NRK-0000014' });
+      readCalls();
 
       const fetchRes = await port.fetchDelivery({
         repo_path: repoDir,

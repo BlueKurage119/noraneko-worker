@@ -435,12 +435,11 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
       }
     }
 
-    const needsDefaultLauncher = options.launcher === undefined;
     const needsDefaultGit = options.git === undefined;
     const needsDefaultWorkerRuntime = options.workerRuntime === undefined;
 
     const workerRuntimeCfg: WorkerRuntimeConfig | undefined = parsedConfig.worker_runtime;
-    if ((needsDefaultLauncher || needsDefaultGit || needsDefaultWorkerRuntime) && workerRuntimeCfg === undefined) {
+    if ((needsDefaultGit || needsDefaultWorkerRuntime) && workerRuntimeCfg === undefined) {
       throw new Error('通常起動には hub-config.json の worker_runtime が必須です');
     }
 

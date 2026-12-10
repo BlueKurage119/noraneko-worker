@@ -896,10 +896,16 @@ export class JobCoordinator {
       throw new Error(`設定にプロジェクトが見つかりません: ${project.name}`);
     }
 
-    const accessRes = await this.deps.launcher.verifyAccess({
-      mirror_path: projectCfg.mirror_path,
-      source_repo_path: project.repo_path,
-    });
+    let accessRes: Awaited<ReturnType<LauncherPort['verifyAccess']>>;
+    try {
+      accessRes = await this.deps.launcher.verifyAccess({
+        mirror_path: projectCfg.mirror_path,
+        source_repo_path: project.repo_path,
+      });
+    } catch {
+      // 起動係の呼出しが例外で終わっても、記録と通知を残す（4.2 の表の、起動係の失敗の区分）
+      accessRes = { ok: false, error: { code: 'internal', message: 'verify-access の呼出しが例外で終わりました' } };
+    }
     const accessOk =
       accessRes.ok &&
       accessRes.result.mirror_readable &&

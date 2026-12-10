@@ -553,12 +553,24 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
     executable: '/usr/bin/sudo',
     fixedArgs: ['-n', '-u', args.workerUser, '--', args.launcher],
   });
-  const gitPort = createHubGitPort({
+  const rawGitPort = createHubGitPort({
     gitPath: args.gitPath,
     workRoot: args.workRoot,
     repositories: [{ repo_path: args.repo, mirror_path: args.mirror, default_base_branch: 'main' }],
     author: { name: 'Verify Supervisor', email: 'supervisor@example.com' },
   });
+  // 今回の実行で写しへ送れた参照の集合（実機13 が、写しの参照との完全一致を見るため）
+  const sentMirrorRefs = new Set<string>();
+  const gitPort: HubGitPort = {
+    ...rawGitPort,
+    sendToMirror: async (req) => {
+      const res = await rawGitPort.sendToMirror(req);
+      if (res.ok) {
+        sentMirrorRefs.add(req.ref);
+      }
+      return res;
+    },
+  };
 
   await gitPort.prepareMirror({ repo_path: args.repo });
   const baseHead = await gitPort.branchHead({ repo_path: args.repo, branch: 'main' });
@@ -955,9 +967,9 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
 
         const dRes = await launcherPort.makeDeliveryCommit({
           clone_path: clone06,
-          work_branch: `noraneko/NRK-0000014/v06-${runTag}`,
+          work_branch: `noraneko/${workNo06}`,
           declared_commit: baseHead,
-          message: '実機06 検証\n\nNoraneko-Ticket: NRK-0000014\n',
+          message: `実機06 検証\n\nNoraneko-Ticket: ${workNo06}\n`,
           author: { name: 'Verify Worker', email: 'worker@example.com' },
           base_delivery_commit: null,
         });
@@ -971,7 +983,7 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
             repo_path: args.repo,
             clone_path: clone06,
             commit: dRes.result.delivery_commit,
-            work_no: 'NRK-0000014',
+            work_no: workNo06,
             delivery_id: Number(runTag.slice(-6)) + 1,
           });
           const mainAfter = await gitPort.branchHead({ repo_path: args.repo, branch: 'main' });
@@ -1227,6 +1239,7 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
     const probesOk =
       vRes.ok &&
       vRes.result.probes.length === 7 &&
+      new Set(vRes.result.probes.map((p) => p.name)).size === 7 &&
       vRes.result.probes.every((p) => (p.name === expectedAllowed ? p.outcome === 'allowed' : p.outcome === 'denied'));
     const accessOk =
       vRes.ok &&
@@ -1281,10 +1294,11 @@ export async function runVerification(args: CliArgs): Promise<VerifyItemLog[]> {
           ref: `refs/heads/noraneko/${workNo13}`,
         });
         const refs = await gitPort.listMirrorRefs({ repo_path: args.repo });
-        const onlySentShape = refs.every(
-          (r) => r.ref.startsWith('refs/heads/noraneko/') || r.ref.startsWith('refs/noraneko/checks/'),
-        );
-        const hasSentRef = refs.some((r) => r.ref === `refs/heads/noraneko/${workNo13}`);
+        // 写しの参照が、今回送った参照の集合と完全に一致すること（未送付の参照が余分にないこと）
+        const mirrorRefNames = new Set(refs.map((r) => r.ref));
+        const onlySentShape =
+          mirrorRefNames.size === sentMirrorRefs.size && [...sentMirrorRefs].every((r) => mirrorRefNames.has(r));
+        const hasSentRef = mirrorRefNames.has(`refs/heads/noraneko/${workNo13}`);
         const catSecretRes = await execCommand(args.gitPath, ['-C', args.mirror, 'cat-file', '-e', secretCommit]);
         const passed = send13.ok && onlySentShape && hasSentRef && catSecretRes.code !== 0;
         record(

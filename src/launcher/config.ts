@@ -225,6 +225,10 @@ export function validateLauncherConfigObject(input: unknown): ValidatedLauncherC
       throw new LauncherOpError('internal', 'mirror_path は <作業の根>/mirrors/<名前>.git の実パスで指定してください');
     }
 
+    if (mirrors.some((m) => m.mirrorPath === entry.mirror_path)) {
+      throw new LauncherOpError('internal', 'mirror_path が重複しています');
+    }
+
     const src = entry.source_repo_path;
     if (src.endsWith('/') || path.normalize(src) !== src) {
       throw new LauncherOpError('internal', 'source_repo_path は正規の絶対パスで指定してください');
