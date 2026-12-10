@@ -920,7 +920,8 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         const launcher = new FakeLauncherPort(git);
         setup(git, launcher);
 
-        let closedCalled = false;
+        let closeDone = false;
+        let hubRef: ReturnType<typeof createHub> | null = null;
         let startHttpCount = 0;
         let startUiCount = 0;
         await assert.rejects(() =>
@@ -936,6 +937,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
             startPeriodicMergeCheck: false,
             createHub: (opts) => {
               const h = createHub(opts);
+              hubRef = h;
               const origClose = h.close.bind(h);
               const origStartHttp = h.startHttp.bind(h);
               return {
@@ -945,14 +947,17 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
                   return origStartHttp(port);
                 },
                 close: async () => {
-                  closedCalled = true;
                   await origClose();
+                  closeDone = true;
                 },
               };
             },
           }),
         );
-        assert.equal(closedCalled, true, '失敗時に台帳が閉じられること');
+        assert.equal(closeDone, true, '台帳の close() が正常に戻っていること');
+        assert.ok(hubRef !== null);
+        const closedHub: ReturnType<typeof createHub> = hubRef;
+        assert.throws(() => closedHub.db.prepare('SELECT 1').get(), '閉じた後の台帳は使えないこと');
         assert.equal(startHttpCount, 0, 'startHttp が一度も呼ばれないこと');
         assert.equal(startUiCount, 0, 'startUi が一度も呼ばれないこと');
         assert.equal(await canConnectTcp(mPort), false, 'MCP の待受けが始まっていないこと');
@@ -999,34 +1004,69 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         return { home, mPort };
       };
 
+      const reason = /通常起動には hub-config\.json の worker_runtime が必須です/;
+      const makeCounters = () => {
+        const c = { startHttp: 0, startUi: 0 };
+        return {
+          c,
+          startUi: async () => {
+            c.startUi += 1;
+            return async () => undefined;
+          },
+          createHub: ((opts: Parameters<typeof createHub>[0]) => {
+            const h = createHub(opts);
+            const orig = h.startHttp.bind(h);
+            return {
+              ...h,
+              startHttp: async (port?: number) => {
+                c.startHttp += 1;
+                return orig(port);
+              },
+            };
+          }) as typeof createHub,
+        };
+      };
+
       // ① git だけを差し込む
       {
         const { home, mPort } = await prepareHome();
         const git = new FakeHubGitPort();
-        await assert.rejects(() =>
-          startMain({
-            env: { ...process.env, NORANEKO_HOME_DIR: home },
-            git,
-            launcher: new FakeLauncherPort(git),
-            startUi: async () => async () => undefined,
-            startPeriodicMergeCheck: false,
-          }),
+        const k = makeCounters();
+        await assert.rejects(
+          () =>
+            startMain({
+              env: { ...process.env, NORANEKO_HOME_DIR: home },
+              git,
+              launcher: new FakeLauncherPort(git),
+              startUi: k.startUi,
+              createHub: k.createHub,
+              startPeriodicMergeCheck: false,
+            }),
+          reason,
         );
+        assert.equal(k.c.startHttp, 0, '①: startHttp が呼ばれないこと');
+        assert.equal(k.c.startUi, 0, '①: startUi が呼ばれないこと');
         assert.equal(await canConnectTcp(mPort), false, '①: MCP の待受けが始まっていないこと');
       }
 
       // ② workerRuntime だけを差し込む
       {
         const { home, mPort } = await prepareHome();
-        await assert.rejects(() =>
-          startMain({
-            env: { ...process.env, NORANEKO_HOME_DIR: home },
-            launcher: new FakeLauncherPort(new FakeHubGitPort()),
-            workerRuntime: createTestWorkerRuntime(tmpRoot),
-            startUi: async () => async () => undefined,
-            startPeriodicMergeCheck: false,
-          }),
+        const k = makeCounters();
+        await assert.rejects(
+          () =>
+            startMain({
+              env: { ...process.env, NORANEKO_HOME_DIR: home },
+              launcher: new FakeLauncherPort(new FakeHubGitPort()),
+              workerRuntime: createTestWorkerRuntime(tmpRoot),
+              startUi: k.startUi,
+              createHub: k.createHub,
+              startPeriodicMergeCheck: false,
+            }),
+          reason,
         );
+        assert.equal(k.c.startHttp, 0, '②: startHttp が呼ばれないこと');
+        assert.equal(k.c.startUi, 0, '②: startUi が呼ばれないこと');
         assert.equal(await canConnectTcp(mPort), false, '②: MCP の待受けが始まっていないこと');
       }
 

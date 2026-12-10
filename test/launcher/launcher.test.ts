@@ -1496,7 +1496,19 @@ describe('M1-1 起動係の受け入れテスト（自動03・04・05）', () =>
       });
       const after = currentMtimes();
       for (let i = 0; i < watched.length; i += 1) {
-        assert.notEqual(after[i], fixed2[i], `組の合った要求で mtime が変わること: ${watched[i]}`);
+        assert.notEqual(after[i], fixed2[i], `組の合った要求で mtime が変わること(dispatch): ${watched[i]}`);
+      }
+
+      // runMainCli（別のプロセス）の経路でも変わる
+      const fixed3 = resetMtimes();
+      const okCli = await runMainCli(
+        ['--config', rawCfgPath, 'verify-access'],
+        JSON.stringify({ mirror_path: mirrorOk, source_repo_path: srcRepo }),
+      );
+      assert.equal(okCli.code, 0, okCli.stdout);
+      const afterCli = currentMtimes();
+      for (let i = 0; i < watched.length; i += 1) {
+        assert.notEqual(afterCli[i], fixed3[i], `組の合った要求で mtime が変わること(CLI): ${watched[i]}`);
       }
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
