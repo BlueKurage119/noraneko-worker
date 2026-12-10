@@ -156,15 +156,17 @@ describe('Issue 16 実機の確認スクリプト 3本（A-23・A-24）', () => 
   it('片付けの行は、今回の台帳の作業番号・起動・検査の番号に名前で絞り、基準のファイルより新しいものだけを消す', () => {
     const lines = cleanupLines({ workNo: 'NRK-0007', launchIds: [4, 5], checkRunIds: [] });
     const finds = lines.filter((l) => l.includes(' find '));
-    assert.equal(finds.length, 2);
-    for (const l of finds) {
-      assert.match(l, /-maxdepth 1 \\\( -name /);
-      assert.ok(l.includes(`-newer ${M12_FILES.workerHome}`));
-      assert.ok(!l.includes("'NRK-*'"));
-      assert.ok(!l.includes('-delete'));
-    }
-    assert.ok(finds[0]?.includes('-name NRK-0007'));
-    assert.ok(finds[1]?.includes('\\( -name 4 -o -name 5 \\)'));
+    assert.equal(finds.length, 3);
+    for (const l of finds) assert.ok(!l.includes("'NRK-*'"));
+    // クローンは、作業番号の親の中の子ごとに基準と比べて消し、親は空のときだけ消す
+    assert.ok(
+      finds[0]?.includes(`/clones/NRK-0007 -mindepth 1 -maxdepth 1 -newer ${M12_FILES.workerHome} -exec rm -rf`),
+    );
+    assert.ok(finds[1]?.includes('-name NRK-0007 -empty -delete'));
+    assert.ok(!finds[1]?.includes('rm -rf'));
+    assert.ok(finds[2]?.includes('\\( -name 4 -o -name 5 \\)'));
+    assert.ok(finds[2]?.includes(`-newer ${M12_FILES.workerHome}`));
+    assert.ok(!finds[2]?.includes('-delete'));
     // 基準のファイルを含む試験用の領域は、最後に消す
     assert.ok(lines.at(-1)?.includes(M12.hubHome));
   });

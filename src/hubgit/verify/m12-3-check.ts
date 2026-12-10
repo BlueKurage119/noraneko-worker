@@ -198,10 +198,12 @@ function nameClause(names: readonly string[]): string | null {
 export function cleanupLines(targets: CleanupTargets): string[] {
   const marker = M12_FILES.workerHome;
   const lines: string[] = [];
-  const clones = nameClause([targets.workNo]);
-  if (clones !== null) {
-    lines.push(`sudo find ${M12.workRoot}/clones -mindepth 1 -maxdepth 1 ${clones} -newer ${marker} -exec rm -rf {} +`);
-  }
+  // クローンは clones/<作業番号>/<枠ごとの名前> にある。作業番号の親は、普段のハブと番号が重なると、試験で子を作ったことで
+  // 更新時刻が新しくなる。そこで、親ではなく子ごとに基準と比べて消し、空になった親だけを消す。
+  lines.push(
+    `sudo find ${M12.workRoot}/clones/${targets.workNo} -mindepth 1 -maxdepth 1 -newer ${marker} -exec rm -rf {} +`,
+    `sudo find ${M12.workRoot}/clones -mindepth 1 -maxdepth 1 -name ${targets.workNo} -empty -delete`,
+  );
   const launches = nameClause(targets.launchIds.map(String));
   if (launches !== null) {
     lines.push(
