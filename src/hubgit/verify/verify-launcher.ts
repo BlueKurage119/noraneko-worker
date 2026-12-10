@@ -10,7 +10,7 @@ import type { LaunchFrame } from '../../contracts/launcher.ts';
 import type { HubGitPort, LauncherPort } from '../../contracts/ports.ts';
 import { createHubGitPort, createLauncherPort } from '../index.ts';
 
-type VerifyStatus = '合格' | '不合格' | '未実行';
+export type VerifyStatus = '合格' | '不合格' | '未実行';
 
 interface VerifyItemLog {
   readonly id: string;
@@ -47,7 +47,7 @@ export const VERIFY_WORK_NOS = {
   '13': 'NRK-9900132',
 } as const;
 
-function sanitizeOutputText(
+export function sanitizeOutputText(
   text: string,
   targets?: {
     readonly workRoot?: string;

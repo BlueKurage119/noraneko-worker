@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { sudoLines } from '../../src/hubgit/verify/m12-1-prepare.ts';
+import { cleanupLines, decideD1 } from '../../src/hubgit/verify/m12-3-check.ts';
+import {
+  buildOrchestratorInstructions,
+  decideStart,
+  describeProgress,
+  formatOutput,
+  type ItemRecord,
+  newState,
+  orchestratorLaunchLine,
+  parseM12Args,
+  readState,
+  tally,
+  tallyLine,
+  writeState,
+} from '../../src/hubgit/verify/m12-common.ts';
+
+const SCRIPT_FILES = [
+  'src/hubgit/verify/m12-1-prepare.ts',
+  'src/hubgit/verify/m12-2-run.ts',
+  'src/hubgit/verify/m12-3-check.ts',
+  'src/hubgit/verify/m12-common.ts',
+];
+
+describe('Issue 16 実機の確認スクリプト 3本（A-23・A-24）', () => {
+  it('A-23: 3本が存在し、型検査と lint の対象（src の下）に入っている', () => {
+    for (const f of SCRIPT_FILES) {
+      assert.ok(existsSync(f), `${f} がありません`);
+    }
+    const tsconfig = JSON.parse(readFileSync('tsconfig.json', 'utf8')) as { include: string[] };
+    assert.ok(tsconfig.include.includes('src'));
+    const biome = JSON.parse(readFileSync('biome.json', 'utf8')) as { files: { includes: string[] } };
+    assert.ok(biome.files.includes.includes('src/**'));
+  });
+
+  it('A-24①: 前の流しが終わっていない結果ファイルがあれば、どこまで済んだかを出して終了コード1で止まる。--reset で初めからになる', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'nrk-m12-'));
+    try {
+      const statePath = path.join(dir, 'verify-m12-state.json');
+      assert.equal(readState(statePath), null);
+      const state = newState();
+      state.stages['1-1'] = { status: '完了', at: '2026-12-10T00:00:00.000Z' };
+      state.stages['2-4'] = { status: '止まった', at: '2026-12-10T01:00:00.000Z', note: '上限の時間を超えました' };
+      writeState(statePath, state);
+      const loaded = readState(statePath);
+      assert.deepEqual(loaded, state);
+
+      const stop = decideStart(loaded, { reset: false });
+      assert.equal(stop.action, 'stop');
+      if (stop.action === 'stop') {
+        assert.equal(stop.exitCode, 1);
+        const text = stop.lines.join('\n');
+        assert.match(text, /段1-1 前提の点検：完了/);
+        assert.match(text, /段2-4 設計の納品：止まった/);
+        assert.match(text, /止まった段/);
+        assert.match(text, /次にすること/);
+      }
+      const reset = decideStart(loaded, { reset: true });
+      assert.equal(reset.action, 'proceed');
+      if (reset.action === 'proceed') {
+        assert.deepEqual(reset.state.stages, {});
+        assert.equal(reset.state.finished, false);
+      }
+      // 終わった流しの結果ファイルがあっても、新しく始められる
+      const done = { ...state, finished: true };
+      assert.equal(decideStart(done, { reset: false }).action, 'proceed');
+      assert.equal(decideStart(null, { reset: false }).action, 'proceed');
+      assert.ok(describeProgress(newState())[0]?.includes('済んだ段はありません'));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('A-24①: 引数は取らず、--reset だけを例外とする', () => {
+    assert.deepEqual(parseM12Args([]), { reset: false });
+    assert.deepEqual(parseM12Args(['--reset']), { reset: true });
+    assert.throws(() => parseM12Args(['--items', '01']), /引数は取りません/);
+  });
+
+  it('A-24②: 集計（合格・不合格・未実行の数）の出し方', () => {
+    const items: Record<string, ItemRecord> = {
+      'J-01': { status: '合格', summary: '' },
+      'J-02': { status: '合格', summary: '' },
+      'J-03': { status: '不合格', summary: '' },
+      'J-06': { status: '未実行', summary: '' },
+    };
+    assert.deepEqual(tally(items), { pass: 2, fail: 1, notRun: 1 });
+    assert.equal(tallyLine(items), '合格 2／不合格 1／未実行 1');
+    assert.equal(decideD1({ ...items, 'J-03': { status: '合格', summary: '' } }), '合格');
+    assert.equal(decideD1(items), '不合格');
+  });
+
+  it('A-24③: 出力に、試験用の領域の外の絶対パス（ホームディレクトリの値を含む）が出ない', () => {
+    const home = os.homedir();
+    const realHome = realpathSync(home);
+    const probe = `読み込み先 ${home}/work/x と ${realHome}/y、/opt/noraneko-hub-m12/ledger.db`;
+    const out = formatOutput(probe);
+    assert.ok(!out.includes(home) || home === '/');
+    assert.ok(!out.includes(realHome) || realHome === '/');
+    assert.ok(out.includes('/opt/noraneko-hub-m12/ledger.db'));
+
+    const state = newState();
+    state.stages['2-4'] = { status: '完了', at: '2026-12-10T00:00:00.000Z', note: `${home}/x` };
+    const printed = [
+      ...describeProgress(state),
+      ...sudoLines(),
+      ...cleanupLines(),
+      buildOrchestratorInstructions(),
+      orchestratorLaunchLine(),
+    ]
+      .map((l) => formatOutput(l))
+      .join('\n');
+    assert.ok(!printed.includes(home) || home === '/');
+    // 絶対パスの形のものは、試験用の領域（/opt/noraneko-…）か、標準の実行ファイル（/bin/zsh）だけ
+    const absolutePaths = [...printed.matchAll(/(?:^|[\s'"=(])(\/[A-Za-z0-9._@-]+(?:\/[A-Za-z0-9._@-]+)*)/g)].map(
+      (m) => m[1] ?? '',
+    );
+    for (const p of absolutePaths) {
+      assert.ok(p.startsWith('/opt/noraneko-') || p === '/bin/zsh', `領域の外の絶対パスが出ています: ${p}`);
+    }
+  });
+
+  it('A-24④: 3本のソースに、sudo を実行する呼出し（spawn・exec 系で sudo を最初の引数にするもの）がない', () => {
+    const callPattern =
+      /\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\w*\s*\(\s*(?:\[\s*)?(?:'sudo'|"sudo"|`sudo[\s`])/;
+    const runCommandPattern = /\brunCommand\s*\(\s*(?:'sudo'|"sudo"|`sudo[\s`])/;
+    for (const f of SCRIPT_FILES) {
+      const src = readFileSync(f, 'utf8');
+      assert.ok(!callPattern.test(src), `${f} に sudo を実行する呼出しがあります`);
+      assert.ok(!runCommandPattern.test(src), `${f} に sudo を実行する呼出しがあります`);
+    }
+    // sudo の行は、表示するだけである（どれも sudo で始まる1行の文字列）
+    for (const line of [...sudoLines(), ...cleanupLines()]) {
+      assert.match(line, /^sudo /);
+    }
+  });
+});
