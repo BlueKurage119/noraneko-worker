@@ -50,6 +50,8 @@ ls -lde "$NRK_TEST_REPO"
 sudo -u "$NRK_WORKER" /bin/ls "$NRK_TEST_REPO"; printf 'exit=%s\n' "$?"
 ```
 
+注：試験用本線と写しの、個々のファイル・ディレクトリに ACL を付けないこと（`verify-access` は、試験用本線については最上位の一覧と `HEAD` を読めるかだけを、写しについては参照を読めるかと、最上位・`objects/`・`refs/heads/` にファイルを作れるか、`config` を書込みで開けるかだけを確かめるため。個々のファイルに ACL で受注者への権限が付いていても、すり抜ける）。
+
 ---
 
 ## 3. 写しの置き場を作る
@@ -64,7 +66,7 @@ sudo chown "${NRK_SUPERVISOR}:staff" "$NRK_MIRRORS"
 sudo chmod 0755 "$NRK_MIRRORS"
 ```
 
-確認（監督の所有で `drwxr-xr-x` であること）：
+確認（監督の所有で `drwxr-xr-x` 又は `drwxr-sr-x` であること）：
 
 ```sh
 ls -lde "$NRK_MIRRORS"
@@ -158,6 +160,30 @@ printf '{}' | sudo -n -u "$NRK_WORKER" "$NRK_LAUNCHER" unknown-op; printf 'exit=
 
 ## 7. 確認スクリプトの 01〜07、12、13 を流し、片付ける（実機B・実機I）
 
+### 前回の通しの残りの片付け
+
+5節で新しいハブの領域（新しい台帳）を作ると、作業番号が `NRK-0000013` から振り直される。前回の通しが残した `<作業の根>/clones/NRK-*` と名前がぶつかると、起動係の `create-clone` が「指定されたクローン先は既に存在します」で拒否する。先に片付ける（`docs/setup/e2e-run.md` 2.3節の「2回目以降の通しの前」と同じ確認と片付け）。
+
+最初の2行で何も表示されない（前のハブが止まっていて、待受けがない）ことを確かめる。表示されたら先へ進まず、前のハブを止める（`docs/setup/e2e-run.md` 4.2節）。ポートの番号は、5節で作る `hub-config.json` の `mcp_port`・`ui_port`（47100・47101）と同じである。
+
+```sh
+lsof -nP -iTCP:47100 -sTCP:LISTEN || true
+```
+```sh
+lsof -nP -iTCP:47101 -sTCP:LISTEN || true
+```
+
+3行目の表示が、前回の通しの `NRK-…` の名前のフォルダーと、確認スクリプトの残り（`verify-…`）だけであることを確かめてから、4行目を実行する。見覚えのないものがあれば、消さずに統括へ知らせる。クローンは受注者の持ち物なので `sudo` で消す。
+
+```sh
+ls -la "${NRK_WORK_ROOT}/clones"
+```
+```sh
+find "${NRK_WORK_ROOT}/clones" -mindepth 1 -maxdepth 1 -name 'NRK-*' -exec sudo rm -rf {} +
+```
+
+### 確認スクリプトを流す
+
 ハブを起動する前に実行する（写しは確認スクリプトの冒頭で作られる）。
 
 ```sh
@@ -246,7 +272,7 @@ export NRK_SECRET_COMMIT="$("$NRK_GIT" -C "$NRK_TEST_REPO" rev-parse secret)"
 test -n "$NRK_SECRET_COMMIT" && printf 'NRK_SECRET_COMMIT=%s\n' "$NRK_SECRET_COMMIT"
 ```
 
-写しの権限を確かめる（ハブが起動を止めず、`drwxr-xr-x` であること）：
+写しの権限を確かめる（ハブが起動を止めず、`drwxr-xr-x` 又は `drwxr-sr-x` であること。`s` は setgid で、グループに書込みは与えない）：
 
 ```sh
 ls -lde "$NRK_TEST_MIRROR"
