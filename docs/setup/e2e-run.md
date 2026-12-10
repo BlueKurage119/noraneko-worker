@@ -214,6 +214,7 @@ cd "$NRK_TEST_REPO" && set +x && CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 NRK_ORCHESTRAT
 3. 設計担当の納品を待ち、get_board で確かめる。phase が design の最新の納品の投稿にある、ハブの delivery_commit と参照（refs）の先頭のパスを、そのまま design_commit と design_doc_path に使う。`git show <納品コミット>:<パス>` で設計書を読んでから、key_points・open_questions・deferred_points を書き、submit_approval_request で設計承認を依頼する。判子は監督が画面で押すので、押されるまで待つ。
 4. 製造担当の納品と検査、検収担当の判定を get_board で見守る。検収が不合格なら、内容を確かめて decide_return で製造へ戻す。
 5. 検収が合格したら、合格判定の投稿の delivery_commit が、phase が build の最新の納品の delivery_commit と一致することを確かめ、その版で declare_mergeable を出し、監督にマージを頼んで止まる。マージは監督が手で行う。
+納品を終えた担当は終了しているので、担当への質問は届かない。設計書や納品に疑問があれば、担当に質問せず監督に伝え、必要なら差し戻す。
 各段階で、何をしたか・次に何を待つかを短く報告し、監督の指示を待つ場面では止まること。チケットの作業番号は、起票の結果から必ず報告すること。
 ```
 
