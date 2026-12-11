@@ -10,7 +10,18 @@ import {
   Summary,
   WorkNo,
 } from './common.ts';
-import { ApprovalScope, AuthorKind, CliKind, Phase, PostKind, Role, Route, TicketState, Vendor } from './domain.ts';
+import {
+  ApprovalScope,
+  AuthorKind,
+  CliKind,
+  Phase,
+  PostKind,
+  postKindsByRole,
+  Role,
+  Route,
+  TicketState,
+  Vendor,
+} from './domain.ts';
 
 // ツール名の一覧（12本。Issue 16 で wait_for_event を足した）
 export const ToolName = z.enum([
@@ -586,3 +597,176 @@ export const mcpTools: readonly McpToolDefinition[] = [
     hubOutput: WaitForEventHubOutput,
   },
 ];
+
+// ---- Issue 17：tools/list で担当に見せる形と説明文（DD-53） ----
+// 見せる形は一覧の表示だけに使い、検証には使わない（検証は上の *Input と inputsByRole。tools/call の守りはそちら）。
+// 見せる項目の名前と列挙値は、その相手に許される範囲を超えない。分岐で変わる必須は、平たい形では表せないので説明文に書く。
+
+// 見せ方の区分：統括、担当の作業の起動、担当の回答の起動
+export type ToolView = 'orchestrator' | 'assignee_work' | 'assignee_answer';
+
+export interface ShownTool {
+  readonly description: string;
+  readonly shape: z.ZodRawShape;
+}
+
+// 呼出し元から見せ方の区分を決める（回答の起動は、役割によらず assignee_answer）
+export function toolViewOf(role: Role, answerOnly: boolean): ToolView {
+  if (role === 'orchestrator') return 'orchestrator';
+  return answerOnly ? 'assignee_answer' : 'assignee_work';
+}
+
+function enumOf<T extends string>(values: readonly T[]): z.ZodEnum<{ [K in T]: K }> {
+  return z.enum(values as unknown as [T, ...T[]]) as unknown as z.ZodEnum<{ [K in T]: K }>;
+}
+
+const GET_BOARD_PAGING_SHAPE = {
+  after_post_id: GetBoardShape.after_post_id,
+  limit: GetBoardShape.limit,
+};
+
+const VERDICT_ITEM_DESCRIPTIONS = {
+  target_commit: 'pass のとき必須。fail のときは渡さない',
+  summary: 'pass のとき必須。fail のときは渡さない',
+  findings: 'fail のとき必須（1〜50件）。pass のときは渡さない',
+  proposed_return: 'fail のとき必須。pass のときは渡さない',
+} as const;
+
+const REPLY_TO_NOTE = '`reply_to_post_id` は `kind` が `answer` のときだけ渡し、ほかの種類では渡さないでください。';
+
+const DESCRIPTIONS = {
+  register: '起動の最初に1回呼び、この起動の役割・作業番号・作業クローンを受け取ります。`display_name` は必須です。',
+  claim_contract: '`register` の後に1回呼び、発注を引き受けます。入力は `idempotency_key` だけです。',
+  submit_deliverable_design:
+    '設計の納品です。必須は次の4つです。`idempotency_key`。`target_commit`（作業ブランチの先頭のコミット、40桁）。`report`（`summary`・`refs`・`verification_done`・`not_verified`・`subagents_used` の5項目すべて）。`design`（`doc_path` は必須、`questions_path` は任意。どちらも作業クローンの中の相対パス）。受理されると、この起動の識別子は失効します。',
+  submit_deliverable_build:
+    '製造の納品です。必須は次の3つです。`idempotency_key`。`target_commit`（作業ブランチの先頭のコミット、40桁）。`report`（`summary`・`refs`・`verification_done`・`not_verified`・`subagents_used` の5項目すべて）。`design` は渡さないでください。受理されると、この起動の識別子は失効します。',
+  submit_verdict:
+    '検収の判定です。`idempotency_key` と `verdict` は共通で必須です。`verdict` が `pass` のときは、`target_commit`（判定した対象のコミット、40桁）と `summary`（500字以内）を渡し、`findings` と `proposed_return` は渡さないでください。`fail` のときは、`findings`（`title`（200字以内）と `detail`（500字以内）を持つ1〜50件の配列）と `proposed_return`（`building` か `designing`）を渡し、`target_commit` と `summary` は渡さないでください。受理されると、この起動の識別子は失効します。',
+  post_message_orchestrator: `盤面に投稿します。\`idempotency_key\`、\`work_no\`、\`kind\`（\`order\`・\`question\`・\`answer\`）、\`summary\`（500字以内）が必須です。\`refs\` は任意です。担当の質問に答えるときは、\`kind\` を \`answer\` にし、\`reply_to_post_id\` に質問の \`post_id\` を入れてください。${REPLY_TO_NOTE}`,
+  post_message_assignee: `自分のチケットの盤面に投稿します。\`idempotency_key\`、\`kind\`（この役割で使える種類）、\`summary\`（500字以内）が必須です。作業番号は渡しません（ハブが起動から決めます）。質問に答えるときは、\`kind\` を \`answer\` にし、\`reply_to_post_id\` に質問の \`post_id\` を入れてください。${REPLY_TO_NOTE}`,
+  post_message_answer:
+    '質問への回答を投稿します。`idempotency_key`、`kind`（`answer` だけ）、`summary`（500字以内）が必須です。`reply_to_post_id` に、答える質問の `post_id`（依頼票の `hub.questions` にあります）を入れてください（省くと、自分の質問を除いた未回答の質問が複数あるときは拒否されます）。作業番号は渡しません。',
+  get_board_orchestrator:
+    '盤面を読みます。`scope` が `tickets` のときは、チケットの一覧を返します。渡せるのは `project`（任意。絞込み）だけです。`scope` が `thread` のときは、そのチケットの投稿を返します。`work_no` が必須で、`after_post_id`（この投稿より後から）と `limit`（既定100、最大200）を任意で渡せます。`project` は渡しません。',
+  get_board_assignee:
+    '自分のチケットの盤面を読みます。`scope` は `thread`（自分のチケットの投稿）か `my_queue`（自分宛ての投稿）です。作業番号やプロジェクトは渡しません（ハブが起動から決めます）。`after_post_id`（この投稿より後から）と `limit`（既定100、最大200）を任意で渡せます。',
+  post_contract:
+    'チケットを起票します。`idempotency_key`、`project`、`requirement`、`acceptance`（1件以上）が必須です。',
+  propose_roster:
+    '編成を出します。`idempotency_key`、`work_no`、`slots` が必須です。`slots` には、`design`・`build`・`accept` の3相を1件ずつ、それぞれ `phase`・`cli`・`model` を付けて入れます。',
+  decide_return:
+    '不合格の判定を受けて、戻し先を決めます。`idempotency_key`、`work_no`、`return_to`（`building` か `designing`）が必須です。',
+  submit_approval_request:
+    '設計承認を依頼します。必須は次の7つです。`idempotency_key`、`work_no`、`design_commit`（設計の納品コミット、40桁）、`design_doc_path`、`key_points`、`open_questions`、`deferred_points`。',
+  declare_mergeable: 'マージ可能を宣言します。`idempotency_key`、`work_no`、`target_commit`（40桁）が必須です。',
+  wait_for_event:
+    '盤面の新しい投稿を待ちます。宛先では絞りません。初回は `after_event_id` を省くか0にし、2回目からは前の応答の `last_event_id` を渡してください。`work_no` を渡すと、そのチケットの投稿に絞ります。',
+} as const;
+
+// 道具・見せ方・役割ごとの、見せる形と説明文。その相手に見えない道具は undefined を返す
+export function shownTool(name: ToolName, view: ToolView, role: Role): ShownTool | undefined {
+  if (view === 'orchestrator') {
+    if (role !== 'orchestrator') return undefined;
+    switch (name) {
+      case 'post_contract':
+        return { description: DESCRIPTIONS.post_contract, shape: PostContractShape };
+      case 'propose_roster':
+        return { description: DESCRIPTIONS.propose_roster, shape: ProposeRosterShape };
+      case 'decide_return':
+        return { description: DESCRIPTIONS.decide_return, shape: DecideReturnShape };
+      case 'submit_approval_request':
+        return { description: DESCRIPTIONS.submit_approval_request, shape: SubmitApprovalRequestShape };
+      case 'declare_mergeable':
+        return { description: DESCRIPTIONS.declare_mergeable, shape: DeclareMergeableShape };
+      case 'wait_for_event':
+        return { description: DESCRIPTIONS.wait_for_event, shape: WaitForEventShape };
+      case 'post_message':
+        return {
+          description: DESCRIPTIONS.post_message_orchestrator,
+          shape: {
+            ...PostMessageShape,
+            work_no: WorkNo,
+            kind: enumOf(postKindsByRole.orchestrator),
+          },
+        };
+      case 'get_board':
+        return {
+          description: DESCRIPTIONS.get_board_orchestrator,
+          shape: {
+            scope: z.enum(['tickets', 'thread']),
+            project: GetBoardShape.project,
+            work_no: GetBoardShape.work_no,
+            ...GET_BOARD_PAGING_SHAPE,
+          },
+        };
+      default:
+        return undefined;
+    }
+  }
+
+  if (role === 'orchestrator') return undefined;
+  const { work_no: _workNo, ...postMessageWithoutWorkNo } = PostMessageShape;
+  if (view === 'assignee_answer') {
+    if (name === 'post_message') {
+      return {
+        description: DESCRIPTIONS.post_message_answer,
+        shape: { ...postMessageWithoutWorkNo, kind: z.enum(['answer']) },
+      };
+    }
+    if (name === 'get_board') {
+      return {
+        description: DESCRIPTIONS.get_board_assignee,
+        shape: { scope: z.enum(['thread', 'my_queue']), ...GET_BOARD_PAGING_SHAPE },
+      };
+    }
+    return undefined;
+  }
+
+  switch (name) {
+    case 'register':
+      return { description: DESCRIPTIONS.register, shape: RegisterShape };
+    case 'claim_contract':
+      return { description: DESCRIPTIONS.claim_contract, shape: ClaimContractShape };
+    case 'submit_deliverable': {
+      if (role === 'design') {
+        return {
+          description: DESCRIPTIONS.submit_deliverable_design,
+          shape: { ...SubmitDeliverableShape, design: DesignDeliveryMeta },
+        };
+      }
+      if (role === 'build') {
+        const { design: _design, ...rest } = SubmitDeliverableShape;
+        return { description: DESCRIPTIONS.submit_deliverable_build, shape: rest };
+      }
+      return undefined;
+    }
+    case 'submit_verdict':
+      if (role !== 'accept') return undefined;
+      return {
+        description: DESCRIPTIONS.submit_verdict,
+        shape: {
+          ...SubmitVerdictShape,
+          target_commit: Commit.optional().describe(VERDICT_ITEM_DESCRIPTIONS.target_commit),
+          summary: Summary.optional().describe(VERDICT_ITEM_DESCRIPTIONS.summary),
+          findings: z.array(VerdictFinding).min(1).max(50).optional().describe(VERDICT_ITEM_DESCRIPTIONS.findings),
+          proposed_return: z
+            .enum(['building', 'designing'])
+            .optional()
+            .describe(VERDICT_ITEM_DESCRIPTIONS.proposed_return),
+        },
+      };
+    case 'post_message':
+      return {
+        description: DESCRIPTIONS.post_message_assignee,
+        shape: { ...postMessageWithoutWorkNo, kind: enumOf(postKindsByRole[role]) },
+      };
+    case 'get_board':
+      return {
+        description: DESCRIPTIONS.get_board_assignee,
+        shape: { scope: z.enum(['thread', 'my_queue']), ...GET_BOARD_PAGING_SHAPE },
+      };
+    default:
+      return undefined;
+  }
+}

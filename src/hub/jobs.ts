@@ -102,7 +102,7 @@ export interface JobsDeps {
 
 // 回答のためだけの起動の指示（2.5.3）
 export const ANSWER_TASK_INSTRUCTION =
-  'あなたは、このチケットの在任中の担当です。納品は済んでいるか、まだ番が来ていません。盤面の質問に答えるためだけに起動されました。`get_board` を `scope=thread` で呼んで、`hub.questions` の投稿と、その前後を読み、作業クローンと `hub.deliveries` のコミットを読んで、`post_message` で種類 `answer`、`reply_to_post_id` に質問の `post_id` を入れて回答を投稿し、終了してください。納品・判定・コミットはしないでください。この起動では、`get_board` と、種類 `answer` の `post_message` だけを使えます。';
+  'あなたは、このチケットの在任中の担当です。納品は済んでいるか、まだ番が来ていません。盤面の質問に答えるためだけに起動されました。`get_board` を `scope=thread` で呼び（`work_no` と `project` は渡さないでください）、`hub.questions` の投稿と、その前後を読み、作業クローンと `hub.deliveries` のコミットを読んで、`post_message` で種類 `answer`、`reply_to_post_id` に質問の `post_id` を入れて回答を投稿し、終了してください。納品・判定・コミットはしないでください。この起動では、`get_board` と、種類 `answer` の `post_message` だけを使えます。';
 
 interface LaunchRunState {
   launched: boolean;
