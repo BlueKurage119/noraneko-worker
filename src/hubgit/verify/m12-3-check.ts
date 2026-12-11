@@ -1,14 +1,15 @@
 import { existsSync } from 'node:fs';
-import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import {
-  askYesNo,
-  emit,
+  backupRestorable,
+  backupRestoreLine,
+  consoleIo,
   formatOutput,
   type ItemRecord,
-  M12,
-  M12_FILES,
+  type M12Io,
+  type M12Layout,
   type M12State,
+  m12Layout,
   openLedgerReadOnly,
   parseM12Args,
   queryAll,
@@ -16,9 +17,13 @@ import {
   readState,
   reportStop,
   StopError,
+  showSudoBlock,
   stageLabel,
   tally,
   tallyLine,
+  WORK_AREA_NOTE,
+  workAreaEraseLine,
+  workAreaViewLine,
   writeState,
 } from './m12-common.ts';
 
@@ -178,61 +183,34 @@ export function decideD1(items: Record<string, ItemRecord>): '合格' | '不合�
     : '不合格';
 }
 
-// 今回の試験で作った作業領域の名前（台帳から読む）
-export interface CleanupTargets {
-  readonly workNo: string;
-  readonly launchIds: readonly number[];
-  readonly checkRunIds: readonly number[];
-}
-
-// 名前の一覧を find の条件にする（空なら null）
-function nameClause(names: readonly string[]): string | null {
-  if (names.length === 0) return null;
-  return `\\( ${names.map((n) => `-name ${n}`).join(' -o ')} \\)`;
-}
-
-// sudo の要る片付けの行（表示するだけ。実行は監督）。
-// 作業領域（/opt/noraneko-work）は、普段のハブと共有である。そこで、今回の台帳に記録された作業番号・起動の番号・検査の番号に
-// 名前が合い、かつ、1本目で書いた受注者のホームの記録ファイルより新しいものだけを消す（番号が普段のハブと重なっても、古いものは消さない）。
-// 基準のファイルを消さないよう、試験用の領域の削除は最後に置く。
-export function cleanupLines(targets: CleanupTargets): string[] {
-  const marker = M12_FILES.workerHome;
-  const lines: string[] = [];
-  // クローンは clones/<作業番号>/<枠ごとの名前> にある。作業番号の親は、普段のハブと番号が重なると、試験で子を作ったことで
-  // 更新時刻が新しくなる。そこで、親ではなく子ごとに基準と比べて消し、空になった親だけを消す。
-  lines.push(
-    `sudo find ${M12.workRoot}/clones/${targets.workNo} -mindepth 1 -maxdepth 1 -newer ${marker} -exec rm -rf {} +`,
-    `sudo find ${M12.workRoot}/clones -mindepth 1 -maxdepth 1 -name ${targets.workNo} -empty -delete`,
-  );
-  const launches = nameClause(targets.launchIds.map(String));
-  if (launches !== null) {
-    lines.push(
-      `sudo find ${M12.workRoot}/launches -mindepth 1 -maxdepth 1 ${launches} -newer ${marker} -exec rm -rf {} +`,
-    );
-  }
-  const checks = nameClause(targets.checkRunIds.map(String));
-  if (checks !== null) {
-    lines.push(`sudo find ${M12.workRoot}/checks -mindepth 1 -maxdepth 1 ${checks} -newer ${marker} -exec rm -rf {} +`);
-  }
-  lines.push(
-    `sudo cp -p ${M12.launcherConfig}.bak-m12 ${M12.launcherConfig}`,
+// 片付けの行（設計書 2.1.4）。表示するだけ。実行は監督。
+// 共有の作業領域は、実運用の前は、表示して確かめたうえで全部消す（監督の決定）。番号での絞り込みはしない。
+// 起動係の設定を戻す行は、控えとの照合が合うとき（restorable）だけ出す。
+// 基準のファイルを含む試験用のハブの領域は、最後に消す。
+export function cleanupItems(layout: M12Layout, restorable: boolean): string[] {
+  const { M12 } = layout;
+  return [
+    workAreaViewLine(layout),
+    WORK_AREA_NOTE,
+    workAreaEraseLine(layout),
+    ...(restorable ? [backupRestoreLine(layout)] : []),
     `sudo rm -rf ${M12.testMirror}`,
     `sudo rm -rf ${M12.testRepo} ${M12.hubHome}`,
-  );
-  return lines;
+  ];
 }
 
-// 台帳から、片付けの対象の番号を読む
-export function readCleanupTargets(db: DatabaseSync, workNo: string): CleanupTargets {
-  const launchIds = queryAll<{ id: number }>(db, 'SELECT id FROM launches ORDER BY id').map((r) => r.id);
-  const checkRunIds = queryAll<{ id: number }>(db, 'SELECT id FROM check_runs ORDER BY id').map((r) => r.id);
-  return { workNo, launchIds, checkRunIds };
+export interface CheckEnv {
+  layout: M12Layout;
+  argv: readonly string[];
+  io: M12Io;
 }
 
-async function main(): Promise<number> {
-  parseM12Args(process.argv.slice(2));
-  const state: M12State | null = readState(M12_FILES.state);
-  emit('のらねこ建設 M1-2 の確認　3本目：確認と片付け');
+export async function runCheck(env: CheckEnv): Promise<number> {
+  const { layout, io } = env;
+  const { FILES } = layout;
+  parseM12Args(env.argv);
+  const state: M12State | null = readState(FILES.state);
+  io.out('のらねこ建設 M1-2 の確認　3本目：確認と片付け');
   if (state === null || state.stages['2-9']?.status !== '完了' || state.workNo === null) {
     reportStop(
       new StopError(
@@ -240,25 +218,24 @@ async function main(): Promise<number> {
         '2本目が最後まで進んでいません',
         'node src/hubgit/verify/m12-2-run.ts を流す（止まっていたら 1本目から --reset でやり直す）',
       ),
+      io,
     );
     return 1;
   }
-  if (!existsSync(M12_FILES.ledger)) {
-    reportStop(new StopError('3-1', '台帳がありません', '1本目から --reset でやり直す'));
+  if (!existsSync(FILES.ledger)) {
+    reportStop(new StopError('3-1', '台帳がありません', '1本目から --reset でやり直す'), io);
     return 1;
   }
 
-  emit(`== ${stageLabel('3-1')}`);
-  const db = openLedgerReadOnly();
+  io.out(`== ${stageLabel('3-1')}`);
+  const db = openLedgerReadOnly(FILES.ledger);
   let items: Record<string, ItemRecord>;
-  let targets: CleanupTargets;
   try {
     items = judgeItems(db, state.workNo, state.operatorSteps);
-    targets = readCleanupTargets(db, state.workNo);
   } finally {
     db.close();
   }
-  const typed = await askYesNo(
+  const typed = await io.askYesNo(
     '統括へ最初の指示文を貼った後、統括のセッションに何か打ち込みましたか（道具の許可の操作は除く）',
   );
   const noTyping = !typed;
@@ -274,27 +251,33 @@ async function main(): Promise<number> {
     if (it !== undefined) ordered[id] = it;
   }
   for (const [id, it] of Object.entries(ordered)) {
-    emit(`${id}\t${it.status}\t${it.summary}`);
+    io.out(`${id}\t${it.status}\t${it.summary}`);
   }
 
-  emit(`== ${stageLabel('3-2')}`);
+  io.out(`== ${stageLabel('3-2')}`);
   const d1 = decideD1(ordered);
-  emit(`D1（監督の声かけなしに、判子とマージだけで完了）：${d1}`);
-  emit(tallyLine(ordered));
+  io.out(`D1（監督の声かけなしに、判子とマージだけで完了）：${d1}`);
+  io.out(tallyLine(ordered));
   state.items = { ...state.items, ...ordered };
   state.finished = true;
-  writeState(M12_FILES.state, state);
+  writeState(FILES.state, state);
 
-  emit(`== ${stageLabel('3-3')}`);
-  emit('片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で1行ずつ流してください）：');
-  for (const l of cleanupLines(targets)) emit(`  ${l}`);
+  io.out(`== ${stageLabel('3-3')}`);
+  const restorable = backupRestorable(layout, state);
+  if (!restorable) {
+    io.out(
+      '試験の後に設定が変わっています（又は控えを確かめられません）。起動係の設定を戻す行は示しません。監督が確かめて戻す',
+    );
+  }
+  io.out('片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で1行ずつ流してください）：');
+  showSudoBlock(io, cleanupItems(layout, restorable));
   return tally(ordered).fail > 0 ? 1 : 0;
 }
 
 const isEntrypoint = process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1];
 if (isEntrypoint) {
   try {
-    process.exitCode = await main();
+    process.exitCode = await runCheck({ layout: m12Layout(), argv: process.argv.slice(2), io: consoleIo() });
   } catch (err) {
     process.stderr.write(`${formatOutput(err instanceof Error ? err.message : '3本目の実行に失敗しました')}\n`);
     process.exitCode = 2;
