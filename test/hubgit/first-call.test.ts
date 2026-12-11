@@ -10,6 +10,7 @@ import { runPrepare } from '../../src/hubgit/verify/m12-1-prepare.ts';
 import { cleanupItems, runCheck } from '../../src/hubgit/verify/m12-3-check.ts';
 import {
   claudeStartCheckLine,
+  HUB_STOP_UNCONFIRMED_NOTE,
   type M12Io,
   m12Layout,
   newState,
@@ -259,14 +260,25 @@ function fakeIo(yesNo: boolean[] = []): { io: M12Io; out: string[]; err: string[
   };
 }
 
-function writeFinishedState(area: Area, stage: '完了' | '止まった'): void {
+function writeFinishedState(area: Area, stage: '完了' | '止まった', note = '途中'): void {
   const st = newState();
   st.stages['2-9'] =
     stage === '完了'
       ? { status: '完了', at: '2026-12-11T00:00:00.000Z' }
-      : { status: '止まった', at: '2026-12-11T00:00:00.000Z', note: '途中' };
+      : { status: '止まった', at: '2026-12-11T00:00:00.000Z', note };
   st.workNo = 'NRK-0001';
   writeState(area.layout.FILES.state, st);
+}
+
+// 完了（done）のチケットを1件置く（3本目が停止を引き受ける条件の、台帳の状態）
+function addDoneTicket(db: DatabaseSync, workNo: string): void {
+  db.prepare(
+    "INSERT INTO projects (id, name, repo_path, default_base_branch, operation_mode, supervisor_git_name, supervisor_git_email, created_at) VALUES (1,'p','/r','main','trial','s','s@example.invalid','2026-12-11T00:00:00.000Z')",
+  ).run();
+  db.prepare(
+    `INSERT INTO tickets (id, project_id, work_seq, work_no, requirement, acceptance_json, base_branch, work_branch, created_by, state, route, last_transition_seq, created_at, updated_at)
+     VALUES (1, 1, 1, ?, 'r', '[]', 'main', 'w', 'orchestrator', 'done', 'normal', 1, '2026-12-11T00:00:00.000Z', '2026-12-11T00:00:00.000Z')`,
+  ).run(workNo);
 }
 
 function writeLedger(area: Area, fill: (db: DatabaseSync) => void): void {
@@ -323,12 +335,62 @@ describe('Issue 17 AC-A10：J-07 の組立てと控え', () => {
         const state = readState(area.layout.FILES.state);
         assert.ok(state !== null);
         assert.equal(state.items['J-07']?.status, withError ? '不合格' : '未検証', argv.join(' '));
-        for (const id of ['J-02', 'J-03', 'J-04', 'J-05']) {
+        for (const id of ['J-01', 'J-02', 'J-03', 'J-04', 'J-05', 'J-06']) {
           const st = state.items[id]?.status;
           assert.ok(st === undefined || st === '未実行', `${id} は未実行のまま`);
         }
         assert.equal(state.finished, false);
       }
+    }
+  });
+
+  it('AC-A10②（例外の経路）：2本目の最後の段が「ハブの停止を確かめられませんでした」で止まり、3本目が停止を確かめて判定へ進んだ場合は、止まった扱いにならず、J-07 は通常の判定になる', async () => {
+    const cases: Array<{ label: string; want: string; fill: (db: DatabaseSync) => void }> = [
+      { label: '誤りが無く覆いを満たす', want: '合格', fill: coveredLedger },
+      {
+        label: '覆いに欠けがある（回答の起動の組が無い）',
+        want: '未検証',
+        fill: (db) => {
+          addLaunch(db, 1, 'codex', 'work');
+          addLaunch(db, 3, 'copilot', 'work');
+          addLog(db, 1, 'register', 'accepted');
+          addLog(db, 3, 'register', 'accepted');
+        },
+      },
+      {
+        label: '誤りがある',
+        want: '不合格',
+        fill: (db) => {
+          coveredLedger(db);
+          addLog(db, 3, 'submit_verdict', 'rejected', 'invalid_input', 'invalid_arguments');
+        },
+      },
+    ];
+    for (const c of cases) {
+      const area = makeArea();
+      writeFinishedState(area, '止まった', HUB_STOP_UNCONFIRMED_NOTE);
+      writeLedger(area, (db) => {
+        addDoneTicket(db, 'NRK-0001');
+        c.fill(db);
+      });
+      const fake = fakeIo([false]);
+      await runCheck({ ...NO_NETWORK, layout: area.layout, argv: [], io: fake.io, evidenceHome: area.home, now: NOW });
+      const state = readState(area.layout.FILES.state);
+      assert.ok(state !== null);
+      // 判定へ進んだ（止まった扱いではない）
+      assert.ok(
+        fake.out.some((l) => l.includes('判定へ進みます')),
+        c.label,
+      );
+      assert.ok(
+        fake.out.some((l) => l.startsWith('J-01\t')),
+        c.label,
+      );
+      assert.equal(state.finished, true, c.label);
+      assert.match(state.stages['2-9']?.acceptedByCheck ?? '', /判定へ進みます/);
+      // J-07 は通常の判定（completed が true）
+      assert.equal(state.items['J-07']?.status, c.want, c.label);
+      assert.ok(!(state.items['J-07']?.summary ?? '').includes('最後まで進んでいない'), c.label);
     }
   });
 

@@ -693,7 +693,9 @@ function postMessageReps(f: Fixed): Rep[] {
 
 const WORK_ASSIGNEES: Phase3[] = ['design', 'build', 'accept'];
 function makeReps(f: Fixed): Rep[] {
-  const REPORT = { ...REPORT_BASE, refs: [{ path: 'a.md', commit: f.commits.designDelivery }] };
+  // report の必須は5項目（refs は配列として必須だが、要素は要らない。要素の path・commit は任意）
+  const REPORT_MIN = { ...REPORT_BASE, refs: [] };
+  const REPORT_FULL = { ...REPORT_BASE, refs: [{ path: 'a.md', commit: f.commits.designDelivery }] };
   return [
     ...WORK_ASSIGNEES.map<Rep>((role) => ({
       tool: 'register',
@@ -719,13 +721,13 @@ function makeReps(f: Fixed): Rep[] {
       minimal: {
         idempotency_key: KEY,
         target_commit: f.commits.designTarget,
-        report: REPORT,
+        report: REPORT_MIN,
         design: { doc_path: f.designDocPath },
       },
       full: {
         idempotency_key: KEY,
         target_commit: f.commits.designTarget,
-        report: REPORT,
+        report: REPORT_FULL,
         design: { doc_path: f.designDocPath, questions_path: 'docs/q.md' },
       },
     },
@@ -734,8 +736,8 @@ function makeReps(f: Fixed): Rep[] {
       role: 'build',
       views: ['assignee_work'],
       label: 'submit_deliverable(build)',
-      minimal: { idempotency_key: KEY, target_commit: f.commits.buildTarget, report: REPORT },
-      full: { idempotency_key: KEY, target_commit: f.commits.buildTarget, report: REPORT },
+      minimal: { idempotency_key: KEY, target_commit: f.commits.buildTarget, report: REPORT_MIN },
+      full: { idempotency_key: KEY, target_commit: f.commits.buildTarget, report: REPORT_FULL },
     },
     {
       tool: 'submit_verdict',
