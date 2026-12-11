@@ -185,6 +185,14 @@ async function stage12(ctx: Ctx): Promise<void> {
   );
   showSudoBlock(io, sudoLines(layout, plan.action === 'take'));
   await io.askEnter('別の端末で、上の行を上から順に1行ずつ実行する');
+  // 控えの照合と、書換え後の値の記録は、場所・持ち主・権限の点検より先に行う（点検で止まっても、値が残るように）
+  const confirmed = confirmBackupAfterSudo(layout, ctx.state);
+  if (!confirmed.ok) {
+    throw new StopError('1-2', confirmed.reason, backupHelp);
+  }
+  ctx.state.config_after_sha256 = confirmed.after;
+  // 結果ファイルは、ハブの領域ができていれば書く（なければ、後の点検で止まる）
+  saveState(ctx);
   const uid = process.getuid?.();
   for (const d of [M12.testRepo, M12.hubHome, M12.mirrorsDir]) {
     if (!existsSync(d)) {
@@ -206,12 +214,6 @@ async function stage12(ctx: Ctx): Promise<void> {
       `次の行を流してから、もう一度1本目を流す：${hubHomeChmodLine(layout)}`,
     );
   }
-  const confirmed = confirmBackupAfterSudo(layout, ctx.state);
-  if (!confirmed.ok) {
-    throw new StopError('1-2', confirmed.reason, backupHelp);
-  }
-  ctx.state.config_after_sha256 = confirmed.after;
-  saveState(ctx);
   let cfg: {
     write_file?: { launch_dir?: string[] };
     clis?: { copilot?: { models?: string[] } };

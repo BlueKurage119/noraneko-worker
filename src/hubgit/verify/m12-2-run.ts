@@ -162,8 +162,8 @@ export async function runRun(env: RunEnv): Promise<number> {
     return 0;
   }
   const state = readState(FILES.state);
-  if (state === null || state.stages['1-4']?.status !== '完了') {
-    emit('止まった段：段1-4 単体の確かめ（1本目が終わっていません）');
+  if (state === null || state.stages['1-5']?.status !== '完了') {
+    emit('止まった段：段1-5 作業領域の点検（1本目が終わっていません）');
     emit('次にすること：node src/hubgit/verify/m12-1-prepare.ts を流す');
     return 1;
   }

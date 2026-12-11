@@ -230,11 +230,14 @@ interface Area {
 }
 
 // 写しの領域を作る。起動係と作業の根は、1本目の段1-1 が点検するだけの中身を置く
+// 待受けを作らない既定のポート（待受けを要する試験だけが、自分で待受けを作って渡す）
+const DEFAULT_TEST_PORTS = { mcpPort: 47190, uiPort: 47191 };
+
 async function makeArea(ports?: { mcpPort: number; uiPort: number }): Promise<Area> {
   const root = mkdtempSync(path.join(os.tmpdir(), 'nrk-m12-fix-'));
   tempRoots.push(root);
   console.log(`写しの領域（一時フォルダー）：${root}`);
-  const layout = m12Layout(root, ports ?? { mcpPort: await freePort(), uiPort: await freePort() });
+  const layout = m12Layout(root, ports ?? DEFAULT_TEST_PORTS);
   const { M12 } = layout;
   mkdirSync(M12.installDir, { recursive: true });
   writeFileSync(M12.launcherWrapper, '#!/bin/sh\n');
@@ -356,6 +359,12 @@ describe('Issue 30 確認スクリプトの直し（B-01〜B-14）', () => {
     assert.match(fake.err.join('\n'), /止まった段：段1-2 /);
     assert.match(fake.err.join('\n'), /0700/);
     assert.equal(readState(area.layout.FILES.state)?.stages['1-2']?.status, '止まった');
+
+    // 0700 で止まっても、書換え後の照合値は残り、--reset で流し直すと先へ進める
+    assert.ok(readState(area.layout.FILES.state)?.config_after_sha256);
+    const again = await fullPrepare(area, [false], ['--reset']);
+    assert.equal(again.code, 0, again.fake.err.join('\n'));
+    assert.equal(again.fake.out.filter(isBackupTakeLine).length, 0);
   });
 
   it('B-02: sudo の行は1行ずつ、間に空行を1行はさんで出る（段1-2・段1-5・段3-3）。行頭に空白がなく、1行に sudo は1回', async () => {
@@ -365,22 +374,26 @@ describe('Issue 30 確認スクリプトの直し（B-01〜B-14）', () => {
     const checkOut = await runCheckOnFinished(area, { matching: true });
     for (const out of [fake.out, checkOut.out]) {
       let prev = -1;
-      let blocks = 0;
+      let pairs = 0;
       out.forEach((line, i) => {
-        if (/^\s*sudo /.test(line)) {
-          assert.ok(line.startsWith('sudo '), `行頭に空白があります: ${line}`);
-          assert.equal(line.match(/\bsudo\b/g)?.length, 1, `sudo が2回以上: ${line}`);
-          if (prev >= 0) {
-            const between = out.slice(prev + 1, i);
-            if (between.every((l) => l === '' || l === WORK_AREA_NOTE)) {
-              assert.equal(between.filter((l) => l === '').length, 1, `空行がちょうど1行ではありません: ${line}`);
-              blocks += 1;
-            }
+        if (!/^\s*sudo /.test(line)) return;
+        assert.ok(line.startsWith('sudo '), `行頭に空白があります: ${line}`);
+        assert.equal(line.match(/\bsudo\b/g)?.length, 1, `sudo が2回以上: ${line}`);
+        if (prev >= 0) {
+          const between = out.slice(prev + 1, i);
+          // 間に監督の操作（Enter 待ち）がある所だけは、別の並び（段1-5 の見る行と消す行）
+          if (!between.some((l) => l.startsWith('監督の操作：'))) {
+            assert.equal(between.filter((l) => l === '').length, 1, `空行がちょうど1行ではありません: ${line}`);
+            assert.ok(
+              between.every((l) => l === '' || l === WORK_AREA_NOTE),
+              `sudo の行の間に別の行があります: ${line}`,
+            );
+            pairs += 1;
           }
-          prev = i;
         }
+        prev = i;
       });
-      assert.ok(blocks >= 3, '空行で区切られた sudo の行の並びが見つかりません');
+      assert.ok(pairs >= 3, '空行で区切られた sudo の行の並びが見つかりません');
     }
   });
 
@@ -530,6 +543,10 @@ describe('Issue 30 確認スクリプトの直し（B-01〜B-14）', () => {
     assert.ok(iView >= 0 && iNote > iView && iErase === iNote + 1, '見る行、注意の1行、全部を消す行の順ではありません');
     assert.match(r2.fake.err.join('\n'), /止まった段：段1-5 /);
     assert.equal(readState(yes.layout.FILES.state)?.stages['1-5']?.status, '止まった');
+    // 段1-5 で止まった後は、2本目を流しても進めない
+    const run = makeIo();
+    assert.equal(await runRun({ layout: yes.layout, argv: [], io: run.io, walWaitMs: 50 }), 1);
+    assert.match(run.out.join('\n'), /止まった段：段1-5 /);
   });
 
   it('B-09: 全部を消す行を流すと、clones・launches・checks の下が空になり、3つの根と mirrors の下は残る', async () => {
@@ -541,7 +558,9 @@ describe('Issue 30 確認スクリプトの直し（B-01〜B-14）', () => {
       writeFileSync(path.join(workRoot, d, '.hidden'), 'x');
     }
     writeFileSync(path.join(mirrorsDir, 'keep.git'), 'x');
-    const erase = cleanupItems(area.layout, false).find((l) => l.includes('-exec rm -rf {} +'));
+    // 3本目の main の出力から、全部を消す行を取る
+    const { out } = await runCheckOnFinished(area, { matching: true });
+    const erase = out.find((l) => l.startsWith('sudo ') && l.includes('-exec rm -rf {} +'));
     assert.ok(erase !== undefined);
     runSudoLines([erase]);
     for (const d of ['clones', 'launches', 'checks']) {
