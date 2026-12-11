@@ -189,4 +189,30 @@ describe('Issue 33 B：出力の保存', () => {
       t.cleanup();
     }
   });
+
+  it('持ち越しの前に、そろった秘密を先に伏せる：末尾が自身・別の秘密・型の接頭辞の先頭と重なる秘密でも、前半が出ない', () => {
+    const cases: Array<{ secrets: string[]; frames: string[]; bad: string[] }> = [
+      // 秘密の末尾 a が、その秘密の先頭 a と同じ
+      { secrets: ['abca'], frames: ['abca', '\n'], bad: ['abca', 'abc'] },
+      // 別の秘密の先頭と重なる
+      { secrets: ['xxyy', 'yyzz'], frames: ['xxyy', '\n'], bad: ['xxyy', 'xx'] },
+      // 型の接頭辞（sk-、ghp_、Bearer）の先頭と同じ字で終わる
+      { secrets: ['tok-s'], frames: ['tok-s', '\n'], bad: ['tok-'] },
+      { secrets: ['pwB'], frames: ['pwB', 'earer x\n'], bad: ['pwB', 'Bearer x'] },
+      { secrets: ['secretg'], frames: ['secretg', 'hp_abc\n'], bad: ['secret', 'ghp_abc'] },
+    ];
+    for (const [i, c] of cases.entries()) {
+      const t = setup();
+      try {
+        const w = new LaunchOutputWriter({ dir: t.dir, launchId: 100 + i, secrets: c.secrets, log: t.log });
+        for (const f of c.frames) w.write('stdout', b64(f));
+        w.close();
+        const text = readFileSync(path.join(t.dir, `${100 + i}.log`), 'utf8');
+        for (const bad of c.bad) assert.ok(!text.includes(bad), `ケース${i}：${bad} が現れる：${text}`);
+        assert.ok(text.includes(REDACTED));
+      } finally {
+        t.cleanup();
+      }
+    }
+  });
 });

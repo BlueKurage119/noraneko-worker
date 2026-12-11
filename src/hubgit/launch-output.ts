@@ -42,11 +42,16 @@ export interface LaunchOutputOptions {
 }
 
 // 完全一致の文字列と、型（Bearer・既知の接頭辞の語）で伏せる
-export function redactText(text: string, secrets: readonly string[]): string {
+export function redactExact(text: string, secrets: readonly string[]): string {
   let out = text;
   for (const s of [...secrets].filter((x) => x.length > 0).sort((a, b) => b.length - a.length)) {
     out = out.split(s).join(REDACTED);
   }
+  return out;
+}
+
+export function redactText(text: string, secrets: readonly string[]): string {
+  let out = redactExact(text, secrets);
   out = out.replace(/\bBearer[ \t]+\S+/g, `Bearer ${REDACTED}`);
   out = out.replace(/\b(?:sk-|ghp_|gho_|github_pat_)\S*/g, REDACTED);
   return out;
@@ -161,7 +166,8 @@ export class LaunchOutputWriter {
   }
 
   private feed(stream: 'stdout' | 'stderr', text: string, final: boolean): void {
-    const all = this.pending[stream] + text;
+    // 持ち越す長さを決める前に、全部そろっている完全一致の秘密を先に伏せる（秘密の末尾だけが持ち越されて、前半が出るのを防ぐ）
+    const all = redactExact(this.pending[stream] + text, this.opts.secrets);
     const hold = final ? 0 : heldBackLength(all, this.opts.secrets);
     const emit = all.slice(0, all.length - hold);
     this.pending[stream] = all.slice(all.length - hold);
