@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ErrorCode, ListToolsResultSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
@@ -43,29 +43,7 @@ type Json = Record<string, unknown>;
 type Phase3 = Exclude<Role, 'orchestrator'>;
 const PHASES: readonly Phase3[] = ['design', 'build', 'accept'];
 
-// ---- 一覧の取得（呼出し元を差し替えて、tools/list だけを見る） ----
-
-function fakeCaller(role: Role, purpose: 'work' | 'answer'): AuthenticatedCaller {
-  if (role === 'orchestrator') {
-    return {
-      kind: 'orchestrator',
-      role: 'orchestrator',
-      callerKind: 'orchestrator',
-      callerRef: 'orchestrator',
-      tokenHash: 'x',
-    } as unknown as AuthenticatedCaller;
-  }
-  return {
-    kind: 'launch',
-    role,
-    callerKind: 'launch',
-    callerRef: '1',
-    tokenHash: 'x',
-    launch: { id: 1, purpose },
-    revoked: false,
-    revokeReason: null,
-  } as unknown as AuthenticatedCaller;
-}
+// ---- 一覧の取得（connectInMemoryMcp でつないだ、実物の流れの起動識別子で tools/list を取る） ----
 
 interface ListedTool {
   name: string;
@@ -73,30 +51,201 @@ interface ListedTool {
   inputSchema: Json;
 }
 
-async function listAs(role: Role, purpose: 'work' | 'answer'): Promise<ListedTool[]> {
+interface Flow {
+  // 起動の種類（`<役割>_<目的>`。統括は orchestrator_work）ごとの tools/list
+  lists: Map<string, ListedTool[]>;
+  // 試験の台帳で実際に起票したチケットの作業番号と、納品に使った実在のコミット
+  workNo: WorkNo;
+  commit: string;
+  close: () => Promise<void>;
+}
+
+async function listOn(conn: { client: Client }): Promise<ListedTool[]> {
+  const res = await conn.client.request({ method: 'tools/list', params: {} }, ListToolsResultSchema);
+  return res.tools as unknown as ListedTool[];
+}
+
+// 1つの試験用のハブで、統括・設計の作業と回答・製造の作業と回答・検収の作業と回答の起動を作り、それぞれの一覧を取る
+async function buildFlow(): Promise<Flow> {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-i17-list-'));
+  const git = new FakeHubGitPort();
+  const launcher = new FakeLauncherPort(git);
+  const orchToken = 'orch-token-issue17-list';
   const hub = createHub({
     dbPath: ':memory:',
-    config: makeTestConfig(),
-    orchestratorTokenHash: hashToken('t-orch-list'),
-    hubHomeDir: '/nonexistent-hub-home',
-    launcher: new FakeLauncherPort(new FakeHubGitPort()),
-    git: new FakeHubGitPort(),
-    workerRuntime: createTestWorkerRuntime('/nonexistent-hub-home'),
+    config: makeTestConfig({ wait_for_event_timeout_ms: 300 }),
+    orchestratorTokenHash: hashToken(orchToken),
+    hubHomeDir: tmpDir,
+    launcher,
+    git,
+    workerRuntime: createTestWorkerRuntime(tmpDir),
     now: new FakeClock().now,
   });
-  const caller = fakeCaller(role, purpose);
-  const server = hub.createMcpServer(() => caller);
-  const [ct, st] = InMemoryTransport.createLinkedPair();
-  const client = new Client({ name: 'test-client', version: '0.1.0' });
-  await Promise.all([server.connect(st), client.connect(ct)]);
+  const lists = new Map<string, ListedTool[]>();
+  const orch = await connectInMemoryMcp(hub, orchToken, orchToken);
+  let n = 0;
+  const key = (p: string) => `${p}_${String(++n).padStart(5, '0')}`;
+  const report = { summary: 'R', refs: [], verification_done: [], not_verified: [], subagents_used: false };
+  const ask = async (workNo: WorkNo, to: 'design' | 'build' | 'accept') => {
+    const q = await callMcpTool(orch.client, 'post_message', {
+      idempotency_key: key('ques'),
+      work_no: workNo,
+      kind: 'question',
+      to: [to],
+      summary: '質問',
+    });
+    assert.equal(q.outcome, 'accepted');
+    await hub.jobs.drainJobs();
+    const rec = launcher.launched.at(-1);
+    assert.ok(rec !== undefined);
+    return rec;
+  };
+  const answerList = async (role: Phase3, workNo: WorkNo) => {
+    const rec = await ask(workNo, role);
+    const conn = await connectInMemoryMcp(hub, rec.token, orchToken);
+    try {
+      lists.set(`${role}_answer`, await listOn(conn));
+    } finally {
+      await conn.close();
+    }
+  };
   try {
-    const res = await client.request({ method: 'tools/list', params: {} }, ListToolsResultSchema);
-    return res.tools as unknown as ListedTool[];
-  } finally {
-    await client.close();
-    await server.close();
-    await hub.close();
+    lists.set('orchestrator_work', await listOn(orch));
+    const post = await callMcpTool<{ work_no: WorkNo }>(orch.client, 'post_contract', {
+      idempotency_key: key('post'),
+      project: 'demo',
+      requirement: 'Issue 17 の一覧の試験',
+      acceptance: ['条件'],
+    });
+    assert.equal(post.outcome, 'accepted');
+    if (post.outcome !== 'accepted') throw new Error('起票できません');
+    const workNo = post.hub.work_no;
+    await callMcpTool(orch.client, 'propose_roster', {
+      idempotency_key: key('roster'),
+      work_no: workNo,
+      slots: [
+        { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+        { phase: 'build', cli: 'codex', model: 'gpt-5' },
+        { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+      ],
+    });
+    await hub.jobs.drainJobs();
+
+    const designRec = launcher.launched[0];
+    assert.ok(designRec !== undefined);
+    const design = await connectInMemoryMcp(hub, designRec.token, orchToken);
+    try {
+      lists.set('design_work', await listOn(design));
+      await callMcpTool(design.client, 'claim_contract', { idempotency_key: key('claim') });
+      launcher.setCloneHead(designRec.clonePath, COMMIT_DESIGN_1);
+      launcher.nextDeliveryMap.set(COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV);
+      git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# Design');
+      const d = await callMcpTool(design.client, 'submit_deliverable', {
+        idempotency_key: key('deliv'),
+        target_commit: COMMIT_DESIGN_1,
+        report,
+        design: { doc_path: 'docs/design.md' },
+      });
+      assert.equal(d.outcome, 'accepted');
+    } finally {
+      await design.close();
+    }
+    await hub.jobs.drainJobs();
+    await answerList('design', workNo);
+
+    const appReq = await callMcpTool<{ request_id: number }>(orch.client, 'submit_approval_request', {
+      idempotency_key: key('app'),
+      work_no: workNo,
+      design_commit: COMMIT_DESIGN_1_DELIV,
+      design_doc_path: 'docs/design.md',
+      key_points: '要点',
+      open_questions: [],
+      deferred_points: 'なし',
+    });
+    assert.equal(appReq.outcome, 'accepted');
+    if (appReq.outcome !== 'accepted') throw new Error('承認依頼できません');
+    const stamp = await hub.stamps.submitDesignApproval(
+      {
+        decision: 'approve',
+        idempotency_key: key('stamp'),
+        work_no: workNo,
+        shown_target: {
+          design_commit: COMMIT_DESIGN_1_DELIV,
+          roster_version: 1,
+          approval_request_id: appReq.hub.request_id,
+        },
+        answers: [],
+        post_build_review: false,
+        approval_scope: 'until_merge_declaration',
+      },
+      { session_ref: 'sess-i17-list' },
+    );
+    assert.equal(stamp.outcome, 'accepted');
+    await hub.jobs.drainJobs();
+
+    const buildRec = launcher.launched.at(-1);
+    assert.ok(buildRec !== undefined);
+    const build = await connectInMemoryMcp(hub, buildRec.token, orchToken);
+    try {
+      lists.set('build_work', await listOn(build));
+      await callMcpTool(build.client, 'claim_contract', { idempotency_key: key('bclaim') });
+      launcher.setCloneHead(buildRec.clonePath, COMMIT_BUILD_1);
+      launcher.nextDeliveryMap.set(COMMIT_BUILD_1, COMMIT_BUILD_1_DELIV);
+      const b = await callMcpTool(build.client, 'submit_deliverable', {
+        idempotency_key: key('bdeliv'),
+        target_commit: COMMIT_BUILD_1,
+        report,
+      });
+      assert.equal(b.outcome, 'accepted');
+    } finally {
+      await build.close();
+    }
+    await hub.jobs.drainJobs();
+
+    const acceptRec = launcher.launched.at(-1);
+    assert.ok(acceptRec !== undefined);
+    const accept = await connectInMemoryMcp(hub, acceptRec.token, orchToken);
+    try {
+      lists.set('accept_work', await listOn(accept));
+    } finally {
+      await accept.close();
+    }
+    await answerList('build', workNo);
+    await answerList('accept', workNo);
+
+    // 起票した作業番号と、納品に使ったコミットが、試験の台帳にある
+    assert.ok(hub.db.prepare('SELECT 1 FROM tickets WHERE work_no = ?').get(workNo) !== undefined);
+    return {
+      lists,
+      workNo,
+      commit: COMMIT_DESIGN_1,
+      close: async () => {
+        await orch.close();
+        const closing = hub.close();
+        for (const r of launcher.launched) r.resolveExit?.({ type: 'exit', code: null, signal: 'SIGKILL' });
+        await closing;
+        rmSync(tmpDir, { recursive: true, force: true });
+      },
+    };
+  } catch (err) {
+    await orch.close();
+    throw err;
   }
+}
+
+let flowPromise: Promise<Flow> | null = null;
+function getFlow(): Promise<Flow> {
+  flowPromise ??= buildFlow();
+  return flowPromise;
+}
+after(async () => {
+  if (flowPromise !== null) await (await flowPromise.catch(() => null))?.close();
+});
+
+async function listAs(role: Role, purpose: 'work' | 'answer'): Promise<ListedTool[]> {
+  const found = (await getFlow()).lists.get(`${role}_${purpose}`);
+  assert.ok(found !== undefined, `${role}・${purpose} の一覧を取れていること`);
+  return found;
 }
 
 function toolOf(tools: readonly ListedTool[], name: string): ListedTool {
@@ -330,11 +479,15 @@ describe('Issue 17 AC-A4：説明文', () => {
 // ---- AC-A5：見せる形の約束 ----
 
 const KEY = 'idem_key_0001';
-const WORK_NO = 'NRK-0000011' as WorkNo;
-const COMMIT = '1'.repeat(40);
-const REPORT = {
+// 作業番号とコミットは、試験の台帳で実際に起票・納品した値（getFlow）を、試験の中で入れる。
+// ここは、代表の入力の一覧（ラベルと見える相手）を、試験の登録の時点で作るための仮の値
+interface Fixed {
+  workNo: WorkNo;
+  commit: string;
+}
+const PLACEHOLDER: Fixed = { workNo: 'NRK-0000011' as WorkNo, commit: '1'.repeat(40) };
+const REPORT_BASE = {
   summary: 's',
-  refs: [{ path: 'a.md', commit: COMMIT }],
   verification_done: ['v'],
   not_verified: [],
   subagents_used: false,
@@ -406,235 +559,225 @@ interface Rep {
 }
 
 // 5.2 の説明文のとおりに作った、分岐ごとの代表の入力
-const WORK_ASSIGNEES: Phase3[] = ['design', 'build', 'accept'];
-const REPS: Rep[] = [
-  ...WORK_ASSIGNEES.map<Rep>((role) => ({
-    tool: 'register',
-    role,
-    views: ['assignee_work'],
-    label: `register(${role})`,
-    minimal: { display_name: 'n' },
-    full: { display_name: 'n', tags: ['t'], available: true },
-  })),
-  ...WORK_ASSIGNEES.map<Rep>((role) => ({
-    tool: 'claim_contract',
-    role,
-    views: ['assignee_work'],
-    label: `claim_contract(${role})`,
-    minimal: { idempotency_key: KEY },
-    full: { idempotency_key: KEY },
-  })),
-  {
-    tool: 'submit_deliverable',
-    role: 'design',
-    views: ['assignee_work'],
-    label: 'submit_deliverable(design)',
-    minimal: { idempotency_key: KEY, target_commit: COMMIT, report: REPORT, design: { doc_path: 'docs/a.md' } },
-    full: {
-      idempotency_key: KEY,
-      target_commit: COMMIT,
-      report: REPORT,
-      design: { doc_path: 'docs/a.md', questions_path: 'docs/q.md' },
-    },
-  },
-  {
-    tool: 'submit_deliverable',
-    role: 'build',
-    views: ['assignee_work'],
-    label: 'submit_deliverable(build)',
-    minimal: { idempotency_key: KEY, target_commit: COMMIT, report: REPORT },
-    full: { idempotency_key: KEY, target_commit: COMMIT, report: REPORT },
-  },
-  {
-    tool: 'submit_verdict',
-    role: 'accept',
-    views: ['assignee_work'],
-    label: 'submit_verdict(pass)',
-    minimal: { idempotency_key: KEY, verdict: 'pass', target_commit: COMMIT, summary: 's' },
-    full: { idempotency_key: KEY, verdict: 'pass', target_commit: COMMIT, summary: 's' },
-  },
-  {
-    tool: 'submit_verdict',
-    role: 'accept',
-    views: ['assignee_work'],
-    label: 'submit_verdict(fail)',
-    minimal: {
-      idempotency_key: KEY,
-      verdict: 'fail',
-      findings: [{ title: 't', detail: 'd' }],
-      proposed_return: 'building',
-    },
-    full: {
-      idempotency_key: KEY,
-      verdict: 'fail',
-      findings: [{ title: 't', detail: 'd' }],
-      proposed_return: 'designing',
-    },
-  },
-  ...WORK_ASSIGNEES.flatMap<Rep>((role) => [
-    {
-      tool: 'post_message' as const,
+// post_message の代表の入力：種類ごとに「必須だけ」と「渡せる任意の項目をすべて足したもの」の2つ。
+// reply_to_post_id を渡せるのは kind が answer のときだけなので、answer の「すべて足したもの」にだけ reply_to_post_id が入る。
+// ほかの種類（order・question・delivery・verdict）の「すべて足したもの」は、渡せる任意の項目（to・refs）だけを足す
+function postMessageReps(f: Fixed): Rep[] {
+  const reps: Rep[] = [];
+  const add = (role: Role, kind: string, views: ToolView[]) => {
+    const base: Json = { idempotency_key: KEY, kind, summary: 's' };
+    const withWorkNo: Json = role === 'orchestrator' ? { ...base, work_no: f.workNo } : base;
+    const optional: Json = { to: ['orchestrator'], refs: [{ path: 'a.md', commit: f.commit }] };
+    if (kind === 'answer') optional.reply_to_post_id = 3;
+    reps.push({
+      tool: 'post_message',
       role,
-      views: ['assignee_work', 'assignee_answer'] as ToolView[],
-      label: `post_message(${role}, answer)`,
-      minimal: { idempotency_key: KEY, kind: 'answer', summary: 's' },
+      views,
+      label: `post_message(${role}, ${kind})`,
+      minimal: withWorkNo,
+      full: { ...withWorkNo, ...optional },
+    });
+  };
+  for (const kind of postKindsByRole.orchestrator) add('orchestrator', kind, ['orchestrator']);
+  for (const role of PHASES) {
+    for (const kind of postKindsByRole[role])
+      add(role, kind, kind === 'answer' ? ['assignee_work', 'assignee_answer'] : ['assignee_work']);
+  }
+  return reps;
+}
+
+const WORK_ASSIGNEES: Phase3[] = ['design', 'build', 'accept'];
+function makeReps(f: Fixed): Rep[] {
+  const REPORT = { ...REPORT_BASE, refs: [{ path: 'a.md', commit: f.commit }] };
+  return [
+    ...WORK_ASSIGNEES.map<Rep>((role) => ({
+      tool: 'register',
+      role,
+      views: ['assignee_work'],
+      label: `register(${role})`,
+      minimal: { display_name: 'n' },
+      full: { display_name: 'n', tags: ['t'], available: true },
+    })),
+    ...WORK_ASSIGNEES.map<Rep>((role) => ({
+      tool: 'claim_contract',
+      role,
+      views: ['assignee_work'],
+      label: `claim_contract(${role})`,
+      minimal: { idempotency_key: KEY },
+      full: { idempotency_key: KEY },
+    })),
+    {
+      tool: 'submit_deliverable',
+      role: 'design',
+      views: ['assignee_work'],
+      label: 'submit_deliverable(design)',
+      minimal: { idempotency_key: KEY, target_commit: f.commit, report: REPORT, design: { doc_path: 'docs/a.md' } },
       full: {
         idempotency_key: KEY,
-        kind: 'answer',
-        summary: 's',
-        to: ['orchestrator'],
-        refs: [{ path: 'a.md' }],
-        reply_to_post_id: 3,
+        target_commit: f.commit,
+        report: REPORT,
+        design: { doc_path: 'docs/a.md', questions_path: 'docs/q.md' },
       },
     },
     {
-      tool: 'post_message' as const,
-      role,
-      views: ['assignee_work'] as ToolView[],
-      label: `post_message(${role}, question)`,
-      minimal: { idempotency_key: KEY, kind: 'question', summary: 's' },
-      full: { idempotency_key: KEY, kind: 'question', summary: 's', to: ['orchestrator'], refs: [{ commit: COMMIT }] },
+      tool: 'submit_deliverable',
+      role: 'build',
+      views: ['assignee_work'],
+      label: 'submit_deliverable(build)',
+      minimal: { idempotency_key: KEY, target_commit: f.commit, report: REPORT },
+      full: { idempotency_key: KEY, target_commit: f.commit, report: REPORT },
     },
-  ]),
-  ...PHASES.flatMap<Rep>((role) =>
-    (['thread', 'my_queue'] as const).map<Rep>((scope) => ({
+    {
+      tool: 'submit_verdict',
+      role: 'accept',
+      views: ['assignee_work'],
+      label: 'submit_verdict(pass)',
+      minimal: { idempotency_key: KEY, verdict: 'pass', target_commit: f.commit, summary: 's' },
+      full: { idempotency_key: KEY, verdict: 'pass', target_commit: f.commit, summary: 's' },
+    },
+    {
+      tool: 'submit_verdict',
+      role: 'accept',
+      views: ['assignee_work'],
+      label: 'submit_verdict(fail)',
+      minimal: {
+        idempotency_key: KEY,
+        verdict: 'fail',
+        findings: [{ title: 't', detail: 'd' }],
+        proposed_return: 'building',
+      },
+      full: {
+        idempotency_key: KEY,
+        verdict: 'fail',
+        findings: [{ title: 't', detail: 'd' }],
+        proposed_return: 'designing',
+      },
+    },
+    ...postMessageReps(f),
+    ...PHASES.flatMap<Rep>((role) =>
+      (['thread', 'my_queue'] as const).map<Rep>((scope) => ({
+        tool: 'get_board',
+        role,
+        views: ['assignee_work', 'assignee_answer'],
+        label: `get_board(${role}, ${scope})`,
+        minimal: { scope },
+        full: { scope, after_post_id: 2, limit: 50 },
+      })),
+    ),
+    {
       tool: 'get_board',
-      role,
-      views: ['assignee_work', 'assignee_answer'],
-      label: `get_board(${role}, ${scope})`,
-      minimal: { scope },
-      full: { scope, after_post_id: 2, limit: 50 },
-    })),
-  ),
-  {
-    tool: 'post_message',
-    role: 'orchestrator',
-    views: ['orchestrator'],
-    label: 'post_message(orchestrator, order)',
-    minimal: { idempotency_key: KEY, work_no: WORK_NO, kind: 'order', summary: 's' },
-    full: {
-      idempotency_key: KEY,
-      work_no: WORK_NO,
-      kind: 'answer',
-      summary: 's',
-      to: ['design'],
-      refs: [{ path: 'a.md' }],
-      reply_to_post_id: 3,
+      role: 'orchestrator',
+      views: ['orchestrator'],
+      label: 'get_board(orchestrator, tickets)',
+      minimal: { scope: 'tickets' },
+      full: { scope: 'tickets', project: 'demo' },
     },
-  },
-  {
-    tool: 'get_board',
-    role: 'orchestrator',
-    views: ['orchestrator'],
-    label: 'get_board(orchestrator, tickets)',
-    minimal: { scope: 'tickets' },
-    full: { scope: 'tickets', project: 'demo' },
-  },
-  {
-    tool: 'get_board',
-    role: 'orchestrator',
-    views: ['orchestrator'],
-    label: 'get_board(orchestrator, thread)',
-    minimal: { scope: 'thread', work_no: WORK_NO },
-    full: { scope: 'thread', work_no: WORK_NO, after_post_id: 2, limit: 50 },
-  },
-  {
-    tool: 'post_contract',
-    role: 'orchestrator',
-    views: ['orchestrator'],
-    label: 'post_contract',
-    minimal: { idempotency_key: KEY, project: 'demo', requirement: 'r', acceptance: ['a'] },
-    full: {
-      idempotency_key: KEY,
-      project: 'demo',
-      requirement: 'r',
-      acceptance: ['a'],
-      base_branch: 'main',
-      route: 'normal',
+    {
+      tool: 'get_board',
+      role: 'orchestrator',
+      views: ['orchestrator'],
+      label: 'get_board(orchestrator, thread)',
+      minimal: { scope: 'thread', work_no: f.workNo },
+      full: { scope: 'thread', work_no: f.workNo, after_post_id: 2, limit: 50 },
     },
-  },
-  {
-    tool: 'propose_roster',
-    role: 'orchestrator',
-    views: ['orchestrator'],
-    label: 'propose_roster',
-    minimal: {
-      idempotency_key: KEY,
-      work_no: WORK_NO,
-      slots: [
-        { phase: 'design', cli: 'claude', model: 'm' },
-        { phase: 'build', cli: 'codex', model: 'm' },
-        { phase: 'accept', cli: 'agy', model: 'm' },
-      ],
+    {
+      tool: 'post_contract',
+      role: 'orchestrator',
+      views: ['orchestrator'],
+      label: 'post_contract',
+      minimal: { idempotency_key: KEY, project: 'demo', requirement: 'r', acceptance: ['a'] },
+      full: {
+        idempotency_key: KEY,
+        project: 'demo',
+        requirement: 'r',
+        acceptance: ['a'],
+        base_branch: 'main',
+        route: 'normal',
+      },
     },
-    full: {
-      idempotency_key: KEY,
-      work_no: WORK_NO,
-      slots: [
-        { phase: 'design', cli: 'claude', model: 'm' },
-        { phase: 'build', cli: 'codex', model: 'm' },
-        { phase: 'accept', cli: 'agy', model: 'm' },
-      ],
+    {
+      tool: 'propose_roster',
+      role: 'orchestrator',
+      views: ['orchestrator'],
+      label: 'propose_roster',
+      minimal: {
+        idempotency_key: KEY,
+        work_no: f.workNo,
+        slots: [
+          { phase: 'design', cli: 'claude', model: 'm' },
+          { phase: 'build', cli: 'codex', model: 'm' },
+          { phase: 'accept', cli: 'agy', model: 'm' },
+        ],
+      },
+      full: {
+        idempotency_key: KEY,
+        work_no: f.workNo,
+        slots: [
+          { phase: 'design', cli: 'claude', model: 'm' },
+          { phase: 'build', cli: 'codex', model: 'm' },
+          { phase: 'accept', cli: 'agy', model: 'm' },
+        ],
+      },
     },
-  },
-  {
-    tool: 'decide_return',
-    role: 'orchestrator',
-    views: ['orchestrator'],
-    label: 'decide_return',
-    minimal: { idempotency_key: KEY, work_no: WORK_NO, return_to: 'building' },
-    full: { idempotency_key: KEY, work_no: WORK_NO, return_to: 'designing' },
-  },
-  {
-    tool: 'submit_approval_request',
-    role: 'orchestrator',
-    views: ['orchestrator'],
-    label: 'submit_approval_request',
-    minimal: {
-      idempotency_key: KEY,
-      work_no: WORK_NO,
-      design_commit: COMMIT,
-      design_doc_path: 'docs/a.md',
-      key_points: 'k',
-      open_questions: [],
-      deferred_points: 'd',
+    {
+      tool: 'decide_return',
+      role: 'orchestrator',
+      views: ['orchestrator'],
+      label: 'decide_return',
+      minimal: { idempotency_key: KEY, work_no: f.workNo, return_to: 'building' },
+      full: { idempotency_key: KEY, work_no: f.workNo, return_to: 'designing' },
     },
-    full: {
-      idempotency_key: KEY,
-      work_no: WORK_NO,
-      design_commit: COMMIT,
-      design_doc_path: 'docs/a.md',
-      key_points: 'k',
-      open_questions: [
-        {
-          question_no: 'Q1',
-          question: 'q',
-          options: [{ id: 'a', label: 'A' }],
-          recommended_option: 'a',
-          recommendation_reason: 'r',
-          free_text_allowed: true,
-        },
-      ],
-      deferred_points: 'd',
+    {
+      tool: 'submit_approval_request',
+      role: 'orchestrator',
+      views: ['orchestrator'],
+      label: 'submit_approval_request',
+      minimal: {
+        idempotency_key: KEY,
+        work_no: f.workNo,
+        design_commit: f.commit,
+        design_doc_path: 'docs/a.md',
+        key_points: 'k',
+        open_questions: [],
+        deferred_points: 'd',
+      },
+      full: {
+        idempotency_key: KEY,
+        work_no: f.workNo,
+        design_commit: f.commit,
+        design_doc_path: 'docs/a.md',
+        key_points: 'k',
+        open_questions: [
+          {
+            question_no: 'Q1',
+            question: 'q',
+            options: [{ id: 'a', label: 'A' }],
+            recommended_option: 'a',
+            recommendation_reason: 'r',
+            free_text_allowed: true,
+          },
+        ],
+        deferred_points: 'd',
+      },
     },
-  },
-  {
-    tool: 'declare_mergeable',
-    role: 'orchestrator',
-    views: ['orchestrator'],
-    label: 'declare_mergeable',
-    minimal: { idempotency_key: KEY, work_no: WORK_NO, target_commit: COMMIT },
-    full: { idempotency_key: KEY, work_no: WORK_NO, target_commit: COMMIT },
-  },
-  {
-    tool: 'wait_for_event',
-    role: 'orchestrator',
-    views: ['orchestrator'],
-    label: 'wait_for_event',
-    minimal: {},
-    full: { after_event_id: 0, work_no: WORK_NO },
-  },
-];
+    {
+      tool: 'declare_mergeable',
+      role: 'orchestrator',
+      views: ['orchestrator'],
+      label: 'declare_mergeable',
+      minimal: { idempotency_key: KEY, work_no: f.workNo, target_commit: f.commit },
+      full: { idempotency_key: KEY, work_no: f.workNo, target_commit: f.commit },
+    },
+    {
+      tool: 'wait_for_event',
+      role: 'orchestrator',
+      views: ['orchestrator'],
+      label: 'wait_for_event',
+      minimal: {},
+      full: { after_event_id: 0, work_no: f.workNo },
+    },
+  ];
+}
 
 function validateWith(tool: ToolName, role: Role, input: Json): boolean {
   const def = mcpTools.find((t) => t.name === tool);
@@ -647,12 +790,17 @@ function validateWith(tool: ToolName, role: Role, input: Json): boolean {
 }
 
 describe('Issue 17 AC-A5(b)：説明文のとおりに作った代表の入力は、検証を通る', () => {
-  for (const rep of REPS) {
+  for (const rep of makeReps(PLACEHOLDER)) {
     for (const view of rep.views) {
-      it(`AC-A5(b)：${rep.label}（${view}）：必須だけ・任意の項目をすべて足したもの`, () => {
+      it(`AC-A5(b)：${rep.label}（${view}）：必須だけ・任意の項目をすべて足したもの`, async () => {
+        const flow = await getFlow();
+        const real = makeReps({ workNo: flow.workNo, commit: flow.commit }).find(
+          (r) => r.label === rep.label && r.tool === rep.tool && r.role === rep.role,
+        );
+        assert.ok(real !== undefined);
         const shown = shownTool(rep.tool, view, rep.role);
         assert.ok(shown !== undefined, '見せる形があること');
-        for (const input of [rep.minimal, rep.full]) {
+        for (const input of [real.minimal, real.full]) {
           assert.ok(validateWith(rep.tool, rep.role, input), '検証の型を通ること');
           assert.ok(z.object(shown.shape).strict().safeParse(input).success, '見せる形も通ること');
         }
@@ -665,7 +813,7 @@ describe('Issue 17 AC-A5(b)：説明文のとおりに作った代表の入力�
       for (const name of Object.keys(toolRoles) as ToolName[]) {
         if (shownTool(name, view, role) === undefined) continue;
         assert.ok(
-          REPS.some((r) => r.tool === name && r.role === role && r.views.includes(view)),
+          makeReps(PLACEHOLDER).some((r) => r.tool === name && r.role === role && r.views.includes(view)),
           `${view}・${role}・${name} の代表の入力`,
         );
       }
@@ -986,7 +1134,17 @@ describe('Issue 17 AC-A6：拒否は今までどおり（tools/call に直接送
       workerRuntime: createTestWorkerRuntime(tmpDir),
       now: new FakeClock().now,
     });
-    const caller = fakeCaller('design', 'work');
+    // 呼出し元の起動の行だけを持つ代役（未知の道具名の記録の値だけを見る試験。一覧は取らない）
+    const caller = {
+      kind: 'launch',
+      role: 'design',
+      callerKind: 'launch',
+      callerRef: '1',
+      tokenHash: 'x',
+      launch: { id: 1, purpose: 'work' },
+      revoked: false,
+      revokeReason: null,
+    } as unknown as AuthenticatedCaller;
     const server = hub.createMcpServer(() => caller);
     const [ct, st] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: 'test-client', version: '0.1.0' });

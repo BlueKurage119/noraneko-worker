@@ -319,6 +319,38 @@ describe('Issue 17 AC-A10：J-07 の組立てと控え', () => {
     }
   });
 
+  it('AC-A10②：完走して J-07 が合格又は不合格で記録された後に --cleanup-only を流しても、J-07 と firstCall の判定は上書きされない（控えは写す）', async () => {
+    for (const withError of [false, true]) {
+      const area = makeArea();
+      writeFinishedState(area, '完了');
+      writeLedger(area, (db) => {
+        coveredLedger(db);
+        if (withError) addLog(db, 3, 'submit_verdict', 'rejected', 'invalid_input', 'invalid_arguments');
+      });
+      await runCheck({ layout: area.layout, argv: [], io: fakeIo([false]).io, evidenceHome: area.home, now: NOW });
+      const before = readState(area.layout.FILES.state);
+      const want = withError ? '不合格' : '合格';
+      assert.equal(before?.items['J-07']?.status, want);
+
+      const fake = fakeIo();
+      const code = await runCheck({
+        layout: area.layout,
+        argv: ['--cleanup-only'],
+        io: fake.io,
+        evidenceHome: area.home,
+        now: () => new Date('2026-12-11T02:00:00.000Z'),
+      });
+      assert.equal(code, 1);
+      const after = readState(area.layout.FILES.state);
+      assert.deepEqual(after?.items['J-07'], before?.items['J-07']);
+      assert.deepEqual(after?.firstCall, before?.firstCall);
+      assert.equal(after?.items['J-07']?.status, want);
+      assert.ok(fake.out.some((l) => l.startsWith(`J-07\t${want}\t`) && l.includes('上書きしません')));
+      // 控えは、今までどおり写す（2回目の控えが別の場所にできる）
+      assert.ok(fake.out.some((l) => l.startsWith('証拠の控え：')));
+    }
+  });
+
   it('AC-A10③：控えの関数が、結果ファイル・台帳・launch-output/・hub.log を写し、その後の --reset 相当の消去で控えが残る', () => {
     const area = makeArea();
     const { FILES, M12 } = area.layout;
