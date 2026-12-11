@@ -965,3 +965,179 @@ describe('判子の画面 HTTP 受け入れ検査', () => {
     }
   });
 });
+
+describe('Issue 28 B-22: 一時停止・再開・取消しの判子の API', () => {
+  const WORK_NO = 'NRK-0001234';
+  const pauseBody = {
+    idempotency_key: 'idem-pause-0001',
+    work_no: WORK_NO,
+    shown_target: { state: 'designing', last_transition_seq: 3 },
+    reason: '試験の一時停止',
+  };
+  const resumeBody = {
+    idempotency_key: 'idem-resume-0001',
+    work_no: WORK_NO,
+    shown_target: { state: 'paused', last_transition_seq: 4 },
+    shown_clones: [{ phase: 'build', dirty: false }],
+  };
+  const cancelBody = {
+    idempotency_key: 'idem-cancel-0001',
+    work_no: WORK_NO,
+    shown_target: { state: 'designing', last_transition_seq: 3 },
+    reason: '試験の取消し',
+    shown_clones: [{ phase: 'design', dirty: null }],
+  };
+  const postPaths = ['/api/stamps/pause', '/api/stamps/resume', '/api/stamps/cancel'] as const;
+  const bodies: Record<(typeof postPaths)[number], unknown> = {
+    '/api/stamps/pause': pauseBody,
+    '/api/stamps/resume': resumeBody,
+    '/api/stamps/cancel': cancelBody,
+  };
+
+  it('B-22: 4本の API は Cookie なしで 401 となり、判子のサービスは呼ばれない', async () => {
+    const fake = new FakeStampService();
+    const handle = await startStampUi({ port: 0, passphrase: PASSPHRASE, stampService: fake });
+    try {
+      for (const p of postPaths) {
+        const res = await sendRawHttp({
+          port: handle.port,
+          method: 'POST',
+          path: p,
+          headers: {
+            Host: `127.0.0.1:${handle.port}`,
+            Origin: handle.origin,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(bodies[p]),
+        });
+        assert.equal(res.status, 401, p);
+        assert.equal(res.json<{ rejection: { category: string } }>().rejection.category, 'unauthenticated');
+      }
+      const check = await sendRawHttp({
+        port: handle.port,
+        method: 'GET',
+        path: `/api/tickets/${WORK_NO}/stamp-check`,
+        headers: { Host: `127.0.0.1:${handle.port}` },
+      });
+      assert.equal(check.status, 401);
+      assert.equal(fake.totalCalls(), 0);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('B-22: Cookie ありで判子のサービスへ渡り、session_ref が一致し、拒否の区分に応じた状態コードを返す', async () => {
+    const fake = new FakeStampService();
+    const handle = await startStampUi({ port: 0, passphrase: PASSPHRASE, stampService: fake });
+    try {
+      const { cookieHeader, cookieValue } = await loginAndGetCookie(handle);
+      const expectedSessionRef = createHash('sha256').update(cookieValue, 'utf8').digest('hex').slice(0, 16);
+      const post = (p: string, body: unknown) =>
+        sendRawHttp({
+          port: handle.port,
+          method: 'POST',
+          path: p,
+          headers: {
+            Host: `127.0.0.1:${handle.port}`,
+            Origin: handle.origin,
+            Cookie: cookieHeader,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
+        });
+
+      // 成立
+      const pauseRes = await post('/api/stamps/pause', pauseBody);
+      assert.equal(pauseRes.status, 200);
+      assert.equal(pauseRes.json<{ hub: { transition_no: number } }>().hub.transition_no, 20);
+      const resumeRes = await post('/api/stamps/resume', resumeBody);
+      assert.equal(resumeRes.status, 200);
+      assert.equal(resumeRes.json<{ hub: { launch_scheduled: boolean } }>().hub.launch_scheduled, true);
+      const cancelRes = await post('/api/stamps/cancel', cancelBody);
+      assert.equal(cancelRes.status, 200);
+      assert.equal(cancelRes.json<{ hub: { state: string } }>().hub.state, 'cancelled');
+
+      assert.deepEqual(fake.submitPauseCalls[0]?.input, pauseBody);
+      assert.deepEqual(fake.submitResumeCalls[0]?.input, resumeBody);
+      assert.deepEqual(fake.submitCancelCalls[0]?.input, cancelBody);
+      assert.equal(fake.submitPauseCalls[0]?.session.session_ref, expectedSessionRef);
+      assert.equal(fake.submitResumeCalls[0]?.session.session_ref, expectedSessionRef);
+      assert.equal(fake.submitCancelCalls[0]?.session.session_ref, expectedSessionRef);
+
+      // 拒否の区分に応じた状態コード
+      const cases: Array<{ category: RejectCategory; condition: string }> = [
+        { category: 'state_mismatch', condition: 'already_paused' },
+        { category: 'precondition', condition: 'launch_still_running' },
+        { category: 'not_accepting', condition: 'existing_ticket_frozen' },
+        { category: 'idempotency_conflict', condition: 'idempotency_conflict' },
+      ];
+      for (const c of cases) {
+        fake.nextPauseResult = async () => ({
+          outcome: 'rejected',
+          rejection: { category: c.category, condition: c.condition, message: '試験' },
+          external: [],
+        });
+        const res = await post('/api/stamps/pause', pauseBody);
+        assert.equal(res.status, rejectCategoryHttpStatus[c.category], c.condition);
+        assert.equal(res.json<{ rejection: { condition: string } }>().rejection.condition, c.condition);
+      }
+      fake.nextResumeResult = async () => ({
+        outcome: 'rejected',
+        rejection: { category: 'precondition', condition: 'pause_reason_unresolved', message: '試験' },
+        external: [],
+      });
+      assert.equal((await post('/api/stamps/resume', resumeBody)).status, 409);
+      fake.nextCancelResult = async () => {
+        throw new Error('試験用の例外');
+      };
+      assert.equal((await post('/api/stamps/cancel', cancelBody)).status, 503);
+
+      // 入力の形が違えば 400。サービスは呼ばれない
+      const before = fake.totalCalls();
+      for (const p of postPaths) {
+        const res = await post(p, { ...(bodies[p] as object), unexpected: 1 });
+        assert.equal(res.status, 400, p);
+      }
+      assert.equal(fake.totalCalls(), before);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('B-22: stamp-check の GET が判子のサービスへ渡り、チケットの詳細の応答に pause と frozen がある', async () => {
+    const fake = new FakeStampService();
+    const handle = await startStampUi({ port: 0, passphrase: PASSPHRASE, stampService: fake });
+    try {
+      const { cookieHeader } = await loginAndGetCookie(handle);
+      const get = (p: string) =>
+        sendRawHttp({
+          port: handle.port,
+          method: 'GET',
+          path: p,
+          headers: { Host: `127.0.0.1:${handle.port}`, Cookie: cookieHeader },
+        });
+      const check = await get(`/api/tickets/${WORK_NO}/stamp-check`);
+      assert.equal(check.status, 200);
+      const checkJson = check.json<{
+        hub: { clones: Array<{ phase: string; dirty: boolean | null }>; frozen: boolean };
+      }>();
+      assert.deepEqual(checkJson.hub.clones, [{ phase: 'build', dirty: false }]);
+      assert.equal(checkJson.hub.frozen, false);
+      assert.deepEqual(fake.getStampCheckCalls, [WORK_NO]);
+
+      const missing = await get('/api/tickets/NRK-0009999/stamp-check');
+      assert.equal(missing.status, 409);
+
+      const bad = await get(`/api/tickets/${WORK_NO}/stamp-check?x=1`);
+      assert.equal(bad.status, 400);
+
+      const detail = await get(`/api/tickets/${WORK_NO}`);
+      assert.equal(detail.status, 200);
+      const detailJson = detail.json<{ hub: { pause: unknown; frozen: boolean } }>();
+      assert.equal(detailJson.hub.pause, null);
+      assert.equal(detailJson.hub.frozen, false);
+    } finally {
+      await handle.close();
+    }
+  });
+});
