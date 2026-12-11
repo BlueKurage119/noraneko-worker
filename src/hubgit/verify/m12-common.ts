@@ -277,7 +277,7 @@ export const STAGE_LIMIT_MIN = {
   '2-9': 10,
 } as const;
 
-// J-07 だけは「未検証」を取りうる（Issue 17。通しが覆いの要件を満たさないとき。合格に数えない）
+// J-07・J-08・J-08x は「未検証」を取りうる（Issue 17・Issue 40。通しが覆いの要件を満たさないとき、又は常に（J-08x）。合格に数えない）
 export type ItemStatus = VerifyStatus | '未検証';
 
 export interface StageRecord {

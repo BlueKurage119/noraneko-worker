@@ -61,7 +61,7 @@ describe('Issue 40 AC-6：J-08 の判定', () => {
   });
 
   it('不合格：受理されたのに印が無い（brief_omitted を含む）起動が1件でもある', () => {
-    for (const detail of [null, { brief_omitted: 'not_found' }]) {
+    for (const detail of [{ brief_omitted: 'not_found' }, { brief_omitted: 'too_large' }]) {
       const logs: LogSeed[] = [
         { launch: 1, operation: 'claim_contract', result: 'accepted', detail },
         ...FULL_LOGS.slice(1),
@@ -108,6 +108,20 @@ describe('Issue 40 AC-6：J-08 の判定', () => {
     );
     assert.equal(only5.launches[0]?.result, '覆えない');
     assert.equal(only5.missed.length, 0);
+  });
+});
+
+describe('Issue 40：J-08 は依頼票を付ける対象でない行を数えない', () => {
+  it('回答の起動の get_board が scope=my_queue だけ（detail が null）なら、載せそこねではなく覆えない', () => {
+    const logs: LogSeed[] = [
+      { launch: 1, operation: 'claim_contract', result: 'accepted', detail: ATTACHED },
+      { launch: 2, operation: 'claim_contract', result: 'accepted', detail: ATTACHED },
+      { launch: 3, operation: 'get_board', result: 'unchanged', detail: null },
+    ];
+    const j = judgeBriefRead(ledger(LAUNCHES, logs), ['claude', 'codex']);
+    assert.equal(j.launches[2]?.result, '覆えない');
+    assert.equal(j.missed.length, 0);
+    assert.equal(j.status, '未検証');
   });
 });
 

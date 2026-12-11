@@ -592,7 +592,7 @@ describe('Issue 40：3本目の J-08・J-08x', () => {
       writeFinishedState(area, '完了');
       writeLedger(area, (db) => {
         coveredLedger(db);
-        addBriefLog(db, 1, 'claim_contract', missed ? null : { brief_attached: 100 });
+        addBriefLog(db, 1, 'claim_contract', missed ? { brief_omitted: 'not_found' } : { brief_attached: 100 });
         addBriefLog(db, 2, 'get_board', { brief_attached: 100 });
         addBriefLog(db, 3, 'claim_contract', { brief_attached: 100 });
       });
@@ -614,7 +614,7 @@ describe('Issue 40：3本目の J-08・J-08x', () => {
     writeFinishedState(stopped, '止まった');
     writeLedger(stopped, (db) => {
       coveredLedger(db);
-      addBriefLog(db, 1, 'claim_contract', null);
+      addBriefLog(db, 1, 'claim_contract', { brief_omitted: 'not_found' });
     });
     const fake1 = fakeIo();
     await runCheck({

@@ -459,6 +459,32 @@ describe('Issue 40 AC-4：失効と、大きさの上限', () => {
   });
 });
 
+describe('Issue 40：上限を超えて付けない場合（ハブ経由）', () => {
+  it('hub の部分だけで上限を超える依頼票は、応答に hub.brief が無く、detail に brief_omitted（too_large）が残る', async () => {
+    const h = await startHub();
+    try {
+      const rec = h.launcher.launched[0];
+      assert.ok(rec !== undefined);
+      // 上限は固定なので、表に、hub の部分だけで上限を超える依頼票を直接入れる
+      const huge = JSON.stringify({ hub: { work_no: 'X', task: 'あ'.repeat(100000) }, external: [] });
+      (h.hub.jobs as unknown as { briefs: Map<number, string> }).briefs.set(rec.launchId, huge);
+      const conn = await connectInMemoryMcp(h.hub, rec.token, h.orchToken);
+      try {
+        const res = await callMcpTool(conn.client, 'claim_contract', { idempotency_key: h.key('claim') });
+        assert.equal(res.outcome, 'accepted');
+        assert.equal(briefOf(res), undefined);
+        const row = logRows(h, 'claim_contract', String(rec.launchId)).at(0);
+        assert.equal(row?.detailObj?.brief_omitted, 'too_large');
+        assert.equal(row?.detailObj?.brief_attached, undefined);
+      } finally {
+        await conn.close();
+      }
+    } finally {
+      await h.stop();
+    }
+  });
+});
+
 describe('Issue 40 AC-5：依頼票の表', () => {
   it('① 起動の準備の後、getBrief が書き出した brief.json と一字一句等しい', async () => {
     const h = await startHub();

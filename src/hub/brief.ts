@@ -61,7 +61,9 @@ export function buildBriefParts(
     return { brief, items: external, bytes: briefPayloadSize(brief, external) };
   }
   const brief = make(true);
-  // 依頼票の hub の部分だけで上限を超えるときは付けない
+  // 依頼票の hub の部分だけで上限を超えるときは付けない。
+  // 注：判定は、hub の部分に加えて、external の各要素の枠（author_kind・source。untrusted_text は空とみなす）も含めた大きさで行う。
+  // このため、hub の部分は上限に収まっても、要素の枠が残って超えるときも「付けない」になる（設計書 4.4 の「hub だけで超えたら付けない」とわずかにずれる）
   if (briefPayloadSize(brief, []) + external.length > limit) {
     return { omitted: 'too_large' };
   }
@@ -83,6 +85,7 @@ export function buildBriefParts(
     }
     item.untrusted_text = prefixOf(full, lo);
   }
+  // 全要素の untrusted_text を空にしても超えるとき（上と同じ、要素の枠が原因のずれ）は付けない
   if (briefPayloadSize(brief, external) > limit) return { omitted: 'too_large' };
   return { brief, items: external, bytes: briefPayloadSize(brief, external) };
 }
