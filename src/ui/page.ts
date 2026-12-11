@@ -894,7 +894,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
 
   // 一時停止・再開・取消しの操作（Issue 28）。理由の入力・結果の表示・操作の欄は作業番号にひもづけ、
   // 詳細の再描画をまたいで残す。チケットを切り替えたら捨てる
-  const lifecycle = { workNo: null, node: null, gen: 0, resultText: '', pause: '', cancel: '' };
+  const lifecycle = { workNo: null, node: null, gen: 0, resultText: '', pause: '', cancel: '', fetching: false, refetch: false };
   const LIFECYCLE_REASON_LABEL = {
     cli_failure: 'CLI障害（再開の判子で解消扱い）',
     supervisor: '監督の指令（再開の判子で解消扱い）',
@@ -913,18 +913,35 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       lifecycle.pause = '';
       lifecycle.cancel = '';
       lifecycle.gen += 1;
+      lifecycle.fetching = false;
+      lifecycle.refetch = false;
     }
     return lifecycle.node;
   }
 
   async function renderLifecycleControls(detail, host) {
     const workNo = detail.ticket.work_no;
-    const myGen = ++lifecycle.gen;
-    const res = await apiRequest('/api/tickets/' + encodeURIComponent(workNo) + '/stamp-check', { method: 'GET' });
+    // 同じチケットの確かめの照会は重ねない。走っている間に描き直しがあれば、終わってからもう一度照会する
+    if (lifecycle.fetching) {
+      lifecycle.refetch = true;
+      return;
+    }
+    lifecycle.fetching = true;
+    const myGen = lifecycle.gen;
+    let res;
+    try {
+      res = await apiRequest('/api/tickets/' + encodeURIComponent(workNo) + '/stamp-check', { method: 'GET' });
+    } finally {
+      if (lifecycle.gen === myGen) lifecycle.fetching = false;
+    }
     if (res.unauthorized) return;
     // 応答が届くまでは操作の欄を差し替えない。別のチケットに切り替わっていたら捨てる
     if (lifecycle.workNo !== workNo || lifecycle.gen !== myGen || state.selectedTicketWorkNo !== workNo) {
       return;
+    }
+    if (lifecycle.refetch) {
+      lifecycle.refetch = false;
+      void renderLifecycleControls(detail, host);
     }
     clearChildren(host);
     if (!res.data || !res.data.hub) {
@@ -940,8 +957,13 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       resultBox.textContent = text;
     }
 
+    // 送ったときと同じチケットの操作の欄が、今も出ているか
+    function stillHere() {
+      return state.selectedTicketWorkNo === workNo && lifecycle.workNo === workNo && lifecycle.gen === myGen;
+    }
+
     async function send(path, payload, label) {
-      if (state.selectedTicketWorkNo !== workNo || lifecycle.workNo !== workNo) return;
+      if (!stillHere()) return;
       showResult('');
       try {
         const r = await apiRequest(path, {
@@ -950,6 +972,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
           body: JSON.stringify(payload),
         });
         if (r.unauthorized) return;
+        if (!stillHere()) return;
         if (r.status === 200 && r.data && r.data.hub) {
           lifecycle.pause = '';
           lifecycle.cancel = '';
@@ -964,6 +987,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
         }
         showResult('[' + label + '] 応答の形式が不明です。');
       } catch {
+        if (!stillHere()) return;
         showResult('[' + label + '] 通信エラーが発生しました。');
       }
     }

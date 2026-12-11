@@ -1282,19 +1282,30 @@ export class JobCoordinator {
     const clonePath = path.posix.join(this.deps.workerRuntime.clonesDir, ticket.work_no, cloneSuffix);
 
     // D-2: 初回および再起動（generation > 1）で新しいクローンを作成する
-    const createRes = await this.deps.launcher.createClone({
-      mirror_path: projectCfg.mirror_path,
-      base_commit: startCommit,
-      work_branch: ticket.work_branch,
-      clone_path: clonePath,
-      author: {
-        name: assignee.git_author_name,
-        email: assignee.git_author_email,
-      },
-    });
-    if (!createRes.ok || createRes.result.head !== startCommit) {
+    // 呼出しが例外で終わったときも、失敗の結果を返した場合と同じ経路に通す（外部のエラーの生文は残さない）
+    let createRes: Awaited<ReturnType<LauncherPort['createClone']>> | null;
+    try {
+      createRes = await this.deps.launcher.createClone({
+        mirror_path: projectCfg.mirror_path,
+        base_commit: startCommit,
+        work_branch: ticket.work_branch,
+        clone_path: clonePath,
+        author: {
+          name: assignee.git_author_name,
+          email: assignee.git_author_email,
+        },
+      });
+    } catch {
+      createRes = null;
+    }
+    if (createRes === null || !createRes.ok || createRes.result.head !== startCommit) {
       const now = this.deps.now();
-      const condition = !createRes.ok ? `create_clone_${createRes.error.code}` : 'clone_head_mismatch';
+      const condition =
+        createRes === null
+          ? 'create_clone_exception'
+          : !createRes.ok
+            ? `create_clone_${createRes.error.code}`
+            : 'clone_head_mismatch';
       withImmediateTransaction(this.deps.db, () => {
         recordOperationLog(this.deps.db, {
           at: now,

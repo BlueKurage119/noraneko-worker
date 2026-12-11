@@ -737,10 +737,11 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
     }
     // ③ 停止の応答待ちの間に、本物の期限切れのタイマーが発火する
     {
-      const env = await makeEnv({ config: { launch_timeout_ms: 300 } });
+      const env = await makeEnv({ config: { launch_timeout_ms: 1500 } });
+      // 途中の照合が落ちても、止めている応答を解除して、ハブの終了待ちで試験が止まらないようにする
+      let release: () => void = () => undefined;
       try {
         const { workNo, build } = await toBuilding(env);
-        let release: () => void = () => undefined;
         env.launcher.killGate = new Promise<void>((r) => {
           release = r;
         });
@@ -760,6 +761,7 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
         assert.equal(l.end_reason, 'killed');
         assert.equal(ticketOf(env, workNo).pause_reasons_json, '["supervisor"]');
       } finally {
+        release();
         await closeEnv(env);
       }
     }
@@ -822,9 +824,12 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
         await closeEnv(env);
       }
     }
-    // ③ 鍵を試験が取った状態で、起こす仕事の予約と一時停止の判子を重ね、鍵を放してから再開する
-    {
+    // ③ 鍵を試験が取った状態で、起こす仕事の予約と一時停止の判子を重ね、鍵を放してから再開する。
+    // 鍵を取る順は、片方の鍵取りを試験が止めて、両方の順を決めて流す（本体には試験用の口を足さない）
+    for (const first of ['stop', 'reservation'] as const) {
       const env = await makeEnv();
+      const jobs = env.hub.jobs;
+      const origAcquire = jobs.tryAcquireTicketLock.bind(jobs);
       try {
         const { workNo } = await toBuilding(env);
         const t = ticketOf(env, workNo);
@@ -841,8 +846,24 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
           )
           .run(t.id, designSlot, orderPost.id, env.clock.now());
         const wakeId = Number(row.lastInsertRowid);
-        assert.equal(env.hub.jobs.tryAcquireTicketLock(t.id), true);
-        env.hub.jobs.scheduleLaunch({
+        // 鍵を取ろうとしている側を、呼出しの経路で見分けて、後に回したほうの鍵取りを止める
+        let deniedCount = 0;
+        let denied: 'stop' | 'reservation' | null = first === 'stop' ? 'reservation' : 'stop';
+        jobs.tryAcquireTicketLock = (id: number) => {
+          const stack = new Error().stack ?? '';
+          const who = stack.includes('runStopTicketLaunches')
+            ? 'stop'
+            : stack.includes('processLaunchReservationBody')
+              ? 'reservation'
+              : null;
+          if (who !== null && who === denied) {
+            deniedCount += 1;
+            return false;
+          }
+          return origAcquire(id);
+        };
+        assert.equal(origAcquire(t.id), true);
+        jobs.scheduleLaunch({
           ticketId: t.id,
           workNo,
           phase: 'design',
@@ -855,24 +876,39 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
         });
         await sleep(20);
         accepted(await pause(env, workNo));
-        env.hub.jobs.releaseTicketLock(t.id);
-        await env.hub.jobs.drainJobs();
-        assert.equal(launchesOfPhase(env, workNo, 'design').length, 1, '起こす仕事の予約から起動記録ができた');
-        assert.equal(noticeSummaries(env, workNo, '起こせませんでした').length, 0);
+        jobs.releaseTicketLock(t.id);
+        if (first === 'stop') {
+          // 停止の処理が鍵を取って終わるまで、起こす仕事の予約は鍵を取れない
+          await waitUntil(() => !jobs.isStopping(t.id));
+        } else {
+          // 起こす仕事の予約が鍵を取って終わるまで（その間、停止の処理は鍵を取れず、印が残る）
+          await sleep(60);
+          assert.equal(jobs.isStopping(t.id), true);
+        }
+        assert.ok(deniedCount > 0, `${first} 先：後に回した側の鍵取りが止められていない`);
+        denied = null;
+        await jobs.drainJobs();
+        assert.equal(
+          launchesOfPhase(env, workNo, 'design').length,
+          1,
+          `${first} 先：起こす仕事の予約から起動記録ができた`,
+        );
+        assert.equal(noticeSummaries(env, workNo, '起こせませんでした').length, 0, first);
         const supNotices = env.hub.db
           .prepare("SELECT summary FROM posts WHERE kind = 'notice' AND summary LIKE '%起こせませんでした%'")
           .all();
-        assert.equal(supNotices.length, 0);
+        assert.equal(supNotices.length, 0, first);
 
         const buildBefore = launchesOfPhase(env, workNo, 'build').length;
         accepted(await resume(env, workNo));
-        await env.hub.jobs.drainJobs();
+        await jobs.drainJobs();
         const buildLaunches = launchesOfPhase(env, workNo, 'build');
-        assert.equal(buildLaunches.length, buildBefore + 1);
+        assert.equal(buildLaunches.length, buildBefore + 1, first);
         assert.equal(buildLaunches.at(-1)?.purpose, 'work');
-        assert.equal(launchesOfPhase(env, workNo, 'design').length, 1);
-        assert.equal(noticeSummaries(env, workNo, '起こせませんでした').length, 0);
+        assert.equal(launchesOfPhase(env, workNo, 'design').length, 1, first);
+        assert.equal(noticeSummaries(env, workNo, '起こせませんでした').length, 0, first);
       } finally {
+        jobs.tryAcquireTicketLock = origAcquire;
         await closeEnv(env);
       }
     }
@@ -1009,7 +1045,7 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
           env.hub.db
             .prepare(
               `SELECT p.summary FROM posts p JOIN tickets t ON t.id = p.ticket_id
-               WHERE t.work_no = ? AND p.kind = ? AND p.author_kind IN ('supervisor', 'hub') ORDER BY p.id`,
+               WHERE t.work_no = ? AND p.kind = ? AND p.author_kind = 'supervisor' ORDER BY p.id`,
             )
             .all(workNo, kind) as unknown as Array<{ summary: string }>
         ).map((r) => r.summary);
@@ -1357,6 +1393,8 @@ describe('Issue 28 B-07〜B-12: 再開の判子', () => {
         const summary = noticeSummaries(env, workNo, '監督の指令で再開しました')[0] ?? '';
         assert.ok(summary.includes(`追跡済みファイルの未コミット差分：`), summary);
         assert.ok(summary.includes(`製造の枠：${v.word}`), `${v.name}: ${summary}`);
+        // 宛先は統括担当と監督の両方
+        assert.equal(noticeCount(env, workNo, '監督の指令で再開しました'), 1, v.name);
       } finally {
         await closeEnv(env);
       }
@@ -2061,6 +2099,22 @@ describe('Issue 28 レビューの指摘への追加の試験', () => {
     } finally {
       await closeEnv(env);
     }
+
+    // 未失効（revoked_at が NULL）でも revoke_reason が既にある行は、理由を上書きしない
+    const env2 = await makeEnv();
+    try {
+      const { workNo, build } = await toBuilding(env2);
+      env2.hub.db
+        .prepare("UPDATE launches SET revoked_at = NULL, revoke_reason = 'delivered' WHERE id = ?")
+        .run(build.launchId);
+      accepted(await pause(env2, workNo));
+      const l = launchById(env2, build.launchId);
+      assert.ok(l.revoked_at !== null);
+      assert.equal(l.revoke_reason, 'delivered');
+      await env2.hub.jobs.drainJobs();
+    } finally {
+      await closeEnv(env2);
+    }
   });
 
   it('B-04b: 同じ起動への停止の照会が重なっても、走っている照会が終わるまで再開は stop_in_progress で拒否される', async () => {
@@ -2182,24 +2236,61 @@ describe('Issue 28 レビューの指摘への追加の試験', () => {
     }
   });
 
-  it('B-15c: クローン作成の失敗の記録の時点で、チケットが終端なら「一時停止しました」の通知を出さない', async () => {
+  for (const mode of ['result', 'exception'] as const) {
+    it(`B-15c: クローン作成の失敗（${mode}）の記録の時点で、チケットが終端なら「一時停止しました」の通知を出さない`, async () => {
+      const env = await makeEnv();
+      try {
+        const workNo = await openTicket(env);
+        await proposeRoster(env, workNo);
+        await deliverDesign(env, workNo);
+        const requestId = await requestApproval(env, workNo);
+        env.launcher.createClone = async () => {
+          // 作成の応答を待つ間に、監督が取り消す
+          accepted(await cancel(env, workNo));
+          if (mode === 'exception') throw new Error('RAW-EXTERNAL-ERROR-TEXT');
+          return { ok: false, error: { code: 'internal', message: '試験用の失敗' } };
+        };
+        await stampDesignApproval(env, workNo, requestId);
+        await env.hub.jobs.drainJobs();
+        assert.equal(ticketOf(env, workNo).state, 'cancelled');
+        assert.equal(transitionCount(env, workNo, 20), 0);
+        assert.equal(noticeCount(env, workNo, 'チケットを一時停止しました'), 0);
+        assert.equal(noticeCount(env, workNo, '作業クローンの作成に失敗したため'), 1);
+        for (const n of noticeSummaries(env, workNo, '')) {
+          assert.ok(!n.includes('RAW-EXTERNAL-ERROR-TEXT'));
+        }
+      } finally {
+        await closeEnv(env);
+      }
+    });
+  }
+
+  it('B-15d: 作業クローンの作成の呼出しが例外で終わったときも、結果が失敗のときと同じく一時停止になる（生文は通知に入らない）', async () => {
     const env = await makeEnv();
     try {
       const workNo = await openTicket(env);
       await proposeRoster(env, workNo);
       await deliverDesign(env, workNo);
-      const requestId = await requestApproval(env, workNo);
       env.launcher.createClone = async () => {
-        // 作成の応答を待つ間に、監督が取り消す
-        accepted(await cancel(env, workNo));
-        return { ok: false, error: { code: 'internal', message: '試験用の失敗' } };
+        throw new Error('RAW-EXTERNAL-ERROR-TEXT');
       };
-      await stampDesignApproval(env, workNo, requestId);
-      await env.hub.jobs.drainJobs();
-      assert.equal(ticketOf(env, workNo).state, 'cancelled');
-      assert.equal(transitionCount(env, workNo, 20), 0);
-      assert.equal(noticeCount(env, workNo, 'チケットを一時停止しました'), 0);
-      assert.equal(noticeCount(env, workNo, '作業クローンの作成に失敗したため'), 1);
+      await approveDesign(env, workNo);
+      const t = ticketOf(env, workNo);
+      assert.equal(t.state, 'paused');
+      assert.equal(t.paused_from_state, 'building');
+      assert.equal(t.pause_reasons_json, '["cli_failure"]');
+      assert.equal(launchesOfPhase(env, workNo, 'build').length, 0);
+      assert.equal(transitionCount(env, workNo, 20, 'hub_pause'), 1);
+      assert.equal(noticeCount(env, workNo, 'チケットを一時停止しました（理由：cli_failure'), 1);
+      const matched = noticeSummaries(env, workNo, 'チケットを一時停止しました（理由：cli_failure');
+      assert.ok(matched[0]?.includes('create_clone_exception'));
+      for (const n of noticeSummaries(env, workNo, '')) {
+        assert.ok(!n.includes('RAW-EXTERNAL-ERROR-TEXT'));
+      }
+      const log = env.hub.db
+        .prepare("SELECT detail FROM operation_log WHERE operation = 'create_clone' AND result = 'rejected'")
+        .get() as { detail: string };
+      assert.ok(log.detail.includes('create_clone_exception'));
     } finally {
       await closeEnv(env);
     }
@@ -2212,5 +2303,7 @@ describe('Issue 28 レビューの指摘への追加の試験', () => {
     assert.ok(html.includes('lifecycleHostFor'));
     assert.ok(html.includes('lifecycle.resultText'));
     assert.ok(html.includes('lifecycle.workNo !== workNo'));
+    assert.ok(html.includes('stillHere()'));
+    assert.ok(html.includes('lifecycle.fetching'));
   });
 });

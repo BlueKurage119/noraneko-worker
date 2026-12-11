@@ -1279,7 +1279,7 @@ export class HubStampService implements StampService {
   private revokeLaunchesAndWakes(ticketId: number, at: IsoTime): void {
     this.deps.db
       .prepare(
-        "UPDATE launches SET revoked_at = ?, revoke_reason = 'killed' WHERE ticket_id = ? AND revoked_at IS NULL",
+        "UPDATE launches SET revoked_at = ?, revoke_reason = COALESCE(revoke_reason, 'killed') WHERE ticket_id = ? AND revoked_at IS NULL",
       )
       .run(at, ticketId);
     this.deps.db
