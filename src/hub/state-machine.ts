@@ -97,11 +97,12 @@ export function applyTransition(db: DatabaseSync, params: ApplyTransitionParams)
     throw new Error(`遷移 No.${params.transitionNo} は最初の範囲の対象外です`);
   }
 
-  // 操作と実行者の組が遷移表の commit 段に存在するか検証する
+  // 操作と実行者の組が遷移表の commit 段、又は altCommits のどれかに存在するか検証する
   const commitStep = def.steps[def.steps.length - 1];
-  if (commitStep === undefined || commitStep.op !== params.operation || commitStep.actor !== params.actor) {
+  const commitCandidates = [...(commitStep === undefined ? [] : [commitStep]), ...(def.altCommits ?? [])];
+  if (!commitCandidates.some((c) => c.op === params.operation && c.actor === params.actor)) {
     throw new Error(
-      `遷移 No.${params.transitionNo} の操作・実行者が一致しません（期待=${commitStep?.op}@${commitStep?.actor}, 実際=${params.operation}@${params.actor}）`,
+      `遷移 No.${params.transitionNo} の操作・実行者が一致しません（期待=${commitCandidates.map((c) => `${c.op}@${c.actor}`).join('、')}, 実際=${params.operation}@${params.actor}）`,
     );
   }
 
@@ -133,6 +134,12 @@ export function applyTransition(db: DatabaseSync, params: ApplyTransitionParams)
     if (!def.to.states.includes(params.toState)) {
       throw new Error(`遷移 No.${params.transitionNo} の遷移先 ${params.toState} が表と一致しません`);
     }
+  }
+  // 一時停止からの再開（paused_from）は、停止前の状態へだけ戻れる
+  if (def.to.kind === 'paused_from' && params.toState !== ticket.paused_from_state) {
+    throw new Error(
+      `遷移 No.${params.transitionNo} の遷移先 ${params.toState} が停止前の状態（${ticket.paused_from_state}）と一致しません`,
+    );
   }
   if (params.transitionNo === 29 && params.toState !== ticket.state) {
     throw new Error('遷移 No.29 は遷移元と同じ状態へのみ遷移できます');
@@ -220,6 +227,13 @@ export function applyTransition(db: DatabaseSync, params: ApplyTransitionParams)
     db.prepare('UPDATE tickets SET paused_from_state = ?, pause_reasons_json = ? WHERE id = ?').run(
       ticket.state,
       JSON.stringify(params.pauseReasons ?? []),
+      params.ticketId,
+    );
+  }
+
+  // 一時停止から出るときは、停止前の状態と停止の理由を消す（Issue 28）
+  if (ticket.state === 'paused' && params.toState !== 'paused') {
+    db.prepare("UPDATE tickets SET paused_from_state = NULL, pause_reasons_json = '[]' WHERE id = ?").run(
       params.ticketId,
     );
   }

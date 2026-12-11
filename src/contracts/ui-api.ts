@@ -1,6 +1,15 @@
 import { z } from 'zod';
 import { CheckRunView, Commit, IdempotencyKey, RosterView, ShownTarget, WorkNo } from './common.ts';
-import { ApprovalScope, AuthorKind, FirstScopeApprovalScope, PostKind, Route, TicketState } from './domain.ts';
+import {
+  ApprovalScope,
+  AuthorKind,
+  FirstScopeApprovalScope,
+  PauseReason,
+  Phase,
+  PostKind,
+  Route,
+  TicketState,
+} from './domain.ts';
 import type { RejectCategory } from './rejection.ts';
 import { TriggerOp } from './transitions.ts';
 
@@ -71,6 +80,15 @@ export const TransitionView = z
   .strict();
 export type TransitionView = z.infer<typeof TransitionView>;
 
+// 一時停止の情報（一時停止でなければ null）
+export const PauseView = z
+  .object({
+    paused_from_state: TicketState.nullable(),
+    reasons: z.array(PauseReason),
+  })
+  .strict();
+export type PauseView = z.infer<typeof PauseView>;
+
 export const TicketDetailOutput = z
   .object({
     ticket: TicketSummaryView,
@@ -81,6 +99,9 @@ export const TicketDetailOutput = z
     checks: z.array(CheckRunView),
     approved_design_commit: Commit.nullable(),
     accepted_commit: Commit.nullable(),
+    pause: PauseView.nullable(),
+    // 再起動の前のチケットで、再開の判子で凍結から外れていない（Issue 28 の 2.7）
+    frozen: z.boolean(),
   })
   .strict();
 export type TicketDetailOutput = z.infer<typeof TicketDetailOutput>;
@@ -161,6 +182,107 @@ export const DesignApprovalOutput = z
   .strict();
 export type DesignApprovalOutput = z.infer<typeof DesignApprovalOutput>;
 
+// 一時停止・再開・取消しの判子（Issue 28）
+// 画面に出した時点のチケットの状態と遷移の通番
+export const StateShownTarget = z
+  .object({
+    state: TicketState,
+    last_transition_seq: z.number().int().positive(),
+  })
+  .strict();
+export type StateShownTarget = z.infer<typeof StateShownTarget>;
+
+// 枠ごとの、作業クローンの追跡済みファイルの未コミット差分（true あり、false なし、null 不明）
+export const CloneDirtyView = z
+  .object({
+    phase: Phase,
+    dirty: z.boolean().nullable(),
+  })
+  .strict();
+export type CloneDirtyView = z.infer<typeof CloneDirtyView>;
+
+export const StampCheckOutput = z
+  .object({
+    state: TicketState,
+    last_transition_seq: z.number().int().nonnegative(),
+    paused_from_state: TicketState.nullable(),
+    pause_reasons: z.array(PauseReason),
+    frozen: z.boolean(),
+    clones: z.array(CloneDirtyView),
+    // 再開の判子の拒否の条件のうち、今当たるものの条件名（表示のためだけ）
+    resume_blockers: z.array(z.string()),
+  })
+  .strict();
+export type StampCheckOutput = z.infer<typeof StampCheckOutput>;
+
+const StampReason = z.string().min(1).max(4000);
+
+export const PauseStampInput = z
+  .object({
+    idempotency_key: IdempotencyKey,
+    work_no: WorkNo,
+    shown_target: StateShownTarget,
+    reason: StampReason,
+  })
+  .strict();
+export type PauseStampInput = z.infer<typeof PauseStampInput>;
+
+export const PauseStampOutput = z
+  .object({
+    state: z.literal('paused'),
+    transition_no: z.literal(20),
+    approval_record_seq: z.number().int().positive(),
+    stopping_launch_ids: z.array(z.number().int().positive()),
+  })
+  .strict();
+export type PauseStampOutput = z.infer<typeof PauseStampOutput>;
+
+export const ResumeStampInput = z
+  .object({
+    idempotency_key: IdempotencyKey,
+    work_no: WorkNo,
+    shown_target: z
+      .object({
+        state: z.literal('paused'),
+        last_transition_seq: z.number().int().positive(),
+      })
+      .strict(),
+    shown_clones: z.array(CloneDirtyView),
+  })
+  .strict();
+export type ResumeStampInput = z.infer<typeof ResumeStampInput>;
+
+export const ResumeStampOutput = z
+  .object({
+    state: TicketState,
+    transition_no: z.literal(22),
+    approval_record_seq: z.number().int().positive(),
+    launch_scheduled: z.boolean(),
+  })
+  .strict();
+export type ResumeStampOutput = z.infer<typeof ResumeStampOutput>;
+
+export const CancelStampInput = z
+  .object({
+    idempotency_key: IdempotencyKey,
+    work_no: WorkNo,
+    shown_target: StateShownTarget,
+    reason: StampReason,
+    shown_clones: z.array(CloneDirtyView),
+  })
+  .strict();
+export type CancelStampInput = z.infer<typeof CancelStampInput>;
+
+export const CancelStampOutput = z
+  .object({
+    state: z.literal('cancelled'),
+    transition_no: z.literal(24),
+    approval_record_seq: z.number().int().positive(),
+    stopping_launch_ids: z.array(z.number().int().positive()),
+  })
+  .strict();
+export type CancelStampOutput = z.infer<typeof CancelStampOutput>;
+
 // 掲示板（7.3）
 export const BoardOutputPost = z
   .object({
@@ -185,7 +307,7 @@ export const BoardOutput = z
   .strict();
 export type BoardOutput = z.infer<typeof BoardOutput>;
 
-// API の一覧（7.2 の8本）
+// API の一覧（7.2 の8本と、Issue 28 の4本）
 export interface UiApiEndpoint {
   readonly method: 'GET' | 'POST';
   readonly path: string;
@@ -207,6 +329,15 @@ export const uiApiEndpoints: readonly UiApiEndpoint[] = [
     description: '設計承認の判子（承認・差し戻し）',
   },
   { method: 'GET', path: '/api/tickets/:work_no/board', cookie: 'required', description: '掲示板の表示' },
+  {
+    method: 'GET',
+    path: '/api/tickets/:work_no/stamp-check',
+    cookie: 'required',
+    description: '一時停止・再開・取消しの判子の画面に出す確かめ（作業クローンの未コミット差分など）',
+  },
+  { method: 'POST', path: '/api/stamps/pause', cookie: 'required', description: '一時停止の判子' },
+  { method: 'POST', path: '/api/stamps/resume', cookie: 'required', description: '再開の判子' },
+  { method: 'POST', path: '/api/stamps/cancel', cookie: 'required', description: '取消しの判子' },
 ];
 
 // 拒否の区分に対する HTTP 状態コード（7.2）

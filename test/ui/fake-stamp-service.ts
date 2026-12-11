@@ -6,10 +6,17 @@ import type {
   BoardOutput,
   BoardOutputPost,
   BoardQuery,
+  CancelStampInput,
+  CancelStampOutput,
   DesignApprovalInput,
   DesignApprovalOutput,
+  PauseStampInput,
+  PauseStampOutput,
   PendingStamp,
   PendingStampsOutput,
+  ResumeStampInput,
+  ResumeStampOutput,
+  StampCheckOutput,
   TicketDetailOutput,
   TicketListOutput,
   TicketListQuery,
@@ -21,6 +28,11 @@ export const SECONDARY_DESIGN_COMMIT: Commit = '22222222222222222222222222222222
 
 export interface SubmitDesignApprovalCall {
   readonly input: DesignApprovalInput;
+  readonly session: { readonly session_ref: string };
+}
+
+export interface LifecycleStampCall<I> {
+  readonly input: I;
   readonly session: { readonly session_ref: string };
 }
 
@@ -39,6 +51,16 @@ export class FakeStampService implements StampService {
   listPendingStampsCallCount = 0;
   readonly submitDesignApprovalCalls: SubmitDesignApprovalCall[] = [];
   readonly getBoardCalls: GetBoardCall[] = [];
+  // 一時停止・再開・取消しの判子（Issue 28）
+  readonly getStampCheckCalls: WorkNo[] = [];
+  readonly submitPauseCalls: LifecycleStampCall<PauseStampInput>[] = [];
+  readonly submitResumeCalls: LifecycleStampCall<ResumeStampInput>[] = [];
+  readonly submitCancelCalls: LifecycleStampCall<CancelStampInput>[] = [];
+  // 次の呼出しの結果を差し替える（1回だけ使う）
+  nextStampCheckResult: (() => Promise<Envelope<StampCheckOutput>>) | null = null;
+  nextPauseResult: (() => Promise<Envelope<PauseStampOutput>>) | null = null;
+  nextResumeResult: (() => Promise<Envelope<ResumeStampOutput>>) | null = null;
+  nextCancelResult: (() => Promise<Envelope<CancelStampOutput>>) | null = null;
 
   nextSubmitResult: (() => Promise<Envelope<DesignApprovalOutput>>) | null = null;
   nextListTicketsError: Error | null = null;
@@ -207,8 +229,88 @@ export class FakeStampService implements StampService {
       this.getTicketCalls.length +
       this.listPendingStampsCallCount +
       this.submitDesignApprovalCalls.length +
-      this.getBoardCalls.length
+      this.getBoardCalls.length +
+      this.getStampCheckCalls.length +
+      this.submitPauseCalls.length +
+      this.submitResumeCalls.length +
+      this.submitCancelCalls.length
     );
+  }
+
+  async getStampCheck(workNo: WorkNo): Promise<Envelope<StampCheckOutput>> {
+    this.getStampCheckCalls.push(workNo);
+    if (this.nextStampCheckResult !== null) {
+      const fn = this.nextStampCheckResult;
+      this.nextStampCheckResult = null;
+      return fn();
+    }
+    const ticket = this.#tickets.find((t) => t.work_no === workNo);
+    if (ticket === undefined) {
+      return {
+        outcome: 'rejected',
+        rejection: {
+          category: 'precondition',
+          condition: 'ticket_not_found',
+          message: '指定されたチケットが見つかりません',
+        },
+        external: [],
+      };
+    }
+    return {
+      outcome: 'unchanged',
+      hub: {
+        state: ticket.state,
+        last_transition_seq: 3,
+        paused_from_state: null,
+        pause_reasons: [],
+        frozen: false,
+        clones: [{ phase: 'build', dirty: false }],
+        resume_blockers: [],
+      },
+      external: [],
+    };
+  }
+
+  async submitPause(input: PauseStampInput, session: { session_ref: string }): Promise<Envelope<PauseStampOutput>> {
+    this.submitPauseCalls.push({ input, session });
+    if (this.nextPauseResult !== null) {
+      const fn = this.nextPauseResult;
+      this.nextPauseResult = null;
+      return fn();
+    }
+    return {
+      outcome: 'accepted',
+      hub: { state: 'paused', transition_no: 20, approval_record_seq: 201, stopping_launch_ids: [] },
+      external: [],
+    };
+  }
+
+  async submitResume(input: ResumeStampInput, session: { session_ref: string }): Promise<Envelope<ResumeStampOutput>> {
+    this.submitResumeCalls.push({ input, session });
+    if (this.nextResumeResult !== null) {
+      const fn = this.nextResumeResult;
+      this.nextResumeResult = null;
+      return fn();
+    }
+    return {
+      outcome: 'accepted',
+      hub: { state: 'building', transition_no: 22, approval_record_seq: 202, launch_scheduled: true },
+      external: [],
+    };
+  }
+
+  async submitCancel(input: CancelStampInput, session: { session_ref: string }): Promise<Envelope<CancelStampOutput>> {
+    this.submitCancelCalls.push({ input, session });
+    if (this.nextCancelResult !== null) {
+      const fn = this.nextCancelResult;
+      this.nextCancelResult = null;
+      return fn();
+    }
+    return {
+      outcome: 'accepted',
+      hub: { state: 'cancelled', transition_no: 24, approval_record_seq: 203, stopping_launch_ids: [] },
+      external: [],
+    };
   }
 
   async listTickets(q: TicketListQuery): Promise<Envelope<TicketListOutput>> {
@@ -261,6 +363,8 @@ export class FakeStampService implements StampService {
         checks: [],
         approved_design_commit: ticket.state === 'building' ? DEFAULT_DESIGN_COMMIT : null,
         accepted_commit: null,
+        pause: null,
+        frozen: false,
       },
       external: [
         {

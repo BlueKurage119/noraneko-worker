@@ -117,6 +117,32 @@ export function slotOwesDeliverable(
   return true;
 }
 
+// その枠が、今の状態の番ですでに納品・判定を受理されているか（Issue 28 の 2.4）。
+// 再開（No.22）の後は「今の状態へ入った最新の遷移」が No.22 になるので、No.22 を除いて番を決める。
+// 回答のない質問は見ない（監督の再開を、続けてよいという指令として扱う）。同じ時刻も含める（>=）
+export function slotDeliveredInCurrentTurn(
+  db: DatabaseSync,
+  ticket: TicketRow,
+  slot: Pick<RosterSlotRow, 'id' | 'phase'>,
+): boolean {
+  // No.22 を除いた、今の状態へ入った遷移のうち seq が最大のもの（at の最大ではなく、遷移の順で決める）
+  const arrived = (db
+    .prepare(
+      'SELECT at FROM transitions WHERE ticket_id = ? AND to_state = ? AND transition_no <> 22 ORDER BY seq DESC LIMIT 1',
+    )
+    .get(ticket.id, ticket.state) as { at: string } | undefined) ?? { at: null };
+  const kind = slot.phase === 'accept' ? 'verdict' : 'deliverable';
+  const delivered = db
+    .prepare(
+      `SELECT 1 FROM deliveries d
+       JOIN assignees a ON a.id = d.assignee_id
+       WHERE d.ticket_id = ? AND a.slot_id = ? AND d.kind = ? AND (? IS NULL OR d.at >= ?)
+       LIMIT 1`,
+    )
+    .get(ticket.id, slot.id, kind, arrived.at, arrived.at);
+  return delivered !== undefined;
+}
+
 export function countRecentWakes(db: DatabaseSync, slotId: number, sinceIso: string): number {
   const row = db
     .prepare(

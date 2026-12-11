@@ -20,6 +20,7 @@ import { buildCheckRunViews } from './board.ts';
 import { sha256Hex } from './chain.ts';
 import type { HubEvents } from './events.ts';
 import { insertSupervisorNotice } from './events.ts';
+import { type FreezeInfo, isTicketFrozen } from './freeze.ts';
 import { recordOperationLog, withImmediateTransaction } from './ledger.ts';
 import { getLatestRosterWithSlots, isRosterApprovalValid } from './roster.ts';
 import { applyTransition, insertPost } from './state-machine.ts';
@@ -89,7 +90,7 @@ export interface JobsDeps {
   workerRuntime: WorkerRuntime;
   mcpUrl: string;
   hubHomeDir: string;
-  minAcceptTicketWorkSeq: number;
+  freeze: FreezeInfo;
   isAccepting: () => boolean;
   events: HubEvents;
 }
@@ -113,6 +114,12 @@ export class JobCoordinator {
   private readonly pendingBranchUpdates = new Set<number>();
   private readonly failedBranchUpdates = new Set<number>();
   private readonly blockedSlots = new Set<number>();
+  // 停止の処理中の印（Issue 28 の 2.6）。stoppingTickets は判子の確定の直後から停止の処理の終わりまで、
+  // stoppingLaunches（起動記録の id → チケットの id）は監督の停止の結果が出るまで残る
+  private readonly stoppingTickets = new Set<number>();
+  private readonly stoppingLaunches = new Map<number, number>();
+  // 走っている停止の照会（起動記録の id → 照会）。同じ起動への照会は1本にまとめる
+  private readonly killInFlight = new Map<number, Promise<void>>();
   private readonly pendingKillReasons = new Map<number, 'delivered' | 'verdict' | 'timeout' | 'killed'>();
   private readonly requestedEndReasons = new Map<number, 'delivered' | 'verdict' | 'timeout' | 'killed'>();
   private readonly runningLaunchPromises = new Map<number, Promise<void>>();
@@ -166,6 +173,25 @@ export class JobCoordinator {
 
   isBranchUpdateFailed(ticketId: number): boolean {
     return this.failedBranchUpdates.has(ticketId);
+  }
+
+  // 作業ブランチの更新が失敗のまま、又は処理中か（再開の判子の順12）
+  hasBranchUpdateUnfinished(ticketId: number): boolean {
+    return this.failedBranchUpdates.has(ticketId) || this.pendingBranchUpdates.has(ticketId);
+  }
+
+  // 枠が「終了未確認」で止められているか（再開の判子の順10）
+  isSlotBlocked(slotId: number): boolean {
+    return this.blockedSlots.has(slotId);
+  }
+
+  // チケットが「停止の処理中」か（再開の判子の順8）
+  isStopping(ticketId: number): boolean {
+    if (this.stoppingTickets.has(ticketId)) return true;
+    for (const t of this.stoppingLaunches.values()) {
+      if (t === ticketId) return true;
+    }
+    return false;
   }
 
   // バックグラウンドタスクを追跡登録する（CLI プロセス自体の終了待ちには使わない）
@@ -269,24 +295,59 @@ export class JobCoordinator {
   }
 
   async killLaunch(launchId: number, reason: 'delivered' | 'verdict' | 'timeout' | 'killed'): Promise<void> {
-    this.requestedEndReasons.set(launchId, reason);
+    // 先に求めた理由を保つ（Issue 28 の 2.6。監督の停止の後に期限切れが重なっても killed のまま）
+    if (!this.requestedEndReasons.has(launchId)) {
+      this.requestedEndReasons.set(launchId, reason);
+    }
+    // 同じ起動への照会が走っていれば、それを待つ（印は走っている照会が終わるときに外れる）
+    const running = this.killInFlight.get(launchId);
+    if (running !== undefined) {
+      await running.catch(() => undefined);
+      return;
+    }
+    const effectiveReason = this.requestedEndReasons.get(launchId) ?? reason;
     const raw = this.deps.db.prepare('SELECT * FROM launches WHERE id = ?').get(launchId);
     if (raw === undefined) {
+      this.stoppingLaunches.delete(launchId);
       return;
     }
     const launch = LaunchRow.parse(raw);
     if (launch.ended_at !== null) {
+      this.stoppingLaunches.delete(launchId);
       return;
     }
     if (launch.pgid === null || launch.pg_started_at === null) {
-      this.pendingKillReasons.set(launchId, reason);
+      // 結果が出ていないので、stoppingLaunches は外さない（started の合図で別のタスクとして停止が走る）
+      this.pendingKillReasons.set(launchId, effectiveReason);
       return;
     }
 
-    const res = await this.deps.launcher.killProcessGroup({
-      pgid: launch.pgid,
-      pg_started_at: launch.pg_started_at,
-    });
+    const query = this.killKnownProcessGroup(launch, launchId, effectiveReason);
+    this.killInFlight.set(launchId, query);
+    try {
+      await query;
+    } finally {
+      this.killInFlight.delete(launchId);
+      this.stoppingLaunches.delete(launchId);
+    }
+  }
+
+  private async killKnownProcessGroup(
+    launch: LaunchRow,
+    launchId: number,
+    reason: 'delivered' | 'verdict' | 'timeout' | 'killed',
+  ): Promise<void> {
+    if (launch.pgid === null || launch.pg_started_at === null) return;
+    let res: Awaited<ReturnType<LauncherPort['killProcessGroup']>>;
+    try {
+      res = await this.deps.launcher.killProcessGroup({
+        pgid: launch.pgid,
+        pg_started_at: launch.pg_started_at,
+      });
+    } catch {
+      // 呼出しが例外で終わったときも、終了を確かめられなかったものとして扱う
+      res = { ok: false, error: { code: 'internal', message: 'kill-process-group の呼出しが例外で終わりました' } };
+    }
 
     if (!res.ok || res.result.status === 'mismatch' || res.result.remaining > 0) {
       this.blockedSlots.add(launch.slot_id);
@@ -336,6 +397,49 @@ export class JobCoordinator {
       }
       // 記録済みの end_reason は後から上書きしない（2.6.2）
     });
+  }
+
+  // チケットの起動を止める（監督の一時停止・取消しの判子。Issue 28 の 2.6）。
+  // 呼び出した時点で、同期のまま「停止の処理中」の印を付け、待ち行列の予約を外す。プロセスの停止は待たない
+  stopTicketLaunches(ticketId: number): void {
+    this.stoppingTickets.add(ticketId);
+    // 1. 待ち行列から、そのチケットの予約をすべて外す
+    for (let i = this.launchQueue.length - 1; i >= 0; i--) {
+      const r = this.launchQueue[i];
+      if (r !== undefined && r.ticketId === ticketId) {
+        this.launchQueue.splice(i, 1);
+        this.queuedKeys.delete(this.reservationKey(r));
+      }
+    }
+    this.trackTask(this.runStopTicketLaunches(ticketId));
+  }
+
+  private async runStopTicketLaunches(ticketId: number): Promise<void> {
+    try {
+      // 2. チケットの鍵を取る（取れるまで待つ）
+      while (!this.tryAcquireTicketLock(ticketId)) {
+        await new Promise((r) => setTimeout(r, 5));
+        if (this.stopped) return;
+      }
+      try {
+        // 3. 終了していない起動記録ごとに、停止の結果が出るまでの印を付けてから止める
+        const open = this.deps.db
+          .prepare('SELECT * FROM launches WHERE ticket_id = ? AND ended_at IS NULL')
+          .all(ticketId)
+          .map((r) => LaunchRow.parse(r));
+        for (const l of open) {
+          this.stoppingLaunches.set(l.id, ticketId);
+          const reason: 'delivered' | 'verdict' | 'killed' =
+            l.revoke_reason === 'delivered' || l.revoke_reason === 'verdict' ? l.revoke_reason : 'killed';
+          this.trackTask(this.killLaunch(l.id, reason));
+        }
+      } finally {
+        // 4. 鍵を放す
+        this.releaseTicketLock(ticketId);
+      }
+    } finally {
+      this.stoppingTickets.delete(ticketId);
+    }
   }
 
   // 納品後の作業ブランチ更新（§7.2.3）
@@ -631,6 +735,10 @@ export class JobCoordinator {
     }
 
     try {
+      // 鍵を待つ間に停止の処理が枠を止めていることがある。鍵を取った後にも見直す（Issue 28 の 2.6 の5）
+      if (this.blockedSlots.has(res.slotId)) {
+        return;
+      }
       if (isWake && slotHasOpenLaunch(this.deps.db, res.slotId)) {
         this.parkWakeReservation(res, state);
         return;
@@ -638,9 +746,11 @@ export class JobCoordinator {
       const check = this.checkLaunchPreconditions(res);
       if (!check.ok) {
         if (isWake) {
-          // 起こせなかった。監督へ知らせる（2.5.2）
+          // 起こせなかった。監督へ知らせる（2.5.2）。行がすでに閉じられていたとき（wake_superseded）は、止めた側が知らせている
           state.reason = check.reason;
-          this.notifyWakeFailed(res, check.reason);
+          if (check.reason !== 'wake_superseded') {
+            this.notifyWakeFailed(res, check.reason);
+          }
         }
         return;
       }
@@ -685,7 +795,15 @@ export class JobCoordinator {
 
       // クローン作成・D-2 再起動時新クローン（§7.1.3）。世代は起動の直前の最大値から数える
       const nextGen = precheck.maxGen + 1;
-      const cloneResult = await this.ensureCloneForLaunch(ticket, project, slot.id, nextGen, startCommit, assignee);
+      const cloneResult = await this.ensureCloneForLaunch(
+        ticket,
+        project,
+        slot.id,
+        nextGen,
+        startCommit,
+        assignee,
+        isWake,
+      );
       if (cloneResult === null) {
         return;
       }
@@ -835,6 +953,10 @@ export class JobCoordinator {
         if (!recheck.ok || recheck.roster.id !== roster.id || recheck.maxGen !== precheck.maxGen) {
           return false;
         }
+        // 起動記録を作る確定の中でも、枠が止められていないかを見る（Issue 28 の 2.6 の5）
+        if (this.blockedSlots.has(slot.id)) {
+          return false;
+        }
         this.deps.db
           .prepare(
             `INSERT INTO launches (
@@ -918,7 +1040,16 @@ export class JobCoordinator {
     const rawTicket = this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(res.ticketId);
     if (rawTicket === undefined) return fail('ticket_not_found');
     const ticket = TicketRow.parse(rawTicket);
-    if (ticket.work_seq <= this.deps.minAcceptTicketWorkSeq) return fail('existing_ticket_frozen');
+    // 起こす仕事の予約は、対応する行がすべてまだ reserved であることを、状態の照合より前に確かめる
+    // （一時停止などで行が閉じられていれば、通知なしで止める。Issue 28 の 2.6 の6）
+    if (isWake) {
+      const ids = res.wakeRequestIds ?? [];
+      const rows = this.deps.db
+        .prepare(`SELECT status FROM wake_requests WHERE id IN (${ids.map(() => '?').join(',')})`)
+        .all(...ids) as Array<{ status: string }>;
+      if (rows.length !== ids.length || rows.some((r) => r.status !== 'reserved')) return fail('wake_superseded');
+    }
+    if (isTicketFrozen(this.deps.db, ticket, this.deps.freeze)) return fail('existing_ticket_frozen');
     // 遷移の通番は、状態遷移による起動だけが確かめる
     if (!isWake && ticket.last_transition_seq !== res.triggerSeq) return fail('transition_changed');
 
@@ -1029,6 +1160,7 @@ export class JobCoordinator {
     generation: number,
     startCommit: Commit,
     assignee: AssigneeRow,
+    isWake: boolean,
   ): Promise<{ cloneId: number; clonePath: string } | null> {
     const projectCfg = this.deps.config.projects.find((p) => p.name === project.name);
     if (projectCfg === undefined) {
@@ -1150,19 +1282,30 @@ export class JobCoordinator {
     const clonePath = path.posix.join(this.deps.workerRuntime.clonesDir, ticket.work_no, cloneSuffix);
 
     // D-2: 初回および再起動（generation > 1）で新しいクローンを作成する
-    const createRes = await this.deps.launcher.createClone({
-      mirror_path: projectCfg.mirror_path,
-      base_commit: startCommit,
-      work_branch: ticket.work_branch,
-      clone_path: clonePath,
-      author: {
-        name: assignee.git_author_name,
-        email: assignee.git_author_email,
-      },
-    });
-    if (!createRes.ok || createRes.result.head !== startCommit) {
+    // 呼出しが例外で終わったときも、失敗の結果を返した場合と同じ経路に通す（外部のエラーの生文は残さない）
+    let createRes: Awaited<ReturnType<LauncherPort['createClone']>> | null;
+    try {
+      createRes = await this.deps.launcher.createClone({
+        mirror_path: projectCfg.mirror_path,
+        base_commit: startCommit,
+        work_branch: ticket.work_branch,
+        clone_path: clonePath,
+        author: {
+          name: assignee.git_author_name,
+          email: assignee.git_author_email,
+        },
+      });
+    } catch {
+      createRes = null;
+    }
+    if (createRes === null || !createRes.ok || createRes.result.head !== startCommit) {
       const now = this.deps.now();
-      const condition = !createRes.ok ? `create_clone_${createRes.error.code}` : 'clone_head_mismatch';
+      const condition =
+        createRes === null
+          ? 'create_clone_exception'
+          : !createRes.ok
+            ? `create_clone_${createRes.error.code}`
+            : 'clone_head_mismatch';
       withImmediateTransaction(this.deps.db, () => {
         recordOperationLog(this.deps.db, {
           at: now,
@@ -1177,16 +1320,42 @@ export class JobCoordinator {
           },
         });
         // 外部エラーの生文は入れず、操作記録上の失敗条件だけを知らせる
+        const currentState = (
+          this.deps.db.prepare('SELECT state FROM tickets WHERE id = ?').get(ticket.id) as { state: string }
+        ).state;
+        if (isWake || currentState === 'done' || currentState === 'cancelled') {
+          // 起こす仕事の予約、又は終端になったチケットは、通知だけで、チケットは止めない（Issue 28 の 2.8）
+          insertPost(this.deps.db, {
+            ticketId: ticket.id,
+            kind: 'notice',
+            authorKind: 'hub',
+            authorRef: 'hub',
+            to: ['orchestrator', 'supervisor'],
+            summary: `作業クローンの作成に失敗したため、枠 ${slotId} の起動を行いませんでした（${condition}）`,
+            refs: [],
+            at: now,
+          });
+          return;
+        }
+        // 状態遷移による予約は、チケットを一時停止（cli_failure）へ移し、再開の判子でやり直せるようにする
         insertPost(this.deps.db, {
           ticketId: ticket.id,
           kind: 'notice',
           authorKind: 'hub',
           authorRef: 'hub',
           to: ['orchestrator', 'supervisor'],
-          summary: `作業クローンの作成に失敗したため、枠 ${slotId} の起動を行いませんでした（${condition}）`,
+          summary: `作業クローンの作成に失敗したため、枠 ${slotId} の起動を行わず、チケットを一時停止しました（理由：cli_failure。${condition}）。作業クローンの場所：clones/${ticket.work_no}/${cloneSuffix}。前の試みで残ったものがあれば、ハブ機で片付けてから再開してください`,
           refs: [],
           at: now,
         });
+        const current = TicketRow.parse(this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id));
+        this.applyFailurePause(current, now);
+        const wakeIds = (
+          this.deps.db
+            .prepare("SELECT id FROM wake_requests WHERE slot_id = ? AND status IN ('pending','reserved')")
+            .all(slotId) as Array<{ id: number }>
+        ).map((r) => r.id);
+        closeWakeRequests(this.deps.db, wakeIds, 'superseded', now, 'failure_pause');
       });
       return null;
     }
@@ -1454,7 +1623,7 @@ export class JobCoordinator {
     const rawTicket = this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(launch.ticket_id);
     if (rawTicket === undefined) return [];
     const ticket = TicketRow.parse(rawTicket);
-    if (ticket.work_seq <= this.deps.minAcceptTicketWorkSeq) return [];
+    if (isTicketFrozen(this.deps.db, ticket, this.deps.freeze)) return [];
 
     // 1: 納品・判定で失効済み。正常
     if (launch.revoke_reason === 'delivered' || launch.revoke_reason === 'verdict') {
@@ -1527,6 +1696,24 @@ export class JobCoordinator {
   private pauseForFailure(ticket: TicketRow, launch: LaunchRow, cause: string, noticeAlreadyPosted: boolean): void {
     const now = this.deps.now();
     if (ticket.state === 'done' || ticket.state === 'cancelled') return;
+    this.applyFailurePause(ticket, now);
+    if (noticeAlreadyPosted) return;
+    insertPost(this.deps.db, {
+      ticketId: ticket.id,
+      kind: 'notice',
+      authorKind: 'hub',
+      authorRef: 'hub',
+      to: ['orchestrator', 'supervisor'],
+      summary: `起動 #${launch.id}（${phaseLabel[this.phaseOfSlot(launch.slot_id)]}）が${cause}で終わったため、チケットを一時停止しました（理由：cli_failure）`,
+      refs: [],
+      at: now,
+    });
+  }
+
+  // 障害での一時停止の状態の部分。起動記録がなくても呼べる（Issue 28 の 2.8）。終端なら何もしない。
+  // すでに一時停止なら、理由に cli_failure を足すだけ
+  private applyFailurePause(ticket: TicketRow, now: IsoTime): void {
+    if (ticket.state === 'done' || ticket.state === 'cancelled') return;
     if (ticket.state === 'paused') {
       const reasons = JSON.parse(ticket.pause_reasons_json) as string[];
       if (!reasons.includes('cli_failure')) {
@@ -1550,17 +1737,6 @@ export class JobCoordinator {
         pauseReasons: ['cli_failure'],
       });
     }
-    if (noticeAlreadyPosted) return;
-    insertPost(this.deps.db, {
-      ticketId: ticket.id,
-      kind: 'notice',
-      authorKind: 'hub',
-      authorRef: 'hub',
-      to: ['orchestrator', 'supervisor'],
-      summary: `起動 #${launch.id}（${phaseLabel[this.phaseOfSlot(launch.slot_id)]}）が${cause}で終わったため、チケットを一時停止しました（理由：cli_failure）`,
-      refs: [],
-      at: now,
-    });
   }
 
   private phaseOfSlot(slotId: number): Phase {
@@ -1638,6 +1814,11 @@ export class JobCoordinator {
     } finally {
       this.requestedEndReasons.delete(launchId);
       this.runningLaunchPromises.delete(slotId);
+      // pgid が来ないまま起動が終わった。控えただけの停止の求めは結果が出ないので、ここで外す（Issue 28 の 2.6）
+      if (this.pendingKillReasons.has(launchId)) {
+        this.pendingKillReasons.delete(launchId);
+        this.stoppingLaunches.delete(launchId);
+      }
     }
   }
 
@@ -1662,7 +1843,7 @@ export class JobCoordinator {
       }
     });
     if (shouldKill) {
-      this.requestedEndReasons.set(launchId, 'timeout');
+      // 先に求められた理由（監督の停止など）があれば、killLaunch がそれを保つ
       await this.killLaunch(launchId, 'timeout');
     }
   }
@@ -1682,9 +1863,10 @@ export class JobCoordinator {
   private async runMergeCheckBody(): Promise<void> {
     try {
       const awaitingTickets = this.deps.db
-        .prepare("SELECT * FROM tickets WHERE state = 'awaiting_merge' AND work_seq > ? ORDER BY work_seq ASC")
-        .all(this.deps.minAcceptTicketWorkSeq)
-        .map((r) => TicketRow.parse(r));
+        .prepare("SELECT * FROM tickets WHERE state = 'awaiting_merge' ORDER BY work_seq ASC")
+        .all()
+        .map((r) => TicketRow.parse(r))
+        .filter((t) => !isTicketFrozen(this.deps.db, t, this.deps.freeze));
 
       for (const ticket of awaitingTickets) {
         if (this.stopped || !this.deps.isAccepting()) break;

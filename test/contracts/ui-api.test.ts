@@ -25,8 +25,8 @@ const SHOWN_TARGET = {
 };
 
 describe('判子の API（A-19）', () => {
-  it('A-19: 7.2 の 8本のエンドポイントが定義されている', () => {
-    assert.equal(uiApiEndpoints.length, 8);
+  it('A-19: 7.2 の 8本と Issue 28 の4本のエンドポイントが定義されている', () => {
+    assert.equal(uiApiEndpoints.length, 12);
     assert.deepEqual(
       uiApiEndpoints.map((e) => `${e.method} ${e.path}`),
       [
@@ -38,6 +38,10 @@ describe('判子の API（A-19）', () => {
         'GET /api/stamps/pending',
         'POST /api/stamps/design-approval',
         'GET /api/tickets/:work_no/board',
+        'GET /api/tickets/:work_no/stamp-check',
+        'POST /api/stamps/pause',
+        'POST /api/stamps/resume',
+        'POST /api/stamps/cancel',
       ],
     );
     assert.deepEqual(rejectCategoryHttpStatus, {
@@ -177,6 +181,8 @@ describe('判子の API（A-19）', () => {
       checks: [],
       approved_design_commit: null,
       accepted_commit: null,
+      pause: null,
+      frozen: false,
     });
     PendingStampsOutput.parse({
       pending: [

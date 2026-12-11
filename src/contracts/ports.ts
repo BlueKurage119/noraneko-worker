@@ -25,9 +25,16 @@ import type {
 import type {
   BoardOutput,
   BoardQuery,
+  CancelStampInput,
+  CancelStampOutput,
   DesignApprovalInput,
   DesignApprovalOutput,
+  PauseStampInput,
+  PauseStampOutput,
   PendingStampsOutput,
+  ResumeStampInput,
+  ResumeStampOutput,
+  StampCheckOutput,
   TicketDetailOutput,
   TicketListOutput,
   TicketListQuery,
@@ -130,4 +137,9 @@ export interface StampService {
     session: { session_ref: string },
   ): Promise<Envelope<DesignApprovalOutput>>;
   getBoard(workNo: WorkNo, q: BoardQuery): Promise<Envelope<BoardOutput>>;
+  // 一時停止・再開・取消しの判子（Issue 28）
+  getStampCheck(workNo: WorkNo): Promise<Envelope<StampCheckOutput>>;
+  submitPause(input: PauseStampInput, session: { session_ref: string }): Promise<Envelope<PauseStampOutput>>;
+  submitResume(input: ResumeStampInput, session: { session_ref: string }): Promise<Envelope<ResumeStampOutput>>;
+  submitCancel(input: CancelStampInput, session: { session_ref: string }): Promise<Envelope<CancelStampOutput>>;
 }

@@ -136,6 +136,8 @@ export class FakeHubGitPort implements HubGitPort {
   overrideFetchResult: ((req: FetchDeliveryRequest) => FetchDeliveryResult | null) | null = null;
   // 設定すると、mergeEvidence の応答をこの Promise の解決まで遅らせる
   mergeEvidenceGate: Promise<void> | null = null;
+  // 設定すると、advanceWorkBranch の応答をこの Promise の解決まで遅らせる（Issue 28 の試験用）
+  advanceWorkBranchGate: Promise<void> | null = null;
   mergeEvidenceValue: MergeEvidence = {
     base_head: COMMIT_BASE,
     merged: false,
@@ -200,6 +202,9 @@ export class FakeHubGitPort implements HubGitPort {
       commit: req.new_commit,
       detail: { branch: req.work_branch, expected_old: req.expected_old },
     });
+    if (this.advanceWorkBranchGate !== null) {
+      await this.advanceWorkBranchGate;
+    }
     if (this.failAdvanceBranch) {
       return {
         ok: false,
@@ -332,6 +337,17 @@ export class FakeLauncherPort implements LauncherPort {
   startedGate: Promise<void> | null = null;
   // 正の値の間、killProcessGroup を一時失敗として返す
   killFailCount = 0;
+  // 設定すると、killProcessGroup の応答をこの Promise の解決まで遅らせる（Issue 28 の試験用）
+  killGate: Promise<void> | null = null;
+  // 正の値のとき、killProcessGroup はプロセスを止めず、残りのプロセス数としてこの値を返す（Issue 28）
+  killRemaining = 0;
+  // 設定すると、cloneStatus の結果をこの関数で決める（null を返せば既定の動き）。Issue 28 の試験用
+  cloneStatusOverride: ((req: CloneStatusRequest) => Promise<LauncherResult<CloneStatusResult> | null>) | null = null;
+  // true のとき、createClone は既にある場所（作成済み、又は occupiedClonePaths）への作成を拒否する（起動係と同じ。Issue 28）
+  strictClonePaths = false;
+  readonly occupiedClonePaths = new Set<string>();
+  // 設定すると、createClone が返す先頭をこの値にする（clone_head_mismatch の試験用）
+  createCloneHeadOverride: Commit | null = null;
   private pgidSeq = 1000;
   private autoExit = false;
 
@@ -361,8 +377,11 @@ export class FakeLauncherPort implements LauncherPort {
       commit: req.base_commit,
       detail: { mirror_path: req.mirror_path, clone_path: req.clone_path, author: req.author },
     });
+    if (this.strictClonePaths && (this.clones.has(req.clone_path) || this.occupiedClonePaths.has(req.clone_path))) {
+      return { ok: false, error: { code: 'precondition', message: '作成先が既にあります（試験用）' } };
+    }
     this.clones.set(req.clone_path, { head: req.base_commit, branch: req.work_branch, dirty: false });
-    return { ok: true, result: { head: req.base_commit } };
+    return { ok: true, result: { head: this.createCloneHeadOverride ?? req.base_commit } };
   }
 
   async writeFile(req: WriteFileRequestInput): Promise<LauncherResult<WriteFileResult>> {
@@ -420,6 +439,10 @@ export class FakeLauncherPort implements LauncherPort {
   }
 
   async cloneStatus(req: CloneStatusRequest): Promise<LauncherResult<CloneStatusResult>> {
+    if (this.cloneStatusOverride !== null) {
+      const custom = await this.cloneStatusOverride(req);
+      if (custom !== null) return custom;
+    }
     const st = this.clones.get(req.clone_path);
     if (st === undefined) {
       return { ok: false, error: { code: 'not_found', message: 'クローンがありません' } };
@@ -503,6 +526,12 @@ export class FakeLauncherPort implements LauncherPort {
 
   async killProcessGroup(req: KillProcessGroupRequest): Promise<LauncherResult<KillProcessGroupResult>> {
     this.calls.push({ port: 'launcher', op: 'killProcessGroup', detail: { pgid: req.pgid } });
+    if (this.killGate !== null) {
+      await this.killGate;
+    }
+    if (this.killRemaining > 0) {
+      return { ok: true, result: { status: 'killed', remaining: this.killRemaining } };
+    }
     if (this.killFailCount > 0) {
       this.killFailCount--;
       return { ok: false, error: { code: 'internal', message: '一時失敗（試験用）' } };
