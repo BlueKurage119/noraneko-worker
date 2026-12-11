@@ -67,6 +67,9 @@ export interface RunEnv {
   startHub?: (layout: M12Layout) => HubHandle | Promise<HubHandle>;
   // プロセスの消滅の確かめで読む pgid の一覧（既定は ps）
   readPgids?: () => number[] | null;
+  // 停止の確かめの上限・間隔（ミリ秒。試験が短くする）
+  stopLimitMs?: number;
+  stopPollMs?: number;
 }
 
 interface TicketLite {
@@ -214,7 +217,15 @@ export async function runRun(env: RunEnv): Promise<number> {
   }
 
   const stopHub = async (): Promise<boolean> => {
-    if (hub === null) return await waitPort(M12.mcpPort, 1000, false);
+    // ハブを起こす前に止める道も、MCP と画面の両方のポートと -wal を確かめる
+    if (hub === null) {
+      return await stopHubChild(null, layout, {
+        limitMs: env.stopLimitMs ?? 5000,
+        ...(env.stopPollMs !== undefined ? { pollMs: env.stopPollMs } : {}),
+        ...(env.walWaitMs !== undefined ? { walWaitMs: env.walWaitMs } : {}),
+        ...(env.probe !== undefined ? { probe: env.probe } : {}),
+      });
+    }
     return await hub.stop();
   };
 

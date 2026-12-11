@@ -844,12 +844,13 @@ export async function stopHubChild(
   options: StopHubOptions = {},
 ): Promise<boolean> {
   const probe = options.probe ?? probePort;
-  const portsFree = async (): Promise<boolean> => {
-    for (const port of [layout.M12.mcpPort, layout.M12.uiPort]) {
-      if ((await probe(port)) !== 'refused') return false;
-    }
-    return true;
-  };
+  const stoppedOk = async (): Promise<boolean> =>
+    (
+      await checkHubStopped(layout, {
+        ...(options.walWaitMs !== undefined ? { walWaitMs: options.walWaitMs } : {}),
+        probe,
+      })
+    ).ok;
   const limitMs = options.limitMs ?? HUB_STOP_LIMIT_MS;
   const pollMs = options.pollMs ?? 300;
   const alive = options.isAlive ?? processAlive;
@@ -862,14 +863,9 @@ export async function stopHubChild(
   }
   const deadline = Date.now() + limitMs;
   for (;;) {
-    if (exited) {
-      if (await portsFree()) return true;
-    } else if (child?.pid !== undefined && !alive(child.pid)) {
-      const r = await checkHubStopped(layout, {
-        ...(options.walWaitMs !== undefined ? { walWaitMs: options.walWaitMs } : {}),
-        probe,
-      });
-      if (r.ok) return true;
+    // (a) exit が来た、又は (b) プロセスがもう生きていない。どちらも最後に checkHubStopped（ポート2つと -wal）が ok のときだけ true
+    if (exited || (child?.pid !== undefined && !alive(child.pid))) {
+      if (await stoppedOk()) return true;
     }
     if (Date.now() >= deadline) return false;
     await sleep(pollMs);

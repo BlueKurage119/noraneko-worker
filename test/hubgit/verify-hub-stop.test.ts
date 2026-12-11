@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -133,6 +133,39 @@ describe('stopHubChild（2本目の停止の確かめ）', () => {
       isAlive: () => true,
     });
     assert.equal(ok, false);
+  });
+
+  it('(a) exit が来ても、台帳の -wal が動いていれば false（ポートが空いていても）', async () => {
+    const layout = makeLayout();
+    const wal = `${layout.FILES.ledger}-wal`;
+    writeFileSync(wal, 'x');
+    const timer = setInterval(() => appendFileSync(wal, 'y'), 5);
+    try {
+      const child = fakeChild(99999);
+      setTimeout(() => child.emitExit(), 10);
+      const ok = await stopHubChild(child, layout, {
+        probe: refused,
+        pollMs: 10,
+        limitMs: 300,
+        walWaitMs: 40,
+        isAlive: () => true,
+      });
+      assert.equal(ok, false);
+    } finally {
+      clearInterval(timer);
+    }
+  });
+
+  it('子がない（起こす前に止める）道でも、MCP と画面の両方のポートを確かめる', async () => {
+    const layout = makeLayout();
+    const only =
+      (port: number) =>
+      async (p: number): Promise<PortProbe> =>
+        p === port ? 'open' : 'refused';
+    const opts = { pollMs: 10, limitMs: 100, walWaitMs: 1 };
+    assert.equal(await stopHubChild(null, layout, { ...opts, probe: refused }), true);
+    assert.equal(await stopHubChild(null, layout, { ...opts, probe: only(layout.M12.mcpPort) }), false);
+    assert.equal(await stopHubChild(null, layout, { ...opts, probe: only(layout.M12.uiPort) }), false);
   });
 
   it('既定の isAlive は、実在しない pid（ESRCH）を生きていないとみなす', async () => {
