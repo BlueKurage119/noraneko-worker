@@ -6,6 +6,7 @@ import {
   backupTakeLine,
   buildOrchestratorInstructions,
   checkHubStopped,
+  claudeStartCheckLine,
   confirmBackupAfterSudo,
   consoleIo,
   DEFAULT_ROSTER,
@@ -22,6 +23,7 @@ import {
   missingRosterModels,
   oldBackupRestoreLine,
   type PortProbe,
+  parsePrepareArgs,
   planConfigBackup,
   readState,
   recordStage,
@@ -440,8 +442,50 @@ function resetArtifacts(layout: M12Layout, io: M12Io): void {
   );
 }
 
+// --check-login：受注者として claude を起こせるかを確かめる1行を出して終わる（Issue 17。設計書 4.5.1）。
+// 結果ファイルを読まず、作らない。編成も取り込まない。通しの準備の前に流す
+function runCheckLogin(env: PrepareEnv): number {
+  const { layout, io } = env;
+  const { M12 } = layout;
+  let exe: unknown;
+  try {
+    const cfg = JSON.parse(readFileSync(M12.launcherConfig, 'utf8')) as {
+      clis?: { claude?: { executable?: unknown } };
+    };
+    exe = cfg.clis?.claude?.executable;
+  } catch {
+    io.err('止まった段：起動係の設定（launcher-config.json）を読めません');
+    io.err('次にすること：起動係の設定を点検する（docs/setup/launcher-setup.md）');
+    return 1;
+  }
+  if (typeof exe !== 'string' || exe.length === 0) {
+    io.err('止まった段：起動係の設定に claude の実行ファイルがありません');
+    io.err('次にすること：起動係の設定を直す');
+    return 1;
+  }
+  const line = claudeStartCheckLine(M12.workerUser, exe);
+  if (line === null) {
+    io.err('止まった段：claude の実行ファイルのパスに単一引用符があるので、確かめの行を作れません');
+    io.err('次にすること：起動係の設定の実行ファイルのパスを、単一引用符を含まないものにする');
+    return 1;
+  }
+  io.out('のらねこ建設 M1-3 の確認　1本目：受注者が claude を起こせるかの確かめ（結果ファイルは作りません）');
+  io.out(
+    '次の1行を、別の端末で流してください（このスクリプトは実行しません）。zsh と bash の両方で通ります。終了コードだけを表示し、認証の中身も応答の文も出しません。',
+  );
+  showSudoBlock(io, [line]);
+  io.out(
+    'claude_start_exit=0 なら、受注者として claude を起こし、1回応答させられたと記録します。0でなければ、もう1回流して、2回目の結果を記録します（初回は未ログイン扱いになることがあります。docs/setup/launcher-setup.md 1.3 節）。',
+  );
+  io.out(
+    '2回目も0でないときは「claude を起こせなかった（原因は未特定。未ログインとは断定しない）」と記録し、1本目を --roster なしで流します（claude の分は未検証になります）。',
+  );
+  return 0;
+}
+
 export async function runPrepare(env: PrepareEnv): Promise<number> {
   const { layout, io } = env;
+  if (parsePrepareArgs(env.argv).checkLogin) return runCheckLogin(env);
   const resolved = resolvePrepareRoster(env.argv);
   if (!resolved.ok) {
     // sudo の行を出す前に止まる

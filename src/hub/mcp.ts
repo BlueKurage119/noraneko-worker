@@ -17,6 +17,8 @@ import {
   type SubmitApprovalRequestInput,
   type SubmitDeliverableInput,
   type SubmitVerdictInput,
+  shownTool,
+  toolViewOf,
   type WaitForEventInput,
 } from '../contracts/mcp-tools.ts';
 import { type AuthenticatedCaller, isRoleAllowed, type LaunchCaller } from './auth.ts';
@@ -73,6 +75,24 @@ function logEarlyReject(
   }
 }
 
+// 未知の道具名の呼出しを台帳に残す（Issue 17。応答と検証は変えない。記録に失敗しても元の応答を壊さない）
+function logUnknownTool(ctx: OperationContext, caller: AuthenticatedCaller, toolName: string): void {
+  try {
+    recordOperationLog(ctx.db, {
+      at: ctx.now(),
+      callerKind: caller.callerKind,
+      callerRef: caller.callerRef,
+      operation: toolName.slice(0, 64),
+      target: caller.kind === 'launch' ? `launch:${caller.launch.id}` : null,
+      result: 'rejected',
+      rejectCategory: 'invalid_input',
+      detail: { condition: 'unknown_tool' },
+    });
+  } catch {
+    // ログ記録失敗で元応答を壊さない
+  }
+}
+
 // 1つの MCP 接続（または 1つの HTTP セッション）に紐づく Server を生成する
 export function createHubMcpServer(ctx: OperationContext, resolveCaller: () => AuthenticatedCaller): Server {
   const server = new Server({ name: 'noraneko-hub', version: '0.1.0' }, { capabilities: { tools: {} } });
@@ -85,15 +105,26 @@ export function createHubMcpServer(ctx: OperationContext, resolveCaller: () => A
       });
     }
 
-    // 回答のためだけの起動には、get_board と post_message だけを見せる（2.5.4）
+    // 回答のためだけの起動には、get_board と post_message だけを見せる（2.5.4）。
+    // 説明文と入力の形は、役割と起動の目的ごとに作り分けた見せる形から作る（Issue 17。検証には使わない）
+    const view = toolViewOf(caller.role, isAnswerOnlyLaunch(caller));
     const visibleTools = mcpTools
       .filter((t) => isRoleAllowed(t.roles, caller.role))
       .filter((t) => !isAnswerOnlyLaunch(caller) || t.name === 'get_board' || t.name === 'post_message')
-      .map((t) => ({
-        name: t.name,
-        description: t.name,
-        inputSchema: z.toJSONSchema(z.object(t.shape).strict(), MCP_JSON_SCHEMA_OPTIONS) as Record<string, unknown>,
-      }));
+      .flatMap((t) => {
+        const shown = shownTool(t.name, view, caller.role);
+        if (shown === undefined) return [];
+        return [
+          {
+            name: t.name,
+            description: shown.description,
+            inputSchema: z.toJSONSchema(z.object(shown.shape).strict(), MCP_JSON_SCHEMA_OPTIONS) as Record<
+              string,
+              unknown
+            >,
+          },
+        ];
+      });
 
     return { tools: visibleTools };
   });
@@ -105,6 +136,7 @@ export function createHubMcpServer(ctx: OperationContext, resolveCaller: () => A
 
     const toolDef = mcpTools.find((t) => t.name === toolName);
     if (toolDef === undefined) {
+      logUnknownTool(ctx, caller, toolName);
       throw new McpError(ErrorCode.InvalidParams, `未知のツールです: ${toolName}`);
     }
 

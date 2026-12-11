@@ -1,5 +1,7 @@
 import { existsSync } from 'node:fs';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { type FirstCallJudgement, judgeFirstCall, launchOutputMaterials, materialLines } from './first-call.ts';
 import {
   backupRestorable,
   backupRestoreLine,
@@ -12,6 +14,7 @@ import {
   HUB_RUNNING_NEXT,
   HUB_RUNNING_NOTE,
   HUB_STOP_UNCONFIRMED_NOTE,
+  homeRelative,
   hubStopUnconfirmedNext,
   type ItemRecord,
   type M12Io,
@@ -25,7 +28,9 @@ import {
   queryOne,
   readState,
   reportStop,
+  rosterOf,
   StopError,
+  saveEvidence,
   showSudoBlock,
   stageLabel,
   stopOptions,
@@ -218,9 +223,92 @@ export interface CheckEnv {
   walWaitMs?: number;
   // ポートの確かめの差し替え（試験が、待受けも接続もしない形にする）
   probe?: (port: number) => Promise<PortProbe>;
+  // 証拠の控えを置くホーム（入口が、実行時のホームを渡す。省略時は控えを写さない）
+  evidenceHome?: string;
+  // 控えの名前の日時（試験が固定する）
+  now?: () => Date;
 }
 
 const J_IDS = ['J-01', 'J-02', 'J-03', 'J-04', 'J-05', 'J-06'] as const;
+
+// Issue 17：J-07a（最初の呼出し）を台帳から判定する。台帳が無い・読めないときは null（呼出し側が注意の1行を出す）
+function judgeJ07a(env: CheckEnv, state: M12State | null, completed: boolean): FirstCallJudgement | null {
+  const { layout } = env;
+  if (!existsSync(layout.FILES.ledger)) return null;
+  const clis = [...new Set(Object.values(rosterOf(state)).map((s) => s.cli))];
+  let db: Db | undefined;
+  try {
+    db = openLedgerReadOnly(layout.FILES.ledger);
+    return judgeFirstCall(db, clis, { completed });
+  } catch {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
+function j07Item(j: FirstCallJudgement): ItemRecord {
+  return { status: j.status, summary: j.summary };
+}
+
+function showJ07(io: M12Io, j: FirstCallJudgement | null): void {
+  if (j === null) {
+    io.out('J-07\t未検証\t台帳を読めなかったので、最初の呼出しを判定していません');
+    return;
+  }
+  io.out(`J-07\t${j.status}\t${j.summary}`);
+  for (const l of j.lines) io.out(l);
+}
+
+// 証拠の控え（設計書 4.5.4）。結果ファイルに J-07a と J-07b の材料を書き足し、結果ファイル・台帳・launch-output/・hub.log を控えの場所へ写す。
+// 片付けの行を出す前に呼ぶ。控えを写せなかったときは、その旨を出して進む（判定は変えない）
+function keepEvidence(env: CheckEnv, state: M12State | null, j07a: FirstCallJudgement | null): void {
+  const { layout, io } = env;
+  // 控えのホームが渡されていないとき（試験）は、控えを写さない。入口は、実行時のホームを渡す
+  const home = env.evidenceHome;
+  if (home === undefined) return;
+  try {
+    const dir = saveEvidence(layout, {
+      home,
+      ...(env.now !== undefined ? { now: env.now() } : {}),
+      beforeStateCopy: (evidenceDir) => {
+        if (state === null || j07a === null) return;
+        let launches: Array<{ id: number; cli: string; purpose: string }> = [];
+        const copied = `${evidenceDir}/ledger.db`;
+        if (existsSync(copied)) {
+          const db = openLedgerReadOnly(copied);
+          try {
+            launches = queryAll<{ id: number; cli: string; purpose: string }>(
+              db,
+              'SELECT id, cli, purpose FROM launches ORDER BY id',
+            );
+          } finally {
+            db.close();
+          }
+        }
+        const material = launchOutputMaterials(launches, evidenceDir);
+        state.firstCall = {
+          j07a: { status: j07a.status, summary: j07a.summary },
+          material,
+          evidence: homeRelative(evidenceDir, home),
+        };
+        writeState(layout.FILES.state, state);
+        io.out('J-07b の材料（起動ごと。出力の有無、省略の行の有無、保存の失敗の有無。合否に数えません）：');
+        for (const l of materialLines(material)) io.out(l);
+        io.out(
+          'J-07b（所見）は、検収担当が控えの出力そのものを読んで、検収の報告と PR の本文に記録します（合否に数えません）',
+        );
+      },
+    });
+    io.out(
+      `証拠の控え：${homeRelative(dir, home)}（所有者だけが読めます。片付けの行では消えません。要らなくなったら監督が手で消します）`,
+    );
+  } catch {
+    io.err(
+      '証拠の控えを写せませんでした。片付けの行を流す前に、台帳と launch-output/ と hub.log を別の場所へ写してください',
+    );
+  }
+}
 
 // 片付けだけの入口（--cleanup-only。Issue 33 の F）。結果ファイルの段の状態を見ず、判定もしない。
 // J の各項目は「未実行」とし、結果ファイルがあれば、記録のない項目だけを「未実行」で記録する（合格・不合格は上書きしない）。
@@ -254,6 +342,24 @@ async function runCleanupOnly(env: CheckEnv): Promise<number> {
       `結果ファイルが${unreadable ? '読めません' : 'ありません'}。控えとの照合ができないので、起動係の設定を戻す行は示しません`,
     );
   }
+  // J-07a だけは、台帳があれば計算する（覆いを確かめきれないので、誤りが無ければ未検証）。
+  // ただし、結果ファイルに J-07 が合格又は不合格で記録されているときは、その記録と firstCall を上書きしない（#33 の取決め）。
+  // その場合は、記録済みの値を表示し、控えだけを写す
+  const recorded = state?.items['J-07'];
+  if (recorded !== undefined && (recorded.status === '合格' || recorded.status === '不合格')) {
+    io.out(`J-07\t${recorded.status}\t${recorded.summary}（記録済み。上書きしません）`);
+    keepEvidence(env, state, null);
+  } else {
+    const j07a = judgeJ07a(env, state, false);
+    if (existsSync(FILES.ledger)) {
+      showJ07(io, j07a);
+      if (state !== null && j07a !== null) {
+        state.items['J-07'] = j07Item(j07a);
+        writeState(FILES.state, state);
+      }
+    }
+    keepEvidence(env, state, j07a);
+  }
   io.out(`== ${stageLabel('3-3')}`);
   showCleanup(layout, state, io);
   return 1;
@@ -268,6 +374,19 @@ function showCleanup(layout: M12Layout, state: M12State | null, io: M12Io): void
   }
   io.out('片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で1行ずつ流してください）：');
   showSudoBlock(io, cleanupItems(layout, restorable));
+}
+
+// 2本目が途中で止まったときの J-07（誤りがあれば不合格、無ければ未検証）。ほかの J は未実行のまま。控えも残す
+function stoppedJ07(env: CheckEnv, state: M12State | null): void {
+  const j07a = judgeJ07a(env, state, false);
+  if (existsSync(env.layout.FILES.ledger)) {
+    showJ07(env.io, j07a);
+    if (state !== null && j07a !== null) {
+      state.items['J-07'] = j07Item(j07a);
+      writeState(env.layout.FILES.state, state);
+    }
+  }
+  keepEvidence(env, state, j07a);
 }
 
 export async function runCheck(env: CheckEnv): Promise<number> {
@@ -306,6 +425,7 @@ export async function runCheck(env: CheckEnv): Promise<number> {
         io,
       );
       io.err(cleanupOnlyHint('src/hubgit/verify/m12-3-check.ts'));
+      stoppedJ07(env, state);
       return 1;
     }
   } else if (state === null || state.stages['2-9']?.status !== '完了' || state.workNo === null) {
@@ -318,6 +438,7 @@ export async function runCheck(env: CheckEnv): Promise<number> {
       io,
     );
     io.err(cleanupOnlyHint('src/hubgit/verify/m12-3-check.ts'));
+    stoppedJ07(env, state);
     return 1;
   }
   if (state === null || state.workNo === null) return 1;
@@ -340,6 +461,7 @@ export async function runCheck(env: CheckEnv): Promise<number> {
   } finally {
     db.close();
   }
+  const j07a = judgeJ07a(env, state, true);
   const typed = await io.askYesNo(
     '統括へ最初の指示文を貼った後、統括のセッションに何か打ち込みましたか（道具の許可の操作は除く）',
   );
@@ -351,13 +473,16 @@ export async function runCheck(env: CheckEnv): Promise<number> {
     summary: `監督の申告：打ち込み${noTyping ? 'なし' : 'あり'}。${a?.summary ?? ''}`,
   };
   const ordered: Record<string, ItemRecord> = {};
-  for (const id of ['J-01', 'J-02', 'J-03', 'J-04', 'J-05', 'J-06']) {
+  if (j07a !== null) items['J-07'] = j07Item(j07a);
+  for (const id of ['J-01', 'J-02', 'J-03', 'J-04', 'J-05', 'J-06', 'J-07']) {
     const it = items[id];
     if (it !== undefined) ordered[id] = it;
   }
   for (const [id, it] of Object.entries(ordered)) {
     io.out(`${id}\t${it.status}\t${it.summary}`);
   }
+  if (j07a !== null) for (const l of j07a.lines) io.out(l);
+  else io.out('J-07\t未検証\t台帳を読めなかったので、最初の呼出しを判定していません');
 
   io.out(`== ${stageLabel('3-2')}`);
   const d1 = decideD1(ordered);
@@ -366,6 +491,7 @@ export async function runCheck(env: CheckEnv): Promise<number> {
   state.items = { ...state.items, ...ordered };
   state.finished = true;
   writeState(FILES.state, state);
+  keepEvidence(env, state, j07a);
 
   io.out(`== ${stageLabel('3-3')}`);
   showCleanup(layout, state, io);
@@ -375,7 +501,12 @@ export async function runCheck(env: CheckEnv): Promise<number> {
 const isEntrypoint = process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1];
 if (isEntrypoint) {
   try {
-    process.exitCode = await runCheck({ layout: m12Layout(), argv: process.argv.slice(2), io: consoleIo() });
+    process.exitCode = await runCheck({
+      layout: m12Layout(),
+      argv: process.argv.slice(2),
+      io: consoleIo(),
+      evidenceHome: os.homedir(),
+    });
   } catch (err) {
     process.stderr.write(`${formatOutput(err instanceof Error ? err.message : '3本目の実行に失敗しました')}\n`);
     process.exitCode = 2;
