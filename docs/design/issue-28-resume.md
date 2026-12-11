@@ -10,6 +10,7 @@
 | 0.4 | 2026-12-11 | 監督の伝達（2026-12-11）により、実機の検収の編成を Copilot 経由の Gemini（`GeminiAPI/gemini-4-neon`、提供元 google。監督の決定）に替えた（3.4、0.2） |
 | 0.5 | 2026-12-11 | 確認スクリプトを、Issue #30 で監督が承認した形（軽い点検と片付け、sudo の行の空行区切り、試験用の固定の合言葉、控えの名前の統一と sha256、`--reset` の前のハブの停止の確かめ、共通の部品）に揃えた（3.4、3.4.1、3.4.2、B-23、0.2） |
 | 0.6 | 2026-12-11 | 承認待ちの変更の案を末尾に足した（監督の承認待ち。本文は書き換えていない）。あわせて、Issue #30 で確定した控えの名前 `.bak-verify` を 3.4.1 に入れた |
+| 0.7 | 2026-12-11 | Issue #30（PR #31、`2618212`）の共通の部品の名前を、写しで確かめて 3.4・3.4.1・3.4.2・B-23 に入れた。`m28Layout` と `M28State` の包みを決めた |
 
 ---
 
@@ -392,6 +393,8 @@ Issue #17 と製造の時期が重なりうるため、変えるファイルを�
 
 ### 3.4 実機の確認スクリプト（`src/hubgit/verify/`）
 
+製造の前提：第2段（確認スクリプト）の製造は、Issue #30 の PR #31（枝 `fix/issue-30-m12-verify`、`2618212`）が `main` に入り、`origin/main` をこの枝へ取り込んだ後に始める（3.4.2 の部品がそれまで無いため）。
+
 | 本 | ファイル | 段 |
 |---|---|---|
 | 共通 | `m28-common.ts`（新規） | m28 が独自に持つものだけを置く（3.4.2）。ほかは Issue #30 が作る共通の部品を使う（3.4.2） |
@@ -425,23 +428,34 @@ Issue #17 と製造の時期が重なりうるため、変えるファイルを�
 | 通しの前の点検（段1-5、段2-1 のハブの起動の直前） | 共有の `clones`・`launches`・`checks` の直下（`clones` は深さ2まで）の名前の一覧を、監督が流す1行で取る：`sudo find /opt/noraneko-work/clones /opt/noraneko-work/launches /opt/noraneko-work/checks -mindepth 1 -maxdepth 2 -print > /opt/noraneko-hub-m28/work-listing.txt`。Enter の後に読み、ファイルが無い・Enter を待ち始めた時より古い・読めないときは止まって同じ1行を示す。**残りが1つでもあれば**止まり、残りの名前（作業の根からの相対）を表示し、中身を見る行（`sudo ls -la <場所>`）と、**全部を消す行**（`sudo find /opt/noraneko-work/clones /opt/noraneko-work/launches /opt/noraneko-work/checks -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +`）を示す。監督が見て、消して、流し直す。版0.3 の「見込みの番号の範囲との重なりの判定」と `findSharedOverlaps` はやめる |
 | 通しの後の片付け（段3-3） | 一覧を取る1行を示して読み、残りの名前を表示してから、「普段のハブで動かしているチケットがあれば、消さないでください」と1行出し、全部を消す行（上と同じ）を示す。続けて、起動係の設定を戻す行（sha256 が合うときだけ。`sudo mv -f <控え> <設定>`）、試験用の写し・試験用のリポジトリ・ハブの領域を消す行を示す。番号や時刻で「今回作った物」を見分ける仕組みは作らない（監督の言葉1「今のところ実運用では使っていないので、特に問題にはならないと思います。確認の上消してしまうのはどうでしょうか？」）。sudo の行は表示だけ |
 | `--reset` の前 | 試験用のハブが止まっていることを確かめる：ポート 47110・47111 の両方で `127.0.0.1` への接続が「拒否された」で終わり、台帳の `ledger.db-wal` が無いか、5秒の間に大きさも時刻も変わらない。確かめられなければ何も消さず、終了コード1で「試験用のハブが動いているかもしれません。2本目の端末を Ctrl-C で止めてから、流し直す」と示す（#30 の 2.1.6 と同じ。プロセスを探して止めることはしない） |
-| 順 | m12（#16）の片付けが終わってから m28 を流す（両方とも同じ番号から始まるので、片付けの前に流すと m28 の点検で止まる。#30 の6章の11） |
+| 順と、続けて流すとき | m12（#16）の片付けが終わってから m28 を流す（両方とも同じ番号から始まるので、片付けの前に流すと m28 の点検で止まる。#30 の6章の11）。控えの名前 `.bak-verify` は #16 と #28 で共通なので、**先の試行の片付けで控えを設定へ戻して（`backupRestoreLine` の行を流して）から**次を流す。戻さずに m28 の1本目を流すと、共通の部品 `planConfigBackup` が、控えはあるが m28 の結果ファイルに `config_before_sha256` が無いので `{ action: 'stop', reason: '控えがありますが、結果ファイルに設定の照合の値（書換え前）がありません' }` を返し、段1-2 で止まる（控えを取る行も、設定を書き換える行も出さない。写しの `m12-common.ts` 560〜578行）。古い控え `.bak-m12` があれば、`old-backup` を返し、それを戻す1行（`oldBackupRestoreLine`）だけを示して止まる |
 
 #### 3.4.2 Issue #30 の共通の部品と、m28 が独自に持つもの
 
-`m28-*` は、Issue #30 が作る共通の部品を使う。部品のファイル名・関数名は、#30 の製造の後に首席統括担当から知らされ、製造の依頼文で指定する。#30 の設計書がいま名前を決めているものは次のとおり（#30 の設計書の写しによる。名前が変われば知らせに従う）。
+`m28-*` は、Issue #30（PR #31、`2618212`）が作った共通の部品を使う。名前・引数・戻りの型は、`2618212` の写しで確かめた（行番号は写しの `src/hubgit/verify/m12-common.ts` のもの。ほかのファイルは名前を付けた）。`m12-common.ts`・`m12-*.ts` は変えない（変えなくて済むことを確かめた）。
 
-| #30 の部品（#30 の設計書の名前） | m28 での使い方 |
-|---|---|
-| 配置を根から作る形（`m12Layout(root)` に当たるもの） | m28 も同じ形の配置（根から作る）にし、試験は写しの領域で流す |
-| sudo の行の表示（空行区切り） | そのまま使う |
-| 名前の一覧の読み取り、残りの点検、片付けの行（`cleanupLines` を作り直したもの） | そのまま使う。場所の値は m28 の配置から渡す |
-| ハブの停止の確かめ（ポートと台帳の WAL） | ポートを 47110・47111 にして使う |
-| 設定の控えの行と sha256 の確かめ（控えの名前 `.bak-verify` と、古い `.bak-m12` の守りを含む） | そのまま使う |
-| 試験用の合言葉の書込み | そのまま使う |
-| 汎用の関数（`askEnter`、`askYesNo`、`emit`、`tally`、`sleep`、`runCommand`、`queryAll` など、`m12-common.ts` で m12 の定数・型に縛られないもの） | そのまま使う |
+**配置の包み（m28 の要）**：部品の多くは `M12Layout`（`m12Layout` の戻りの型。`{ M12, FILES, resetFiles }`。27〜77行）を引数に取り、その `M12.hubHome`・`M12.testRepo`・`M12.testMirror`・`M12.mcpPort`・`M12.uiPort`・`FILES.*` だけを読む。`m12Layout(root, ports)` はポートだけを変えられ、ハブの領域・試験用のリポジトリ・本線の写し・結果ファイルの名前は `m12` で固定である。そこで `m28-common.ts` に `m28Layout(root = '', ports = { mcpPort: 47110, uiPort: 47111 }): M12Layout` を置き、`m12Layout(root, ports)` の戻りを基に、次の項目だけを m28 の値で上書きした同じ形の値を返す（型は `M12Layout` のまま通る。各項目が `string`・`number` で、`as const` で縛られていないことを写しで確かめた）：`M12.testRepo`（`<root>/opt/noraneko-test-repo-m28`）、`M12.testMirror`（`<root>/opt/noraneko-work/mirrors/noraneko-test-repo-m28.git`）、`M12.hubHome`（`<root>/opt/noraneko-hub-m28`）、`M12.projectName`（`m28-demo`）、`FILES` の全項目（m28 のハブの領域の下。結果ファイルは `verify-m28-state.json`）、`resetFiles`（同じ並びを m28 の `FILES` で作り直す）。控えの名前（`launcherBackup`・`launcherOldBackup`）、起動係の場所、作業の根、検収のモデル（`copilotModel` は写しで既に `GeminiAPI/gemini-4-neon`。18行）は基のまま使う。`M28.copilotModel` は、この `M12.copilotModel` を指す別名とし、値を二重に書かない（版0.4 の「定数1か所」は、#30 の定数1か所に寄せる形に読み替える）。
 
-m28 が独自に持つもの（`m28-common.ts` と各本）：定数（領域 `/opt/noraneko-hub-m28`・`/opt/noraneko-test-repo-m28`・本線の写し、ポート 47110・47111、検収のモデル `M28.copilotModel`）、段の一覧と名前、結果ファイルの型、題材と指示文、J-01〜J-09 の判定、m28 だけの段（段2-6〜2-8 の一時停止・プロセスの消滅の確かめ・再開、段2-10〜2-11 の取消し）。
+**状態の型の包み**：控えの部品（`planConfigBackup`・`confirmBackupAfterSudo`・`backupRestorable`）は `M12State`（117〜131行）を取る。m28 の結果ファイルの型を `M28State = M12State & { workNoB: string \| null; processObservations: …; }` とし、`M12State.workNo` をチケットA の作業番号に使う。`newState`・`readState`・`writeState`・`decideStart`・`recordStage`・`describeProgress` は、段の一覧 `STAGE_ORDER`・`STAGE_NAMES`（170〜210行）が m12 の段なので、m28 の段で同じ形のものを `m28-common.ts` に作る（`config_before_sha256`・`config_after_sha256` を `--reset` でも引き継ぐ点は写しと同じにする）。
+
+| 部品（場所） | 引数・戻り（写しで確かめた） | m28 での扱い |
+|---|---|---|
+| `m12Layout(root, ports)`（27行）、型 `M12Layout`（77行） | `{ M12, FILES, resetFiles }` | 包みが要る。上の `m28Layout` |
+| `showSudoBlock(io, items)`（457行） | `io: M12Io`、`items: string[]`。`sudo ` で始まる行の後に空行を1行出す | そのまま使う |
+| `WORK_AREA_NOTE`（465行）、`workAreaViewLine(layout)`（472行）、`workAreaEraseLine(layout)`（476行） | 作業の根の `clones`・`launches`・`checks` を `find -mindepth 1 -maxdepth 1` で見る・消す行 | そのまま使う（`m28Layout` を渡す。作業の根は共通） |
+| `cleanupItems(layout, restorable)`（`m12-3-check.ts` 190行） | 見る行、注意の1行、消す行、戻す行（`restorable` のときだけ）、本線の写しを消す行、試験用のリポジトリとハブの領域を消す行 | そのまま使う（`m28Layout` を渡すと m28 の場所になる）。`m12-3-check.ts` の入口は `isEntrypoint` で守られているので、import しても走らない |
+| `probePort(port)`（483行）、`checkHubStopped(layout, options)`（506行）、`HUB_RUNNING_NOTE`・`HUB_RUNNING_NEXT` | ポートは `layout.M12.mcpPort`・`uiPort`、台帳は `layout.FILES.ledger` | そのまま使う（`m28Layout` で 47110・47111 と m28 の台帳になる） |
+| `sha256OfFile`（529行）、`backupTakeLine`・`oldBackupRestoreLine`・`backupRestoreLine`（538〜551行）、`planConfigBackup(layout, state)`（560行。戻りは `old-backup`／`take`／`keep`／`stop`）、`confirmBackupAfterSudo(layout, state)`（581行）、`backupRestorable(layout, state)`（596行） | 控えの名前は `.bak-verify`（14行）、古い控えは `.bak-m12`（16行） | そのまま使う。`state` には `M28State`（`M12State` を含む）を渡す |
+| `testPassphrase(now)`（610行）、`writeTestPassphrase(layout, now)`（616行）、`readTestPassphrase(layout)`（622行） | `layout.FILES.passphrase` に 0600 で書く・読む | そのまま使う |
+| `hubHomeChmodLine(layout)`（`m12-1-prepare.ts` 43行） | `sudo chmod 0700 <hubHome>` | そのまま使う |
+| `sudoLines(layout, withBackup)`（`m12-1-prepare.ts` 49行） | 領域の作成・持ち主・0700・控え・設定の書換え（`copilotModel`・`testMirror`・`testRepo` を layout から取る）・受注者のホームの控え | そのまま使う（`m28Layout` を渡すと、m28 の領域・本線の写しで、足すモデルは `GeminiAPI/gemini-4-neon` になる）。入口は `isEntrypoint` で守られている |
+| `m12ModelTable()`（85行） | 引数なし。`{codex, default, openai}`・`{copilot, COPILOT_MODEL, google}` | そのまま使う（m28 の編成と同じ2行） |
+| 汎用（`M12Io`・`consoleIo`・`emit`・`emitErr`・`formatOutput`・`StopError`・`reportStop(err, io)`・`askEnter`・`askYesNo`・`sleep`・`waitUntil`・`runCommand`・`queryAll`・`queryOne`・`tally`・`tallyLine`・`parseM12Args`） | m12 の定数・型に縛られない | そのまま使う |
+| `openLedgerReadOnly(dbPath)`（415行） | 既定が m12 の台帳 | 引数に `m28Layout().FILES.ledger` を渡して使う |
+| `buildOrchestratorInstructions(M12)`（428行）、`orchestratorLaunchLine(layout)`（448行） | m12 の題材と指示文 | 使えない（題材と試験の文が違う）。m28 の版を `m28-common.ts` に作る。統括を起動する1行は `orchestratorLaunchLine(m28Layout())` で m28 の場所になるので、そのまま使ってよい |
+| `newState`・`readState`・`writeState`・`decideStart`・`recordStage`・`describeProgress`・`STAGE_ORDER`・`STAGE_NAMES`・`STAGE_LIMIT_MIN` | m12 の段の一覧と `M12State` に縛られる | 使えない。m28 の版を作る（上の「状態の型の包み」） |
+
+m28 が独自に持つもの（`m28-common.ts` と各本）：`m28Layout`、`M28State` と状態の読み書き・段の一覧・段の上限、題材と指示文（3.4 の題材の節）、J-01〜J-09 の判定、m28 だけの段（段2-6〜2-8 の一時停止・プロセスの消滅の確かめ・再開、段2-10〜2-11 の取消し）。
 
 #30 の部品でまかなえず m28 で足すもの：プロセスが消えたことの確かめ（`ps -A -o pgid=` を読む。下）と、判子を押す時間を稼ぐための2秒ごとの起動記録の見張り（3.4 の題材の節）。
 
@@ -520,7 +534,7 @@ Aは、ファイルが4つで、テストを書いて流してから納品する
 | B-20 | 2.7.2 | 再起動の前の、一時停止でない（製造中の）チケット：再開の判子 → `existing_ticket_frozen`、一時停止の判子 → `existing_ticket_frozen`、取消しの判子 → `accepted`（状態 `cancelled`） |
 | B-21 | 2.7.3 | ①製造の起動中に一時停止の判子 → 代役の `killProcessGroup` が `remaining > 0`（起動記録は `ended_at` が NULL、`revoke_reason = 'killed'`）→ 同じ台帳でハブを起動し直す：`operation_log` に `operation = 'boot_close_launch'`・`target = 'launch:<その起動の id>'` の行が1行でき、再開の判子が `end_unconfirmed_before_restart` で拒否。もう一度ハブを起動し直し、**新しい冪等キー**で再開の判子：同じく拒否（操作記録は増えない）。取消しの判子は `accepted` で、通知の要約に「ハブからは止められません」を含む。②判子を経ずに、未失効・未終了の起動記録を持つ一時停止中（`cli_failure`）のチケットの台帳を作ってハブを起動し直す：①と同じく操作記録ができ、再開が `end_unconfirmed_before_restart` で拒否。③前の版のハブが閉じた形（起動記録が `revoke_reason = 'hub_restart'`・`end_reason = 'killed'`・`ended_at = revoked_at`、操作記録なし）の行を持つ一時停止中のチケットの台帳：再開が `end_unconfirmed_before_restart` で拒否。④終了が記録済みで未失効だった起動記録だけを持つ一時停止中のチケット：操作記録はできず、再開は `accepted`。⑤No.22 と同じ時刻に始まった起動に `boot_close_launch` の操作記録がある台帳：再開が `end_unconfirmed_before_restart` で拒否 |
 | B-22 | 2.9 | 判子の画面の HTTP：4本の API が、Cookie なしで 401、Cookie ありで判子のサービスへ渡り、拒否の区分に応じた状態コードを返す。`GET /api/tickets/:work_no` の応答に `pause` と `frozen` がある |
-| B-23 | 3.4 | 確認スクリプト（`m28-*`）が型検査と lint を通る。実機なしで、写しの領域（試験が作る一時フォルダーの下の配置。`/opt` の実物には触れない）で各本を流して確かめる（#30 の 4.1 と同じ「行の流し方」：表示された各行から先頭の `sudo ` を外して `/bin/sh -c` で流す）：①結果ファイルの読み書きと、前の流しが終わっていないときの停止（終了コード1）と `--reset`、②集計、③出力に試験用の領域の外の絶対パス（実行時のホームディレクトリの値を含む）が出ない（決め方は m12 の試験 A-24③ と同じ：出力に現れる絶対パスが `/opt/noraneko-` で始まるものと `/bin/zsh` だけ）、④ソースに `sudo` を最初の引数にする `spawn`・`exec` 系の呼出しがない、⑤`m28-common.ts` の領域・本線の写し・ポートの値が、m12 の配置のどの値とも等しくない、⑥1本目の sudo の行に、ハブの領域を `0700` にする行があり、ハブの領域を 0755 にしておいて段1-2 の点検を流すと止まる、⑦1本目・2本目・3本目の出力で、`sudo` で始まる行どうしの間に空行がちょうど1行あり、行頭に空白がなく、どの行も `sudo` は1回だけ、⑧控えを取る行を2回流しても控えの中身が変わらず、控えの sha256 が記録と違うときは1本目が段1-2 で止まり、控えを取る行も書き換える行も出さない、⑨段1-3 の後、`passphrase` が 0600 で、中身が `noraneko`＋流した日の月日4桁＋改行。結果ファイル・ハブの設定・指示文・試験の出力にその値が出ない、⑩一覧に `launches/1` 等の残りがあるとき、段1-5 と段2-1 がどちらも止まってその名前と全部を消す行を出し、2本目はハブを起動しない。残りが無ければ止まらない、⑪段3-3 の出力で、全部を消す行より前に「普段のハブで動かしているチケットがあれば、消さないでください」の行がある、⑫ポート 47110 又は 47111 を待ち受けておくと、1本目・2本目の `--reset` は何も消さず終了コード1。#30 の共通の部品そのものの試験は #30 の側で行い、ここでは重ねない |
+| B-23 | 3.4 | 確認スクリプト（`m28-*`）が型検査と lint を通る。#30 の共通の部品そのものの動き（`verify-m12.test.ts` が確かめる分）は重ねず、m28 が独自に持つ分と、部品への渡し方を確かめる。写しの領域（試験が作る一時フォルダーの根を `m28Layout(<根>)` に渡す。`/opt` の実物には触れない）で：①結果ファイル（`M28State`）の読み書きと、前の流しが終わっていないときの停止（終了コード1）と `--reset`（`config_before_sha256`・`config_after_sha256` が引き継がれる）、②集計、③出力に試験用の領域の外の絶対パス（実行時のホームディレクトリの値を含む）が出ない（m12 の A-24③ と同じ決め方：出力に現れる絶対パスが `/opt/noraneko-` で始まるものと `/bin/zsh` だけ）、④ソースに `sudo` を最初の引数にする `spawn`・`exec` 系の呼出しがない、⑤`m28Layout()` の `M12.hubHome`・`testRepo`・`testMirror`・`mcpPort`・`uiPort`・`FILES.state` が、`m12Layout()` の同じ項目のどれとも等しくなく、`launcherBackup`・`workRoot`・`copilotModel` は等しい、⑥`sudoLines(m28Layout(<根>))` の行に m28 のハブの領域を `0700` にする行（`hubHomeChmodLine`）と、`.bak-verify` の控えを取る行と、`GeminiAPI/gemini-4-neon` を足す行があり、`m12` を含む場所が出ない、⑦1本目・2本目・3本目の出力で、`sudo` で始まる行どうしの間に空行がちょうど1行ある（`showSudoBlock` を通している）、⑧控えがあり m28 の結果ファイルに `config_before_sha256` が無いとき（m12 の試行の控えが残っている場合に当たる）、1本目が段1-2 で止まり、控えを取る行も設定を書き換える行も出さない。`.bak-m12` があるときは、それを戻す1行だけを出して止まる、⑨段1-3 の後、m28 のハブの領域の `passphrase` が `testPassphrase(流した日)` と同じで、2本目の段2-1 の出力にその値が1回だけ出て、結果ファイル・ハブの設定・指示文には出ない、⑩一覧に残りがあるとき、段1-5 と段2-1 がどちらも止まって `workAreaViewLine`・`workAreaEraseLine` の行を出し、2本目はハブを起動しない。残りが無ければ止まらない、⑪段3-3 の出力が `cleanupItems(m28Layout(<根>), restorable)` の並びと同じ（`WORK_AREA_NOTE` が消す行より前）、⑫ポート 47110 又は 47111 を待ち受けておくと、1本目・2本目の `--reset` は何も消さず終了コード1 |
 | B-24 | 全体 | 既存のテストがすべて通る（`npm run check` の終了コード0に含む） |
 
 ### 4.2 実機（監督の操作）
