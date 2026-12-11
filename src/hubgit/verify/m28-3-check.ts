@@ -11,6 +11,7 @@ import {
   formatOutput,
   HUB_RUNNING_NEXT,
   HUB_RUNNING_NOTE,
+  HUB_STOP_UNCONFIRMED_NOTE,
   hubStopUnconfirmedNext,
   type ItemRecord,
   type M12Io,

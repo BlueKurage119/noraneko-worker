@@ -11,6 +11,7 @@ import {
   formatOutput,
   HUB_RUNNING_NEXT,
   HUB_RUNNING_NOTE,
+  HUB_STOP_UNCONFIRMED_NOTE,
   hubStopUnconfirmedNext,
   type ItemRecord,
   type M12Io,
@@ -277,7 +278,12 @@ export async function runCheck(env: CheckEnv): Promise<number> {
   const state: M12State | null = readState(FILES.state);
   io.out('のらねこ建設 M1-2 の確認　3本目：確認と片付け');
   let acceptedLine: string | null = null;
-  if (state !== null && state.workNo !== null && state.stages['2-9']?.status === '止まった') {
+  if (
+    state !== null &&
+    state.workNo !== null &&
+    state.stages['2-9']?.status === '止まった' &&
+    state.stages['2-9'].note === HUB_STOP_UNCONFIRMED_NOTE
+  ) {
     // 2本目の最後の段が「ハブの停止を確かめられませんでした」で止まっていたときだけ、条件がそろえば判定へ進む
     const ticket = ticketStateOf(FILES.ledger, state.workNo);
     const decision = await decideUnconfirmedStop({
