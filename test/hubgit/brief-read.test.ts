@@ -125,6 +125,19 @@ describe('Issue 40：J-08 は依頼票を付ける対象でない行を数えな
   });
 });
 
+describe('Issue 40：作業の起動の claim_contract は印が無くても数える', () => {
+  it('claim_contract が accepted で detail=null なら、載せそこね・不合格', () => {
+    const logs: LogSeed[] = [
+      { launch: 1, operation: 'claim_contract', result: 'accepted', detail: null },
+      { launch: 2, operation: 'claim_contract', result: 'accepted', detail: ATTACHED },
+      { launch: 3, operation: 'get_board', result: 'unchanged', detail: ATTACHED },
+    ];
+    const j = judgeBriefRead(ledger(LAUNCHES, logs), ['claude', 'codex']);
+    assert.equal(j.launches[0]?.result, '載せそこね');
+    assert.equal(j.status, '不合格');
+  });
+});
+
 describe('Issue 40 AC-6：J-08x と集計', () => {
   it('J-08x は、4つの CLI の J-08 がすべて載せた場合を含め、どの入力でも未検証を返す', () => {
     const four: LaunchSeed[] = BRIEF_CLIS.map((cli, i) => ({ id: i + 1, cli, purpose: 'work' }));

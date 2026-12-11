@@ -72,16 +72,12 @@ export function judgeBriefRead(db: DatabaseSync, assignedClis: readonly string[]
   const judged: BriefLaunchJudgement[] = launches.map((l) => {
     const operation = l.purpose === 'answer' ? 'get_board' : 'claim_contract';
     // 失効した識別子の記録済みの返し直し（4.4 の⑤）は、載せそこねに数えない
-    // 数えるのは、依頼票を付ける対象だった呼出し（detail に brief_attached 又は brief_omitted を持つ行）だけ。
-    // 回答の起動の get_board の scope=my_queue など、対象でない行（印も無い行）は数えない
+    // 作業の起動の claim_contract は、失効の返し直しを除く受理の行をすべて数える（印が無ければ載せそこね）。
+    // 回答の起動の get_board は scope=my_queue など対象でない行があるので、印（brief_attached 又は brief_omitted）を持つ行だけを数える
     const mine = rows.filter((r) => {
       const d = parseDetail(r.detail);
-      return (
-        r.caller_ref === String(l.id) &&
-        r.operation === operation &&
-        d.revoked_lookup !== true &&
-        (d.brief_attached !== undefined || d.brief_omitted !== undefined)
-      );
+      if (r.caller_ref !== String(l.id) || r.operation !== operation || d.revoked_lookup === true) return false;
+      return operation === 'claim_contract' || d.brief_attached !== undefined || d.brief_omitted !== undefined;
     });
     const attached = mine.some((r) => {
       const n = parseDetail(r.detail).brief_attached;
