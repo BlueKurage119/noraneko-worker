@@ -7,9 +7,11 @@ import {
   checkHubStopped,
   cleanupOnlyHint,
   consoleIo,
+  decideUnconfirmedStop,
   formatOutput,
   HUB_RUNNING_NEXT,
   HUB_RUNNING_NOTE,
+  hubStopUnconfirmedNext,
   type ItemRecord,
   type M12Io,
   type M12Layout,
@@ -28,6 +30,7 @@ import {
   stopOptions,
   tally,
   tallyLine,
+  ticketStateOf,
   WORK_AREA_NOTE,
   workAreaEraseLine,
   workAreaViewLine,
@@ -273,7 +276,33 @@ export async function runCheck(env: CheckEnv): Promise<number> {
   if (cleanupOnly) return runCleanupOnly(env);
   const state: M12State | null = readState(FILES.state);
   io.out('のらねこ建設 M1-2 の確認　3本目：確認と片付け');
-  if (state === null || state.stages['2-9']?.status !== '完了' || state.workNo === null) {
+  let acceptedLine: string | null = null;
+  if (state !== null && state.workNo !== null && state.stages['2-9']?.status === '止まった') {
+    // 2本目の最後の段が「ハブの停止を確かめられませんでした」で止まっていたときだけ、条件がそろえば判定へ進む
+    const ticket = ticketStateOf(FILES.ledger, state.workNo);
+    const decision = await decideUnconfirmedStop({
+      layout,
+      stage: state.stages['2-9'],
+      lastStage: '2-9',
+      tickets: [['チケット', ticket, 'done']],
+      ...(env.walWaitMs !== undefined ? { walWaitMs: env.walWaitMs } : {}),
+      ...(env.probe !== undefined ? { probe: env.probe } : {}),
+    });
+    if (decision.proceed) {
+      acceptedLine = decision.line;
+    } else {
+      reportStop(
+        new StopError(
+          '2-9',
+          `2本目が最後まで進んでいません（${decision.reason}）`,
+          hubStopUnconfirmedNext('2-9', 'node src/hubgit/verify/m12-3-check.ts'),
+        ),
+        io,
+      );
+      io.err(cleanupOnlyHint('src/hubgit/verify/m12-3-check.ts'));
+      return 1;
+    }
+  } else if (state === null || state.stages['2-9']?.status !== '完了' || state.workNo === null) {
     reportStop(
       new StopError(
         '2-9',
@@ -284,6 +313,13 @@ export async function runCheck(env: CheckEnv): Promise<number> {
     );
     io.err(cleanupOnlyHint('src/hubgit/verify/m12-3-check.ts'));
     return 1;
+  }
+  if (state === null || state.workNo === null) return 1;
+  if (acceptedLine !== null) {
+    io.out(acceptedLine);
+    const st = state.stages['2-9'];
+    if (st !== undefined) st.acceptedByCheck = acceptedLine;
+    writeState(FILES.state, state);
   }
   if (!existsSync(FILES.ledger)) {
     reportStop(new StopError('3-1', '台帳がありません', '1本目から --reset でやり直す'), io);

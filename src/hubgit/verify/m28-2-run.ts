@@ -7,6 +7,7 @@ import {
   formatOutput,
   HUB_RUNNING_NEXT,
   HUB_RUNNING_NOTE,
+  hubStopUnconfirmedNext,
   type M12Io,
   type M12Layout,
   openLedgerReadOnly,
@@ -18,7 +19,9 @@ import {
   readTestPassphrase,
   removeResetArtifacts,
   StopError,
+  type StopHubOptions,
   sleep,
+  stopHubChild,
   stopOptions,
   testPassphrase,
 } from './m12-common.ts';
@@ -89,7 +92,7 @@ async function waitPort(port: number, limitMs: number, want: boolean): Promise<b
 }
 
 // 既定のハブの起動：子プロセスとして起動し、停止は SIGTERM とポートの解放で確かめる
-function spawnHub(layout: M12Layout): HubHandle {
+function spawnHub(layout: M12Layout, stopOpts: StopHubOptions = {}): HubHandle {
   const { M12, FILES } = layout;
   const logFd = openSync(FILES.hubLog, 'a', 0o600);
   const hubEnv: NodeJS.ProcessEnv = { NORANEKO_HOME_DIR: M12.hubHome };
@@ -103,22 +106,7 @@ function spawnHub(layout: M12Layout): HubHandle {
   });
   closeSync(logFd);
   return {
-    stop: async () => {
-      if (child.exitCode !== null) {
-        return await waitPort(M12.mcpPort, 1000, false);
-      }
-      child.kill('SIGTERM');
-      const exited = await new Promise<boolean>((resolve) => {
-        const t = setTimeout(() => resolve(false), 30000);
-        child.once('exit', () => {
-          clearTimeout(t);
-          resolve(true);
-        });
-      });
-      const mcpFree = await waitPort(M12.mcpPort, 5000, false);
-      const uiFree = await waitPort(M12.uiPort, 5000, false);
-      return exited && mcpFree && uiFree;
-    },
+    stop: async () => await stopHubChild(child, layout, stopOpts),
   };
 }
 
@@ -794,7 +782,7 @@ export async function runRun(env: RunEnv): Promise<number> {
       throw new StopError(
         '2-11',
         'ハブの停止を確かめられませんでした',
-        'ハブのプロセスと待受けを確かめてから、3本目を流す',
+        hubStopUnconfirmedNext('2-11', 'node src/hubgit/verify/m28-3-check.ts'),
       );
     }
     finish('2-11');

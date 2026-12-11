@@ -270,6 +270,9 @@ export interface StageRecord {
   status: '完了' | '止まった';
   at: string;
   note?: string;
+  // 2本目の最後の段が「ハブの停止を確かめられませんでした」で止まったが、3本目が条件を確かめて判定へ進んだときの記録。
+  // 古い結果ファイルにはない（読み書きの互換のため、任意の項目）
+  acceptedByCheck?: string;
 }
 
 export interface ItemRecord {
@@ -798,6 +801,134 @@ export async function checkHubStopped(
     }
   }
   return { ok: true };
+}
+
+// ---- 2本目の、ハブの停止の確かめ（Issue 16 の実機の通しで、停止が遅れて「確かめられません」になった直し） ----
+
+export const HUB_STOP_UNCONFIRMED_NOTE = 'ハブの停止を確かめられませんでした';
+// 停止の確かめの上限（ミリ秒）。ハブは、つながったままの接続を閉じるのを待つので、遅れて終わることがある
+export const HUB_STOP_LIMIT_MS = 60000;
+
+// 子プロセスの代役にできる形（試験が差し替える）
+export interface HubChildLike {
+  readonly pid?: number | undefined;
+  readonly exitCode: number | null;
+  kill(signal: NodeJS.Signals): boolean;
+  once(event: 'exit', listener: () => void): unknown;
+}
+
+export interface StopHubOptions {
+  limitMs?: number;
+  pollMs?: number;
+  walWaitMs?: number;
+  probe?: (port: number) => Promise<PortProbe>;
+  // プロセスが生きているか（既定は process.kill(pid, 0)。ESRCH なら生きていない）
+  isAlive?: (pid: number) => boolean;
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+// SIGTERM を送り、上限の間くり返し確かめる。次のどちらかで「止まった」：
+// (a) exit が来て、ポート2つが空いている。(b) 子のプロセスがもう生きていない、かつ checkHubStopped が ok。
+// どちらも成り立たなければ false
+export async function stopHubChild(
+  child: HubChildLike | null,
+  layout: M12Layout,
+  options: StopHubOptions = {},
+): Promise<boolean> {
+  const probe = options.probe ?? probePort;
+  const portsFree = async (): Promise<boolean> => {
+    for (const port of [layout.M12.mcpPort, layout.M12.uiPort]) {
+      if ((await probe(port)) !== 'refused') return false;
+    }
+    return true;
+  };
+  const limitMs = options.limitMs ?? HUB_STOP_LIMIT_MS;
+  const pollMs = options.pollMs ?? 300;
+  const alive = options.isAlive ?? processAlive;
+  let exited = child === null || child.exitCode !== null;
+  if (child !== null && !exited) {
+    child.once('exit', () => {
+      exited = true;
+    });
+    child.kill('SIGTERM');
+  }
+  const deadline = Date.now() + limitMs;
+  for (;;) {
+    if (exited) {
+      if (await portsFree()) return true;
+    } else if (child?.pid !== undefined && !alive(child.pid)) {
+      const r = await checkHubStopped(layout, {
+        ...(options.walWaitMs !== undefined ? { walWaitMs: options.walWaitMs } : {}),
+        probe,
+      });
+      if (r.ok) return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await sleep(pollMs);
+  }
+}
+
+// 2本目の停止の確かめが通らなかったときの案内（m12・m28 で同じ文）。3本目が判定へ進める場合と、進めない場合を分けて示す
+export function hubStopUnconfirmedNext(lastStage: string, scriptName: string): string {
+  return (
+    `ハブのプロセスとポート2つの待受けを確かめる。止まっていて、台帳のチケットが完了している（段${lastStage}までの記録がそろっている）なら、` +
+    `${scriptName} を流すと、3本目が自分で停止を確かめ、条件がそろえば判定へ進む（その扱いは結果ファイルに残る）。` +
+    `ハブがまだ動いている、又は3本目が進めなかったときは、2本目の端末を Ctrl-C で止め、1本目を --reset 付きで流して、1本目からやり直す`
+  );
+}
+
+// 台帳のチケットの状態（読取り専用。台帳がない・読めない・チケットがないときは undefined）
+export function ticketStateOf(ledgerPath: string, workNo: string): string | undefined {
+  if (!existsSync(ledgerPath)) return undefined;
+  let db: DatabaseSync | null = null;
+  try {
+    db = openLedgerReadOnly(ledgerPath);
+    return queryOne<{ state: string }>(db, 'SELECT state FROM tickets WHERE work_no = ?', workNo)?.state;
+  } catch {
+    return undefined;
+  } finally {
+    db?.close();
+  }
+}
+
+export type UnconfirmedStopDecision = { proceed: true; line: string } | { proceed: false; reason: string };
+
+// 3本目が、2本目の最後の段の「停止を確かめられませんでした」を引き受けて判定へ進んでよいかを決める。
+// 進める条件：その段が「止まった」で、注記が HUB_STOP_UNCONFIRMED_NOTE、extraProblems が空、
+// 台帳の状態が expect の組と一致し、3本目が自分で checkHubStopped を流して ok
+export async function decideUnconfirmedStop(params: {
+  layout: M12Layout;
+  stage: StageRecord | undefined;
+  lastStage: string;
+  // 台帳の状態の組：[見出し、いまの状態、あるべき状態]
+  tickets: ReadonlyArray<readonly [string, string | undefined, string]>;
+  extraProblems?: readonly string[];
+  walWaitMs?: number;
+  probe?: (port: number) => Promise<PortProbe>;
+}): Promise<UnconfirmedStopDecision> {
+  const { stage, lastStage } = params;
+  if (stage === undefined || stage.status !== '止まった' || stage.note !== HUB_STOP_UNCONFIRMED_NOTE) {
+    return { proceed: false, reason: `段${lastStage}が、停止を確かめられなかった止まり方ではありません` };
+  }
+  for (const [label, now, want] of params.tickets) {
+    if (now !== want) return { proceed: false, reason: `${label}の状態が ${want} ではありません（${now ?? 'なし'}）` };
+  }
+  const extra = params.extraProblems ?? [];
+  if (extra.length > 0) return { proceed: false, reason: extra.join('、') };
+  const stopped = await checkHubStopped(params.layout, stopOptions(params));
+  if (!stopped.ok) return { proceed: false, reason: `3本目の停止の確かめが通りません（${stopped.reason}）` };
+  return {
+    proceed: true,
+    line: `段${lastStage}はハブの停止を確かめられず止まっていましたが、台帳の状態がそろい、3本目の停止の確かめも通ったので、判定へ進みます`,
+  };
 }
 
 // 起動係の設定の控えの照合（設計書 2.3）

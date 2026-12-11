@@ -7,9 +7,11 @@ import {
   checkHubStopped,
   cleanupOnlyHint,
   consoleIo,
+  decideUnconfirmedStop,
   formatOutput,
   HUB_RUNNING_NEXT,
   HUB_RUNNING_NOTE,
+  hubStopUnconfirmedNext,
   type ItemRecord,
   type M12Io,
   type M12Layout,
@@ -23,6 +25,7 @@ import {
   showSudoBlock,
   stopOptions,
   tallyLine,
+  ticketStateOf,
   writeState,
 } from './m12-common.ts';
 import {
@@ -428,7 +431,53 @@ export async function runCheck(env: CheckEnv): Promise<number> {
   if (cleanupOnly) return await runCleanupOnly(env);
   const state = readState28(FILES.state);
   io.out('のらねこ建設 Issue 28（一時停止からの再開）の確認　3本目：確認と片付け');
-  if (state === null || state.stages['2-11']?.status !== '完了' || state.workNo === null || state.workNoB === null) {
+  let acceptedLine: string | null = null;
+  if (
+    state !== null &&
+    state.workNo !== null &&
+    state.workNoB !== null &&
+    state.stages['2-11']?.status === '止まった'
+  ) {
+    // 2本目の最後の段が「ハブの停止を確かめられませんでした」で止まっていたときだけ、条件がそろえば判定へ進む。
+    // 判定が使う値（チケットA=done、B=cancelled、段2-7・2-11 の観測が判子の後の制限内）がそろっていること
+    const problems: string[] = [];
+    for (const id of ['2-7', '2-11']) {
+      const o = state.processObservations[id];
+      if (o === undefined) problems.push(`結果ファイルに段${id}の観測がありません`);
+      else if (!o.withinLimit) problems.push(`段${id}の観測が制限内に消えたことを示していません`);
+    }
+    const decision = await decideUnconfirmedStop({
+      layout,
+      stage: state.stages['2-11'],
+      lastStage: '2-11',
+      tickets: [
+        ['チケットA', ticketStateOf(FILES.ledger, state.workNo), 'done'],
+        ['チケットB', ticketStateOf(FILES.ledger, state.workNoB), 'cancelled'],
+      ],
+      extraProblems: problems,
+      ...(env.walWaitMs !== undefined ? { walWaitMs: env.walWaitMs } : {}),
+      ...(env.probe !== undefined ? { probe: env.probe } : {}),
+    });
+    if (decision.proceed) {
+      acceptedLine = decision.line;
+    } else {
+      reportStop28(
+        new StopError(
+          '2-11',
+          `2本目が最後まで進んでいません（${decision.reason}）`,
+          hubStopUnconfirmedNext('2-11', 'node src/hubgit/verify/m28-3-check.ts'),
+        ),
+        io,
+      );
+      io.err(cleanupOnlyHint('src/hubgit/verify/m28-3-check.ts'));
+      return 1;
+    }
+  } else if (
+    state === null ||
+    state.stages['2-11']?.status !== '完了' ||
+    state.workNo === null ||
+    state.workNoB === null
+  ) {
     reportStop28(
       new StopError(
         '2-11',
@@ -439,6 +488,13 @@ export async function runCheck(env: CheckEnv): Promise<number> {
     );
     io.err(cleanupOnlyHint('src/hubgit/verify/m28-3-check.ts'));
     return 1;
+  }
+  if (state === null || state.workNo === null) return 1;
+  if (acceptedLine !== null) {
+    io.out(acceptedLine);
+    const st = state.stages['2-11'];
+    if (st !== undefined) st.acceptedByCheck = acceptedLine;
+    writeState(FILES.state, state);
   }
   if (!existsSync(FILES.ledger)) {
     reportStop28(new StopError('3-1', '台帳がありません', '1本目から --reset でやり直す'), io);

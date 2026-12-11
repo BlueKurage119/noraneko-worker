@@ -7,6 +7,7 @@ import {
   formatOutput,
   HUB_RUNNING_NEXT,
   HUB_RUNNING_NOTE,
+  hubStopUnconfirmedNext,
   type M12Io,
   type M12Layout,
   type M12State,
@@ -27,6 +28,7 @@ import {
   StopError,
   sleep,
   stageLabel,
+  stopHubChild,
   stopOptions,
   waitUntil,
   writeState,
@@ -55,6 +57,10 @@ export interface RunEnv {
   walWaitMs?: number;
   // ポートの確かめの差し替え（試験が、待受けも接続もしない形にする）
   probe?: (port: number) => Promise<PortProbe>;
+  // 停止の確かめの上限・間隔（ミリ秒）と、プロセスが生きているかの確かめ（試験が差し替える）
+  stopLimitMs?: number;
+  stopPollMs?: number;
+  isAlive?: (pid: number) => boolean;
 }
 
 export async function runRun(env: RunEnv): Promise<number> {
@@ -114,21 +120,13 @@ export async function runRun(env: RunEnv): Promise<number> {
   }
 
   async function stopHub(): Promise<boolean> {
-    const child = hubChild;
-    if (child === null || child.exitCode !== null) {
-      return await waitPort(M12.mcpPort, 1000, false);
-    }
-    child.kill('SIGTERM');
-    const exited = await new Promise<boolean>((resolve) => {
-      const t = setTimeout(() => resolve(false), 30000);
-      child.once('exit', () => {
-        clearTimeout(t);
-        resolve(true);
-      });
+    return await stopHubChild(hubChild, layout, {
+      ...(env.walWaitMs !== undefined ? { walWaitMs: env.walWaitMs } : {}),
+      ...(env.probe !== undefined ? { probe: env.probe } : {}),
+      ...(env.stopLimitMs !== undefined ? { limitMs: env.stopLimitMs } : {}),
+      ...(env.stopPollMs !== undefined ? { pollMs: env.stopPollMs } : {}),
+      ...(env.isAlive !== undefined ? { isAlive: env.isAlive } : {}),
     });
-    const mcpFree = await waitPort(M12.mcpPort, 5000, false);
-    const uiFree = await waitPort(M12.uiPort, 5000, false);
-    return exited && mcpFree && uiFree;
   }
 
   // ハブを止められなかったときは、残っていることと、判子の画面が試験用の合言葉で開けることを示す
@@ -422,7 +420,7 @@ export async function runRun(env: RunEnv): Promise<number> {
       throw new StopError(
         '2-9',
         'ハブの停止を確かめられませんでした',
-        'ハブのプロセスと待受けを確かめてから、3本目を流す',
+        hubStopUnconfirmedNext('2-9', 'node src/hubgit/verify/m12-3-check.ts'),
       );
     }
     finish('2-9');
