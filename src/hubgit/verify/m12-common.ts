@@ -1,11 +1,24 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createConnection } from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { evaluateStaticIndependence } from '../../hub/roster.ts';
+import type { LaunchOutputMaterial } from './first-call.ts';
 import { sanitizeOutputText, type VerifyStatus } from './verify-launcher.ts';
 
 // Issue 16 の実機の確認スクリプト 3本（m12-1-prepare.ts、m12-2-run.ts、m12-3-check.ts）の共通部分。
@@ -264,7 +277,8 @@ export const STAGE_LIMIT_MIN = {
   '2-9': 10,
 } as const;
 
-export type ItemStatus = VerifyStatus;
+// J-07 だけは「未検証」を取りうる（Issue 17。通しが覆いの要件を満たさないとき。合格に数えない）
+export type ItemStatus = VerifyStatus | '未検証';
 
 export interface StageRecord {
   status: '完了' | '止まった';
@@ -296,6 +310,16 @@ export interface M12State {
   config_after_sha256: string | null;
   // 試験の編成（1本目の準備で決め、2本目以降はここから読む）。古い結果ファイルでは null（既定の編成）
   roster: VerifyRoster | null;
+  // 3本目が書く、J-07a の判定と、J-07b の材料、控えの場所（Issue 17）。古い結果ファイルにはない
+  firstCall?: FirstCallRecord;
+}
+
+export interface FirstCallRecord {
+  j07a: { status: ItemStatus; summary: string };
+  // 起動ごとの、出力の有無・省略の行の有無・保存の失敗の有無（J-07b の材料。合否に数えない）
+  material: LaunchOutputMaterial[];
+  // 控えの場所（ホームを ~ と書いた形）。控えを写せなかったときは null
+  evidence: string | null;
 }
 
 export function newState(
@@ -462,9 +486,12 @@ export function parsePrepareArgs(argv: readonly string[]): {
   reset: boolean;
   roster: string | null;
   vendors: string[];
+  // 受注者が claude を起こせるかを確かめる行だけを出す入口（Issue 17）。ほかの引数とは一緒に指定できない
+  checkLogin: boolean;
 } {
   let reset = false;
   let roster: string | null = null;
+  let checkLogin = false;
   const vendors: string[] = [];
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i] ?? '';
@@ -479,17 +506,22 @@ export function parsePrepareArgs(argv: readonly string[]): {
     };
     if (a === '--reset') {
       reset = true;
+    } else if (a === '--check-login') {
+      checkLogin = true;
     } else if (a === '--roster' || a.startsWith('--roster=')) {
       if (roster !== null) throw new Error('--roster は1回だけ指定できます');
       roster = takeValue('--roster');
     } else if (a === '--vendor' || a.startsWith('--vendor=')) {
       vendors.push(takeValue('--vendor'));
     } else {
-      throw new Error('引数は取りません（--reset、--roster、--vendor だけを付けられます）');
+      throw new Error('引数は取りません（--reset、--roster、--vendor、--check-login だけを付けられます）');
     }
   }
+  if (checkLogin && (reset || roster !== null || vendors.length > 0)) {
+    throw new Error('--check-login は、ほかの引数と一緒には指定できません');
+  }
   if (roster === null && vendors.length > 0) throw new Error('--vendor は --roster と一緒に指定します');
-  return { reset, roster, vendors };
+  return { reset, roster, vendors, checkLogin };
 }
 
 // 1本目の準備の引数から、編成を決める。止めるべきとき（形の誤り・提供元が表にない・BR-014・BR-032）は、
@@ -1062,4 +1094,100 @@ export function readTestPassphrase(layout: M12Layout): string | null {
   } catch {
     return null;
   }
+}
+
+// ---- Issue 17：受注者が claude を起こせるかの確かめの行（--check-login。設計書 4.5.1） ----
+
+// 受注者として claude を1回だけ起動し、終了コードだけを表示する1行。実行ファイルは単一引用符で囲む。
+// パスに単一引用符が含まれるときは、行を作らない（null）。出力の本文は捨てる（認証の中身も応答の文も出さない）
+export function claudeStartCheckLine(workerUser: string, executable: string): string | null {
+  if (executable.includes("'")) return null;
+  return `sudo -u ${workerUser} -H /bin/sh -c 'cd / && "$1" -p "OK とだけ答えてください" >/dev/null 2>&1' sh '${executable}'; printf 'claude_start_exit=%s\\n' "$?"`;
+}
+
+// ---- Issue 17：証拠の控え（設計書 4.5.4） ----
+
+export const EVIDENCE_PARENT = '.noraneko-verify/evidence';
+
+function chmodQuiet(target: string, mode: number): void {
+  try {
+    chmodSync(target, mode);
+  } catch {
+    // 権限を付けられなくても、控えは続ける
+  }
+}
+
+// 控えの場所を作る。ホームの下（試験用の領域の外）の .noraneko-verify/evidence/m12-<流した日時>/。フォルダーは 0700
+export function createEvidenceDir(home: string, now: Date): string {
+  const stamp = now
+    .toISOString()
+    .replace(/\.\d+Z$/, 'Z')
+    .replace(/[-:]/g, '');
+  const parent = path.join(home, EVIDENCE_PARENT);
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  for (let up = parent, i = 0; i < 2; i += 1, up = path.dirname(up)) chmodQuiet(up, 0o700);
+  let dir = path.join(parent, `m12-${stamp}`);
+  for (let n = 2; existsSync(dir); n += 1) dir = path.join(parent, `m12-${stamp}-${n}`);
+  mkdirSync(dir, { mode: 0o700 });
+  chmodQuiet(dir, 0o700);
+  return dir;
+}
+
+function copyDirPrivate(src: string, dest: string): void {
+  mkdirSync(dest, { recursive: true, mode: 0o700 });
+  chmodQuiet(dest, 0o700);
+  for (const entry of readdirSync(src, { withFileTypes: true })) {
+    const from = path.join(src, entry.name);
+    const to = path.join(dest, entry.name);
+    if (entry.isDirectory()) copyDirPrivate(from, to);
+    else if (entry.isFile()) {
+      copyFileSync(from, to);
+      chmodQuiet(to, 0o600);
+    }
+  }
+}
+
+// ホームを ~ と書いた形にする（ホームの名は、出力の記録に残さない）
+export function homeRelative(target: string, home: string): string {
+  return target === home ? '~' : target.startsWith(`${home}/`) ? `~${target.slice(home.length)}` : target;
+}
+
+export interface EvidenceOptions {
+  // ホーム（試験は、ホームの代わりの一時フォルダーを渡す）。省略時は実行時のホーム
+  home?: string;
+  now?: Date;
+  // 台帳・launch-output/・hub.log を写した後、結果ファイルを写す前に呼ぶ（結果ファイルへ書き足す材料を、控えの写しから作るため）
+  beforeStateCopy?: (evidenceDir: string) => void;
+}
+
+// 結果ファイル・台帳・launch-output/・hub.log を、控えの場所へ写す。無いものは飛ばす。台帳は読取り専用の接続から VACUUM INTO で写す。
+// 控えの場所は試験用の領域の外にあるので、--reset と片付けの行では消えない
+export function saveEvidence(layout: M12Layout, options: EvidenceOptions = {}): string {
+  const home = options.home ?? os.homedir();
+  const dir = createEvidenceDir(home, options.now ?? new Date());
+  const { FILES, M12 } = layout;
+  if (existsSync(FILES.ledger)) {
+    const dest = path.join(dir, 'ledger.db');
+    const db = openLedgerReadOnly(FILES.ledger);
+    try {
+      db.exec(`VACUUM INTO '${dest.replaceAll("'", "''")}'`);
+    } finally {
+      db.close();
+    }
+    chmodQuiet(dest, 0o600);
+  }
+  const outDir = path.join(M12.hubHome, 'launch-output');
+  if (existsSync(outDir)) copyDirPrivate(outDir, path.join(dir, 'launch-output'));
+  if (existsSync(FILES.hubLog)) {
+    const dest = path.join(dir, 'hub.log');
+    copyFileSync(FILES.hubLog, dest);
+    chmodQuiet(dest, 0o600);
+  }
+  options.beforeStateCopy?.(dir);
+  if (existsSync(FILES.state)) {
+    const dest = path.join(dir, 'verify-m12-state.json');
+    copyFileSync(FILES.state, dest);
+    chmodQuiet(dest, 0o600);
+  }
+  return dir;
 }
