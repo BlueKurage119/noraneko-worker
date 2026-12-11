@@ -13,6 +13,7 @@ import {
   type M12Io,
   m12Layout,
   newState,
+  type PortProbe,
   readState,
   removeResetArtifacts,
   saveEvidence,
@@ -21,6 +22,10 @@ import {
 
 // Issue 17：J-07a の判定の関数（AC-A9）と、J-07 の組立て・証拠の控え・--check-login（AC-A10）。
 // 台帳はメモリ内（AC-A9）か一時フォルダーの中（AC-A10）。待受けを使わず、/opt も使わない
+
+const TEST_PORTS = { mcpPort: 47190, uiPort: 47191 };
+// ポートの確かめの代役：どのポートにも接続せず、常に「拒否」を返す。台帳の -wal の待ちも短くする
+const NO_NETWORK = { probe: async (): Promise<PortProbe> => 'refused', walWaitMs: 50 } as const;
 
 const tempRoots: string[] = [];
 after(() => {
@@ -230,7 +235,8 @@ function makeArea(): Area {
   const root = tempRoot();
   const home = path.join(tempRoot(), 'fake-home');
   mkdirSync(home, { recursive: true });
-  const layout = m12Layout(root);
+  // 試験用のポート（実際のハブの 47100・47101 などは使わない。待受けも接続もしない）
+  const layout = m12Layout(root, TEST_PORTS);
   mkdirSync(layout.M12.hubHome, { recursive: true, mode: 0o700 });
   return { root, home, layout };
 }
@@ -284,7 +290,7 @@ describe('Issue 17 AC-A10：J-07 の組立てと控え', () => {
         if (withError) addLog(db, 3, 'submit_verdict', 'rejected', 'invalid_input', 'invalid_arguments');
       });
       const fake = fakeIo([false]);
-      await runCheck({ layout: area.layout, argv: [], io: fake.io, evidenceHome: area.home, now: NOW });
+      await runCheck({ ...NO_NETWORK, layout: area.layout, argv: [], io: fake.io, evidenceHome: area.home, now: NOW });
       const state = readState(area.layout.FILES.state);
       assert.ok(state !== null);
       const want = withError ? '不合格' : '合格';
@@ -305,7 +311,14 @@ describe('Issue 17 AC-A10：J-07 の組立てと控え', () => {
           if (withError) addLog(db, 1, 'claim_contract', 'rejected', 'precondition', 'x');
         });
         const fake = fakeIo();
-        const code = await runCheck({ layout: area.layout, argv, io: fake.io, evidenceHome: area.home, now: NOW });
+        const code = await runCheck({
+          ...NO_NETWORK,
+          layout: area.layout,
+          argv,
+          io: fake.io,
+          evidenceHome: area.home,
+          now: NOW,
+        });
         assert.equal(code, 1);
         const state = readState(area.layout.FILES.state);
         assert.ok(state !== null);
@@ -327,13 +340,21 @@ describe('Issue 17 AC-A10：J-07 の組立てと控え', () => {
         coveredLedger(db);
         if (withError) addLog(db, 3, 'submit_verdict', 'rejected', 'invalid_input', 'invalid_arguments');
       });
-      await runCheck({ layout: area.layout, argv: [], io: fakeIo([false]).io, evidenceHome: area.home, now: NOW });
+      await runCheck({
+        ...NO_NETWORK,
+        layout: area.layout,
+        argv: [],
+        io: fakeIo([false]).io,
+        evidenceHome: area.home,
+        now: NOW,
+      });
       const before = readState(area.layout.FILES.state);
       const want = withError ? '不合格' : '合格';
       assert.equal(before?.items['J-07']?.status, want);
 
       const fake = fakeIo();
       const code = await runCheck({
+        ...NO_NETWORK,
         layout: area.layout,
         argv: ['--cleanup-only'],
         io: fake.io,
@@ -396,7 +417,7 @@ describe('Issue 17 AC-A10：J-07 の組立てと控え', () => {
     writeFileSync(path.join(M12.hubHome, 'launch-output', '2.log'), '全部\n');
     writeFileSync(FILES.hubLog, '起動 3 の出力の保存に失敗しました（ENOSPC）。以後は保存しません\n');
     const fake = fakeIo([false]);
-    await runCheck({ layout: area.layout, argv: [], io: fake.io, evidenceHome: area.home, now: NOW });
+    await runCheck({ ...NO_NETWORK, layout: area.layout, argv: [], io: fake.io, evidenceHome: area.home, now: NOW });
     const state = readState(FILES.state);
     const material = state?.firstCall?.material ?? [];
     assert.equal(material.length, 3);
@@ -481,7 +502,7 @@ describe('Issue 17 AC-A10：J-07 の組立てと控え', () => {
     writeFinishedState(area, '完了');
     writeLedger(area, coveredLedger);
     const fake = fakeIo([false]);
-    await runCheck({ layout: area.layout, argv: [], io: fake.io });
+    await runCheck({ ...NO_NETWORK, layout: area.layout, argv: [], io: fake.io });
     assert.ok(!fake.out.some((l) => l.startsWith('証拠の控え')));
     assert.ok(!existsSync(path.join(area.home, '.noraneko-verify')));
   });
