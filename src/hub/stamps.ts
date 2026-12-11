@@ -59,6 +59,14 @@ export interface StampServiceDeps {
   onChainCorruption: (err: ChainCorruptionError) => void;
 }
 
+// 投稿・通知の要約に載せる理由は、先頭から200字（符号位置）までとし、超える分は切って末尾に「…」を付ける。
+// 全文は承認記録の入力に残る（Issue 28 の 2.2、2.5）
+const REASON_CLIP_LENGTH = 200;
+function clipReason(reason: string): string {
+  const chars = [...reason];
+  return chars.length <= REASON_CLIP_LENGTH ? reason : `${chars.slice(0, REASON_CLIP_LENGTH).join('')}…`;
+}
+
 // 判子の拒否の条件（区分、条件名、メッセージ）。detail は操作記録に残す補足
 interface StampRejection {
   category: RejectCategory;
@@ -1387,7 +1395,7 @@ export class HubStampService implements StampService {
           authorKind: 'supervisor',
           authorRef: 'supervisor',
           to: ['orchestrator'],
-          summary: `一時停止：${reason}`,
+          summary: `一時停止：${clipReason(reason)}`,
           refs: [],
           at,
         });
@@ -1506,7 +1514,7 @@ export class HubStampService implements StampService {
           authorKind: 'supervisor',
           authorRef: 'supervisor',
           to: ['orchestrator'],
-          summary: `取消し：${reason}`,
+          summary: `取消し：${clipReason(reason)}`,
           refs: [],
           at,
         });
@@ -1533,7 +1541,7 @@ export class HubStampService implements StampService {
           authorKind: 'hub',
           authorRef: 'hub',
           to: ['orchestrator', 'supervisor'],
-          summary: `作業番号 ${ticket.work_no}：監督の指令で取り消しました（理由：${reason.slice(0, 200)}）。止める起動：${this.launchIdsWords(stopIds)}。追跡済みファイルの未コミット差分：${this.dirtyWords(checkedClones)}。作業クローンと作業ブランチは残しています${bootNote}`,
+          summary: `作業番号 ${ticket.work_no}：監督の指令で取り消しました（理由：${clipReason(reason)}）。止める起動：${this.launchIdsWords(stopIds)}。追跡済みファイルの未コミット差分：${this.dirtyWords(checkedClones)}。作業クローンと作業ブランチは残しています${bootNote}`,
           refs: [],
           at,
         });

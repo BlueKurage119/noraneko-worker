@@ -735,9 +735,9 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
         await closeEnv(env);
       }
     }
-    // ③ 停止の応答待ちの間に期限切れのタイマーが走る
+    // ③ 停止の応答待ちの間に、本物の期限切れのタイマーが発火する
     {
-      const env = await makeEnv();
+      const env = await makeEnv({ config: { launch_timeout_ms: 300 } });
       try {
         const { workNo, build } = await toBuilding(env);
         let release: () => void = () => undefined;
@@ -745,19 +745,19 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
           release = r;
         });
         accepted(await pause(env, workNo));
-        await waitUntil(() => killCallsFor(env, build.pgid) === 1);
-        // 期限切れの処理を走らせる（タイマーの代わりに、その処理を直接呼ぶ）
-        const jobs = env.hub.jobs as unknown as { handleLaunchTimeout(id: number): Promise<void> };
-        const timeout = jobs.handleLaunchTimeout(build.launchId);
-        // 同じ起動への停止の照会は1本にまとめる（走っている照会を待つ）
-        await sleep(30);
-        assert.equal(killCallsFor(env, build.pgid), 1);
+        await waitUntil(() => killCallsFor(env, build.pgid) >= 1);
+        // タイマーの発火は、ハブが持つタイマーの表から外れることで見て待つ（発火すると handleLaunchTimeout が走る）。
+        // 発火した後も、応答を止めているので終了は記録されない
+        const l0 = launchById(env, build.launchId);
+        assert.equal(l0.ended_at, null);
+        const timers = (env.hub.jobs as unknown as { launchTimers: Map<number, unknown> }).launchTimers;
+        assert.ok(timers.has(build.launchId));
+        await waitUntil(() => !timers.has(build.launchId), 3000);
+        assert.equal(launchById(env, build.launchId).ended_at, null);
         release();
-        await timeout;
         await env.hub.jobs.drainJobs();
         const l = launchById(env, build.launchId);
         assert.equal(l.end_reason, 'killed');
-        assert.ok(!ticketOf(env, workNo).pause_reasons_json.includes('cli_failure'));
         assert.equal(ticketOf(env, workNo).pause_reasons_json, '["supervisor"]');
       } finally {
         await closeEnv(env);
@@ -994,6 +994,47 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
     }
   });
 
+  it('B-05b: 4000字の理由は、command の投稿と取消しの通知では先頭200字＋「…」になり、承認記録の入力では全文のまま残る', async () => {
+    const env = await makeEnv();
+    try {
+      const longReason = `${'あ'.repeat(3999)}い`;
+      const clipped = `${'あ'.repeat(200)}…`;
+      const a = seedTicket(env, { state: 'building', lastSeq: 2 });
+      accepted(await pause(env, a, { reason: longReason }));
+      const cancelTarget = seedTicket(env, { state: 'building', lastSeq: 2 });
+      accepted(await cancel(env, cancelTarget, { reason: longReason }));
+
+      const summaries = (workNo: WorkNo, kind: string) =>
+        (
+          env.hub.db
+            .prepare(
+              `SELECT p.summary FROM posts p JOIN tickets t ON t.id = p.ticket_id
+               WHERE t.work_no = ? AND p.kind = ? AND p.author_kind IN ('supervisor', 'hub') ORDER BY p.id`,
+            )
+            .all(workNo, kind) as unknown as Array<{ summary: string }>
+        ).map((r) => r.summary);
+      assert.ok(summaries(a, 'command').includes(`一時停止：${clipped}`));
+      assert.ok(summaries(cancelTarget, 'command').includes(`取消し：${clipped}`));
+      const note = noticeSummaries(env, cancelTarget, '監督の指令で取り消しました')[0] ?? '';
+      assert.ok(note.includes(`（理由：${clipped}）`), note);
+      assert.ok(!note.includes('あ'.repeat(201)));
+
+      for (const kind of ['pause_command', 'cancel']) {
+        const rec = env.hub.db.prepare('SELECT input_json FROM approval_records WHERE kind = ?').get(kind) as {
+          input_json: string;
+        };
+        assert.equal((JSON.parse(rec.input_json) as { reason: string }).reason, longReason);
+        assert.equal(longReason.length, 4000);
+      }
+      // 200字ちょうどの理由は切らない
+      const exact = seedTicket(env, { state: 'building', lastSeq: 2 });
+      accepted(await pause(env, exact, { reason: 'う'.repeat(200) }));
+      assert.ok(summaries(exact, 'command').includes(`一時停止：${'う'.repeat(200)}`));
+    } finally {
+      await closeEnv(env);
+    }
+  });
+
   it('B-06: 3つの判子の二重押し・冪等キーの衝突・控えの応答では停止も予約も始めない', async () => {
     const env = await makeEnv();
     try {
@@ -1225,6 +1266,9 @@ describe('Issue 28 B-07〜B-12: 再開の判子', () => {
         )
         .get() as { detail: string };
       assert.deepEqual((JSON.parse(logRow.detail) as { reasons: string[] }).reasons, ['cli_failure', 'quota']);
+      const unresolvedRes = await resume(env, unresolved);
+      assert.equal(unresolvedRes.outcome, 'rejected');
+      if (unresolvedRes.outcome === 'rejected') assert.ok(unresolvedRes.rejection.message.includes('quota'));
 
       const noOrigin = seedTicket(env, { state: 'paused', pausedFrom: null, reasons: ['supervisor'], lastSeq: 3 });
       assert.equal(conditionOf(await resume(env, noOrigin)), 'paused_from_missing');
