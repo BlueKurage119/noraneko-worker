@@ -57,6 +57,20 @@ function collectPastVendors(
 }
 
 // 検収枠の独立性（BR-014・BR-032・BR-058）を判定する
+// 現在の編成だけで判定できる独立性（BR-014：検収と設計、BR-032：検収と製造）。台帳に依らない純関数。
+// 確認スクリプトの準備でも共用する（Issue 33）。BR-058（過去の編成との判定）は台帳が要るので含まない
+export function evaluateStaticIndependence(vendorsByPhase: Record<Phase, ModelVendor>): IndependenceViolation[] {
+  const acceptVendor = vendorsByPhase.accept;
+  const violations: IndependenceViolation[] = [];
+  if (acceptVendor === vendorsByPhase.design) {
+    violations.push({ rule: 'BR-014', slot_phase: 'accept', conflicting_phase: 'design', model_vendor: acceptVendor });
+  }
+  if (acceptVendor === vendorsByPhase.build) {
+    violations.push({ rule: 'BR-032', slot_phase: 'accept', conflicting_phase: 'build', model_vendor: acceptVendor });
+  }
+  return violations;
+}
+
 export function evaluateIndependence(
   db: DatabaseSync,
   params: {
@@ -78,22 +92,8 @@ export function evaluateIndependence(
     }
   };
 
-  if (acceptVendor === vendorsByPhase.design) {
-    addViolation({
-      rule: 'BR-014',
-      slot_phase: 'accept',
-      conflicting_phase: 'design',
-      model_vendor: acceptVendor,
-    });
-  }
-
-  if (acceptVendor === vendorsByPhase.build) {
-    addViolation({
-      rule: 'BR-032',
-      slot_phase: 'accept',
-      conflicting_phase: 'build',
-      model_vendor: acceptVendor,
-    });
+  for (const v of evaluateStaticIndependence(vendorsByPhase)) {
+    addViolation(v);
   }
 
   const pastVendors = collectPastVendors(db, ticketId, excludeRosterId);
