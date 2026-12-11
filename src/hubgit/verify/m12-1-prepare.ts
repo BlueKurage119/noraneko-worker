@@ -8,6 +8,7 @@ import {
   checkHubStopped,
   confirmBackupAfterSudo,
   consoleIo,
+  DEFAULT_ROSTER,
   decideStart,
   formatOutput,
   HUB_RUNNING_NEXT,
@@ -18,18 +19,25 @@ import {
   type M12State,
   m12Layout,
   m12ModelTable,
+  missingRosterModels,
   oldBackupRestoreLine,
-  parseM12Args,
+  type PortProbe,
   planConfigBackup,
   readState,
   recordStage,
+  removeResetArtifacts,
   reportStop,
+  resolvePrepareRoster,
+  rosterModelsToAdd,
+  rosterOf,
   runCommand,
   StopError,
   showSudoBlock,
   stageLabel,
+  stopOptions,
   tally,
   tallyLine,
+  type VerifyRoster,
   WORK_AREA_NOTE,
   workAreaEraseLine,
   workAreaViewLine,
@@ -46,17 +54,27 @@ export function hubHomeChmodLine(layout: M12Layout): string {
 
 // 監督が別の端末で1行ずつ流す、sudo の要る行（実行するのは監督。このスクリプトは実行しない）。
 // 控えを取る行は、控えを取り直さないとき（withBackup が false）は出さない
-export function sudoLines(layout: M12Layout, withBackup = true): string[] {
+export function sudoLines(layout: M12Layout, withBackup = true, roster: VerifyRoster = DEFAULT_ROSTER): string[] {
   const { M12, FILES } = layout;
-  const editConfig =
-    'const fs=require("node:fs");const [f,model,node,mirror,repo]=process.argv.slice(1);const c=JSON.parse(fs.readFileSync(f,"utf8"));const add=(a,v)=>{if(!a.includes(v))a.push(v);};add(c.write_file.launch_dir,"brief.json");add(c.clis.copilot.models,model);add(c.check_executables,node);delete c.repositories;if(!Array.isArray(c.mirrors))c.mirrors=[];if(!c.mirrors.some((m)=>m.mirror_path===mirror&&m.source_repo_path===repo))c.mirrors.push({mirror_path:mirror,source_repo_path:repo});fs.writeFileSync(f,JSON.stringify(c,null,2)+"\\n");';
+  // 編成に出るモデル（default 以外）。既定の編成（Copilot の試験用モデル1つ）のときは、版0.1 と1字も違わない行を出す
+  const models = rosterModelsToAdd(roster);
+  const isDefaultModels = models.length === 1 && models[0]?.cli === 'copilot' && models[0].model === M12.copilotModel;
+  const editConfig = isDefaultModels
+    ? 'const fs=require("node:fs");const [f,model,node,mirror,repo]=process.argv.slice(1);const c=JSON.parse(fs.readFileSync(f,"utf8"));const add=(a,v)=>{if(!a.includes(v))a.push(v);};add(c.write_file.launch_dir,"brief.json");add(c.clis.copilot.models,model);add(c.check_executables,node);delete c.repositories;if(!Array.isArray(c.mirrors))c.mirrors=[];if(!c.mirrors.some((m)=>m.mirror_path===mirror&&m.source_repo_path===repo))c.mirrors.push({mirror_path:mirror,source_repo_path:repo});fs.writeFileSync(f,JSON.stringify(c,null,2)+"\\n");'
+    : 'const fs=require("node:fs");const [f,node,mirror,repo,...models]=process.argv.slice(1);const c=JSON.parse(fs.readFileSync(f,"utf8"));const add=(a,v)=>{if(!a.includes(v))a.push(v);};add(c.write_file.launch_dir,"brief.json");for(const p of models){const i=p.indexOf(":");add(c.clis[p.slice(0,i)].models,p.slice(i+1));}add(c.check_executables,node);delete c.repositories;if(!Array.isArray(c.mirrors))c.mirrors=[];if(!c.mirrors.some((m)=>m.mirror_path===mirror&&m.source_repo_path===repo))c.mirrors.push({mirror_path:mirror,source_repo_path:repo});fs.writeFileSync(f,JSON.stringify(c,null,2)+"\\n");';
+  // 編成を替えたときだけ、cli:model の形の引数を末尾に足す（モデル名は英数字と / . _ - だけ。シェルの文には埋め込まない）
+  const modelArgs = isDefaultModels ? '' : models.map((r) => ` ${r.cli}:${r.model}`).join('');
+  const nodeArg = `"$(node -e 'process.stdout.write(require("node:fs").realpathSync(process.execPath))')"`;
+  const editArgs = isDefaultModels
+    ? `${M12.launcherConfig} ${M12.copilotModel} ${nodeArg} ${M12.testMirror} ${M12.testRepo}`
+    : `${M12.launcherConfig} ${nodeArg} ${M12.testMirror} ${M12.testRepo}${modelArgs}`;
   return [
     `sudo mkdir -p ${M12.testRepo} ${M12.hubHome} ${M12.mirrorsDir}`,
     `sudo chown "$(id -un):staff" ${M12.testRepo} ${M12.hubHome} ${M12.mirrorsDir}`,
     `sudo chmod 0755 ${M12.mirrorsDir}`,
     hubHomeChmodLine(layout),
     ...(withBackup ? [backupTakeLine(layout)] : []),
-    `sudo "$(command -v node)" -e '${editConfig}' ${M12.launcherConfig} ${M12.copilotModel} "$(node -e 'process.stdout.write(require("node:fs").realpathSync(process.execPath))')" ${M12.testMirror} ${M12.testRepo}`,
+    `sudo "$(command -v node)" -e '${editConfig}' ${editArgs}`,
     `sudo -H -u ${M12.workerUser} /bin/zsh -lc 'printf "%s" "$HOME"' > ${FILES.workerHome}`,
   ];
 }
@@ -69,6 +87,8 @@ export interface PrepareEnv {
   now?: () => Date;
   // --reset の前の、台帳の -wal の確かめの待ち（ミリ秒）
   walWaitMs?: number;
+  // ポートの確かめの差し替え（試験が、待受けも接続もしない形にする）
+  probe?: (port: number) => Promise<PortProbe>;
   // 段1-4 の npm run check（試験が代役を渡す）
   runNpmCheck?: () => { code: number; out: string };
   // 段1-3 で写す AGENTS.md の場所（既定は、いまのフォルダーの AGENTS.md）
@@ -183,7 +203,7 @@ async function stage12(ctx: Ctx): Promise<void> {
   io.out(
     '次の行を、別の端末で1行ずつ流してください（sudo の行は、このスクリプトは実行しません）。zsh と bash の両方で通ります。',
   );
-  showSudoBlock(io, sudoLines(layout, plan.action === 'take'));
+  showSudoBlock(io, sudoLines(layout, plan.action === 'take', rosterOf(ctx.state)));
   await io.askEnter('別の端末で、上の行を上から順に1行ずつ実行する');
   // 控えの照合と、書換え後の値の記録は、場所・持ち主・権限の点検より先に行う（点検で止まっても、値が残るように）
   const confirmed = confirmBackupAfterSudo(layout, ctx.state);
@@ -216,7 +236,7 @@ async function stage12(ctx: Ctx): Promise<void> {
   }
   let cfg: {
     write_file?: { launch_dir?: string[] };
-    clis?: { copilot?: { models?: string[] } };
+    clis?: Record<string, { models?: string[] }>;
     mirrors?: Array<{ mirror_path: string; source_repo_path: string }>;
   };
   try {
@@ -227,7 +247,7 @@ async function stage12(ctx: Ctx): Promise<void> {
   const mirrorOk =
     cfg.mirrors?.some((m) => m.mirror_path === M12.testMirror && m.source_repo_path === M12.testRepo) === true;
   const briefOk = cfg.write_file?.launch_dir?.includes('brief.json') === true;
-  const modelOk = cfg.clis?.copilot?.models?.includes(M12.copilotModel) === true;
+  const modelOk = missingRosterModels(cfg, rosterOf(ctx.state)).length === 0;
   if (!mirrorOk || !briefOk || !modelOk) {
     throw new StopError(
       '1-2',
@@ -306,7 +326,7 @@ function stage13(ctx: Ctx): void {
     worker_user: M12.workerUser,
     launch_timeout_ms: M12.launchTimeoutMs,
     return_limit: 3,
-    model_table: m12ModelTable(),
+    model_table: m12ModelTable(rosterOf(ctx.state)),
     projects: [
       {
         name: M12.projectName,
@@ -349,7 +369,7 @@ function stage13(ctx: Ctx): void {
   };
   writeFileSync(FILES.orchestratorMcp, `${JSON.stringify(mcp)}\n`, { mode: 0o600 });
   chmodSync(FILES.orchestratorMcp, 0o600);
-  writeFileSync(FILES.instructions, buildOrchestratorInstructions(M12), { mode: 0o600 });
+  writeFileSync(FILES.instructions, buildOrchestratorInstructions(M12, rosterOf(ctx.state)), { mode: 0o600 });
   // 試験用の合言葉（試験のためにわざと弱くした固定の値。ハブが起動のときに読む。設計書 2.5）
   writeTestPassphrase(layout, ctx.env.now?.() ?? new Date());
   setItem(
@@ -404,9 +424,7 @@ async function stage15(ctx: Ctx): Promise<void> {
 // --reset：このスクリプトが作った、試験用の領域の中の、sudo の要らないものを消す
 function resetArtifacts(layout: M12Layout, io: M12Io): void {
   const { M12 } = layout;
-  for (const f of layout.resetFiles) {
-    if (existsSync(f)) rmSync(f, { force: true });
-  }
+  removeResetArtifacts(layout);
   if (existsSync(path.join(M12.testRepo, '.git'))) {
     runCommand('chmod', ['-R', 'u+rwX', M12.testRepo]);
     rmSync(path.join(M12.testRepo, '.git'), { recursive: true, force: true });
@@ -424,7 +442,13 @@ function resetArtifacts(layout: M12Layout, io: M12Io): void {
 
 export async function runPrepare(env: PrepareEnv): Promise<number> {
   const { layout, io } = env;
-  const { reset } = parseM12Args(env.argv);
+  const resolved = resolvePrepareRoster(env.argv);
+  if (!resolved.ok) {
+    // sudo の行を出す前に止まる
+    for (const l of resolved.lines) io.err(l);
+    return 1;
+  }
+  const { reset, roster } = resolved;
   let existing: M12State | null = null;
   try {
     existing = readState(layout.FILES.state);
@@ -434,7 +458,7 @@ export async function runPrepare(env: PrepareEnv): Promise<number> {
   }
   if (reset) {
     // ハブが動いているかもしれないときは、何も消さずに止まる（設計書 2.1.6）
-    const stopped = await checkHubStopped(layout, env.walWaitMs !== undefined ? { walWaitMs: env.walWaitMs } : {});
+    const stopped = await checkHubStopped(layout, stopOptions(env));
     if (!stopped.ok) {
       io.err(`止まった段：--reset の前のハブの停止の確かめ（${HUB_RUNNING_NOTE}${stopped.reason}）`);
       io.err(`次にすること：${HUB_RUNNING_NEXT}`);
@@ -448,6 +472,7 @@ export async function runPrepare(env: PrepareEnv): Promise<number> {
     for (const l of decision.lines) io.out(l);
     return decision.exitCode;
   }
+  decision.state.roster = roster;
   const ctx: Ctx = { env, layout, io, state: decision.state, items: {} };
   // 控えとの照合の値を、初めからにした結果ファイルへ、すぐ書き戻す
   if (reset) saveState(ctx);

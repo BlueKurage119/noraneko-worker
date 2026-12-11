@@ -67,6 +67,9 @@ export interface CreateHubOptions {
   now?: () => IsoTime;
   rng?: RandomBytesFn;
   startPeriodicMergeCheck?: boolean;
+  // CLI の出力の保存で伏せる文字列（統括のトークン・合言葉）と、ハブのログへ1行書く関数
+  redactStrings?: readonly string[];
+  log?: (line: string) => void;
 }
 
 export interface HubInstance {
@@ -208,6 +211,8 @@ export function createHub(options: CreateHubOptions): HubInstance {
       freeze,
       isAccepting: () => accepting,
       events,
+      ...(options.redactStrings === undefined ? {} : { redactStrings: options.redactStrings }),
+      ...(options.log === undefined ? {} : { log: options.log }),
     });
 
     const ctx: OperationContext = {

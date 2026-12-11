@@ -14,7 +14,7 @@ import {
   TicketRow,
 } from '../contracts/ledger-schema.ts';
 import type { HubGitPort, LauncherPort, MergeEvidence } from '../contracts/ports.ts';
-import { runChecksAndSaveLogs } from '../hubgit/index.ts';
+import { LAUNCH_OUTPUT_DIR_NAME, LaunchOutputWriter, runChecksAndSaveLogs } from '../hubgit/index.ts';
 import { generateTokenPair, type RandomBytesFn } from './auth.ts';
 import { buildCheckRunViews } from './board.ts';
 import { sha256Hex } from './chain.ts';
@@ -45,6 +45,7 @@ export interface WorkerRuntime {
     cli: CliKind;
     model: string;
     phase: Phase;
+    purpose: 'work' | 'answer';
     briefPath: string;
     clonePath: string;
     workNo: WorkNo;
@@ -93,10 +94,14 @@ export interface JobsDeps {
   freeze: FreezeInfo;
   isAccepting: () => boolean;
   events: HubEvents;
+  // 出力の保存で完全一致で伏せる文字列（統括のトークン・合言葉。Issue 33 の B）
+  redactStrings?: readonly string[];
+  // ハブのログへ1行書く（省略時は何も書かない。ハブの起動 main.ts が標準エラーへ書く関数を渡す）。出力の中身は渡さない
+  log?: (line: string) => void;
 }
 
 // 回答のためだけの起動の指示（2.5.3）
-const ANSWER_TASK_INSTRUCTION =
+export const ANSWER_TASK_INSTRUCTION =
   'あなたは、このチケットの在任中の担当です。納品は済んでいるか、まだ番が来ていません。盤面の質問に答えるためだけに起動されました。`get_board` を `scope=thread` で呼んで、`hub.questions` の投稿と、その前後を読み、作業クローンと `hub.deliveries` のコミットを読んで、`post_message` で種類 `answer`、`reply_to_post_id` に質問の `post_id` を入れて回答を投稿し、終了してください。納品・判定・コミットはしないでください。この起動では、`get_board` と、種類 `answer` の `post_message` だけを使えます。';
 
 interface LaunchRunState {
@@ -936,6 +941,7 @@ export class JobCoordinator {
         cli: slot.cli,
         model: slot.model,
         phase: res.phase,
+        purpose,
         briefPath: writeRes.result.path,
         clonePath: cloneResult.clonePath,
         workNo: ticket.work_no,
@@ -1750,9 +1756,20 @@ export class JobCoordinator {
     slotId: number,
     req: Parameters<LauncherPort['launchCli']>[0],
   ): Promise<void> {
+    // CLI の出力の保存。書き手の中で例外を受け止めるので、コールバックへは何も投げない
+    const output = new LaunchOutputWriter({
+      dir: path.join(this.deps.hubHomeDir, LAUNCH_OUTPUT_DIR_NAME),
+      launchId,
+      secrets: [req.env.NORANEKO_MCP_TOKEN, ...(this.deps.redactStrings ?? [])].filter(
+        (x): x is string => typeof x === 'string' && x.length > 0,
+      ),
+      log: this.deps.log ?? (() => {}),
+    });
     try {
       const res = await this.deps.launcher.launchCli(req, (frame: LaunchFrame) => {
-        if (frame.type === 'started') {
+        if (frame.type === 'stdout' || frame.type === 'stderr') {
+          output.write(frame.type, frame.data_b64);
+        } else if (frame.type === 'started') {
           const pendingKill = this.pendingKillReasons.get(launchId);
           withImmediateTransaction(this.deps.db, () => {
             this.deps.db
@@ -1764,6 +1781,7 @@ export class JobCoordinator {
             this.scheduleKillLaunch(launchId, pendingKill);
           }
         } else if (frame.type === 'exit') {
+          output.close();
           const now = this.deps.now();
           const reqReason = this.requestedEndReasons.get(launchId);
           const resolvedEndReason = reqReason === 'timeout' ? 'timeout' : reqReason !== undefined ? 'killed' : 'exited';
@@ -1781,6 +1799,7 @@ export class JobCoordinator {
               .run(now, resolvedEndReason, frame.code, now, launchId);
           });
         } else if (frame.type === 'error') {
+          output.close();
           this.recordLaunchFailure(ticketId, launchId, `launch_frame_${frame.error.code}`);
         }
       });
@@ -1812,6 +1831,7 @@ export class JobCoordinator {
         });
       }
     } finally {
+      output.close();
       this.requestedEndReasons.delete(launchId);
       this.runningLaunchPromises.delete(slotId);
       // pgid が来ないまま起動が終わった。控えただけの停止の求めは結果が出ないので、ここで外す（Issue 28 の 2.6）

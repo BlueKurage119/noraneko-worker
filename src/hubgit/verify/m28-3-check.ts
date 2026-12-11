@@ -3,22 +3,32 @@ import { fileURLToPath } from 'node:url';
 import { cleanupItems } from './m12-3-check.ts';
 import {
   backupRestorable,
+  CLEANUP_ONLY_SUMMARY,
+  checkHubStopped,
+  cleanupOnlyHint,
   consoleIo,
   formatOutput,
+  HUB_RUNNING_NEXT,
+  HUB_RUNNING_NOTE,
   type ItemRecord,
   type M12Io,
   type M12Layout,
+  type M12State,
   openLedgerReadOnly,
-  parseM12Args,
+  type PortProbe,
+  parseCheckArgs,
   queryAll,
   queryOne,
   StopError,
   showSudoBlock,
+  stopOptions,
   tallyLine,
+  writeState,
 } from './m12-common.ts';
 import {
   areaLinkProblem,
   clearWorkListing,
+  type M28State,
   m28Layout,
   PROCESS_GONE_LIMIT_SEC,
   type ProcessObservation,
@@ -330,12 +340,83 @@ export interface CheckEnv {
   layout: M12Layout;
   argv: readonly string[];
   io: M12Io;
+  // ハブの停止の確かめで、台帳の -wal を見比べるまでの待ち（ミリ秒。試験が短くする）
+  walWaitMs?: number;
+  // ポートの確かめの差し替え（試験が、待受けも接続もしない形にする）
+  probe?: (port: number) => Promise<PortProbe>;
+}
+
+// 段3-3：残りの一覧（監督が取る1行）の表示と、片付けの行。state が無い・照合できないときは、設定を戻す行を出さない。
+// 台帳を読まず、結果ファイルへも書かない（Issue 33 の E・F のため、関数に切り出した）
+export async function runStage33(layout: M12Layout, state: M12State | null, io: M12Io): Promise<void> {
+  io.out(`== ${stageLabel28('3-3')}`);
+  // 共有の作業領域の残りの一覧を、監督が取る1行で取って表示する（読めなくても止まらない）
+  io.out('共有の作業領域の残りを確かめます。次の1行を、別の端末で流してください。');
+  showSudoBlock(io, [workListingLine(layout)]);
+  clearWorkListing(layout);
+  const since = new Date();
+  await io.askEnter('別の端末で上の1行を流す');
+  const listing = readWorkListing(layout, since);
+  if (!listing.ok) {
+    io.out(
+      `一覧を取れていません（${listing.reason}）。「残りなし」とは判断しません。下の見る行で、監督が確かめてください`,
+    );
+  } else if (listing.names.length === 0) {
+    io.out('共有の作業領域に残りはありません');
+  } else {
+    io.out('共有の作業領域の残り（作業の根からの名前）：');
+    for (const n of listing.names) io.out(`  ${n}`);
+  }
+  const restorable = state !== null && backupRestorable(layout, state);
+  if (!restorable) {
+    io.out(
+      '試験の後に設定が変わっています（又は控えを確かめられません）。起動係の設定を戻す行は示しません。監督が確かめて戻す',
+    );
+  }
+  io.out('片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で1行ずつ流してください）：');
+  showSudoBlock(io, cleanupItems(layout, restorable));
+}
+
+const J_IDS_28 = ITEM_IDS;
+
+// 片付けだけの入口（--cleanup-only。Issue 33 の F）。段の状態も台帳も見ず、判定もしない。終了コードは常に1
+async function runCleanupOnly(env: CheckEnv): Promise<number> {
+  const { layout, io } = env;
+  const { FILES } = layout;
+  io.out('のらねこ建設 Issue 28（一時停止からの再開）の確認　3本目：片付けだけ（判定しません）');
+  let state: M28State | null = null;
+  let unreadable = false;
+  try {
+    state = readState28(FILES.state);
+  } catch {
+    state = null;
+    unreadable = true;
+  }
+  // ハブが動いているかもしれないときは、注意を1行出す（止めはしない）
+  const stopped = await checkHubStopped(layout, stopOptions(env));
+  if (!stopped.ok) {
+    io.out(`注意：${HUB_RUNNING_NOTE}${stopped.reason}。片付けの行を流す前に、${HUB_RUNNING_NEXT}`);
+  }
+  io.out(`== ${stageLabel28('3-1')}（判定しません）`);
+  for (const id of J_IDS_28) io.out(`${id}\t未実行\t${CLEANUP_ONLY_SUMMARY}`);
+  if (state !== null) {
+    for (const id of J_IDS_28) {
+      if (state.items[id] === undefined) state.items[id] = { status: '未実行', summary: CLEANUP_ONLY_SUMMARY };
+    }
+    writeState(FILES.state, state);
+  } else {
+    io.out(
+      `結果ファイルが${unreadable ? '読めません' : 'ありません'}。控えとの照合ができないので、起動係の設定を戻す行は示しません`,
+    );
+  }
+  await runStage33(layout, state, io);
+  return 1;
 }
 
 export async function runCheck(env: CheckEnv): Promise<number> {
   const { layout, io } = env;
   const { FILES } = layout;
-  parseM12Args(env.argv);
+  const { cleanupOnly } = parseCheckArgs(env.argv);
   const link = areaLinkProblem(layout);
   if (link !== null) {
     reportStop28(
@@ -344,6 +425,7 @@ export async function runCheck(env: CheckEnv): Promise<number> {
     );
     return 1;
   }
+  if (cleanupOnly) return await runCleanupOnly(env);
   const state = readState28(FILES.state);
   io.out('のらねこ建設 Issue 28（一時停止からの再開）の確認　3本目：確認と片付け');
   if (state === null || state.stages['2-11']?.status !== '完了' || state.workNo === null || state.workNoB === null) {
@@ -355,6 +437,7 @@ export async function runCheck(env: CheckEnv): Promise<number> {
       ),
       io,
     );
+    io.err(cleanupOnlyHint('src/hubgit/verify/m28-3-check.ts'));
     return 1;
   }
   if (!existsSync(FILES.ledger)) {
@@ -394,32 +477,7 @@ export async function runCheck(env: CheckEnv): Promise<number> {
     recordStage28(FILES.state, state, '3-2', '止まった', `J-01〜J-08 が合格でない：${tallyLine(ordered)}`);
   }
 
-  io.out(`== ${stageLabel28('3-3')}`);
-  // 共有の作業領域の残りの一覧を、監督が取る1行で取って表示する（読めなくても止まらない）
-  io.out('共有の作業領域の残りを確かめます。次の1行を、別の端末で流してください。');
-  showSudoBlock(io, [workListingLine(layout)]);
-  clearWorkListing(layout);
-  const since = new Date();
-  await io.askEnter('別の端末で上の1行を流す');
-  const listing = readWorkListing(layout, since);
-  if (!listing.ok) {
-    io.out(
-      `一覧を取れていません（${listing.reason}）。「残りなし」とは判断しません。下の見る行で、監督が確かめてください`,
-    );
-  } else if (listing.names.length === 0) {
-    io.out('共有の作業領域に残りはありません');
-  } else {
-    io.out('共有の作業領域の残り（作業の根からの名前）：');
-    for (const n of listing.names) io.out(`  ${n}`);
-  }
-  const restorable = backupRestorable(layout, state);
-  if (!restorable) {
-    io.out(
-      '試験の後に設定が変わっています（又は控えを確かめられません）。起動係の設定を戻す行は示しません。監督が確かめて戻す',
-    );
-  }
-  io.out('片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で1行ずつ流してください）：');
-  showSudoBlock(io, cleanupItems(layout, restorable));
+  await runStage33(layout, state, io);
   recordStage28(FILES.state, state, '3-3', '完了', '片付けの行を示した');
   return allPass ? 0 : 1;
 }

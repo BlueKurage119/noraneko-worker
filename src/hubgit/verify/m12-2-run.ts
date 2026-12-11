@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import { closeSync, existsSync, openSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, openSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   checkHubStopped,
@@ -14,17 +14,20 @@ import {
   newState,
   openLedgerReadOnly,
   orchestratorLaunchLine,
+  type PortProbe,
   parseM12Args,
   probePort,
   queryOne,
   readState,
   readTestPassphrase,
   recordStage,
+  removeResetArtifacts,
   reportStop,
   STAGE_LIMIT_MIN,
   StopError,
   sleep,
   stageLabel,
+  stopOptions,
   waitUntil,
   writeState,
 } from './m12-common.ts';
@@ -50,6 +53,8 @@ export interface RunEnv {
   io: M12Io;
   // --reset の前の、台帳の -wal の確かめの待ち（ミリ秒）
   walWaitMs?: number;
+  // ポートの確かめの差し替え（試験が、待受けも接続もしない形にする）
+  probe?: (port: number) => Promise<PortProbe>;
 }
 
 export async function runRun(env: RunEnv): Promise<number> {
@@ -138,7 +143,7 @@ export async function runRun(env: RunEnv): Promise<number> {
 
   if (reset) {
     // ハブが動いているかもしれないときは、何も消さずに止まる（設計書 2.1.6）
-    const stopped = await checkHubStopped(layout, env.walWaitMs !== undefined ? { walWaitMs: env.walWaitMs } : {});
+    const stopped = await checkHubStopped(layout, stopOptions(env));
     if (!stopped.ok) {
       io.err(`止まった段：--reset の前のハブの停止の確かめ（${HUB_RUNNING_NOTE}${stopped.reason}）`);
       io.err(`次にすること：${HUB_RUNNING_NEXT}`);
@@ -152,9 +157,7 @@ export async function runRun(env: RunEnv): Promise<number> {
       carry = null;
     }
     // この流しが作ったもの（台帳・ハブの認証の控え・ログ・結果ファイル）を、試験用の領域の中で、名前で限って消す
-    for (const f of layout.resetFiles) {
-      if (existsSync(f)) rmSync(f, { force: true });
-    }
+    removeResetArtifacts(layout);
     if (carry !== null && existsSync(M12.hubHome)) writeState(FILES.state, newState(undefined, carry));
     emit(
       'この流しが作ったもの（台帳・ハブの控え・ログ・結果ファイル）を消しました。1本目を --reset を付けて流し直してください（node src/hubgit/verify/m12-1-prepare.ts --reset）。',
