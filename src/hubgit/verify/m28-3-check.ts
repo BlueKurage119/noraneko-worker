@@ -1,4 +1,4 @@
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { cleanupItems } from './m12-3-check.ts';
 import {
@@ -14,20 +14,20 @@ import {
   queryOne,
   StopError,
   showSudoBlock,
-  tally,
   tallyLine,
 } from './m12-common.ts';
 import {
+  areaLinkProblem,
+  clearWorkListing,
   m28Layout,
   PROCESS_GONE_LIMIT_SEC,
   type ProcessObservation,
   readState28,
   readWorkListing,
+  recordStage28,
   reportStop28,
   stageLabel28,
   workListingLine,
-  workListingPath,
-  writeState28,
 } from './m28-common.ts';
 
 // 3本目：確認と片付け（設計書 3.4 の段3-1〜3-3、4.2 の J-01〜J-09）。
@@ -35,6 +35,7 @@ import {
 
 type Db = ReturnType<typeof openLedgerReadOnly>;
 
+const REQUIRED_IDS = ['J-01', 'J-02', 'J-03', 'J-04', 'J-05', 'J-06', 'J-07', 'J-08'] as const;
 const ITEM_IDS = ['J-01', 'J-02', 'J-03', 'J-04', 'J-05', 'J-06', 'J-07', 'J-08', 'J-09'] as const;
 
 function pass(ok: boolean): '合格' | '不合格' {
@@ -74,10 +75,32 @@ function ticketOf(db: Db, workNo: string | null): TicketRow | undefined {
   return queryOne<TicketRow>(db, 'SELECT id, state FROM tickets WHERE work_no = ?', workNo);
 }
 
-// 判子の後60秒以内に pgid のプロセスが0件になったか（結果ファイルの観測。生の値から数え直す）
-function goneWithinLimit(obs: ProcessObservation | undefined): boolean {
-  if (obs === undefined || obs.goneAt === null) return false;
-  return msBetween(obs.stampedAt, obs.goneAt) <= PROCESS_GONE_LIMIT_SEC * 1000;
+// 結果ファイルの観測を、台帳の起動記録（L1・L3）と判子の遷移の時刻に結び付けて判定する。
+// 観測の起動の番号・pgid が台帳の起動と一致し、0件を見た観測があり、その時刻が判子の時刻以後で60秒以内であること
+function observationMatches(
+  obs: ProcessObservation | undefined,
+  launch: LaunchRow | undefined,
+  stampAt: string | undefined,
+): { ok: boolean; note: string } {
+  if (obs === undefined) return { ok: false, note: '結果ファイルに観測がありません' };
+  if (launch === undefined || stampAt === undefined)
+    return { ok: false, note: '台帳に対応する起動記録又は判子の遷移がありません' };
+  if (obs.launchId !== launch.id || launch.pgid === null || obs.pgid !== launch.pgid) {
+    return {
+      ok: false,
+      note: `観測の起動（${obs.launchId}、pgid ${obs.pgid}）が台帳の起動（${launch.id}、pgid ${launch.pgid ?? 'なし'}）と一致しません`,
+    };
+  }
+  const zero = obs.samples.find((smp) => {
+    if (smp.count !== 0) return false;
+    const d = msBetween(stampAt, smp.at);
+    return d >= 0 && d <= PROCESS_GONE_LIMIT_SEC * 1000;
+  });
+  if (zero === undefined) return { ok: false, note: '判子の後60秒以内に0件を見た観測がありません' };
+  return {
+    ok: true,
+    note: `起動 ${launch.id}（pgid ${obs.pgid}）：0件を見た時刻=${zero.at}、観測の回数=${obs.samples.length}`,
+  };
 }
 
 // 作業番号A・Bのチケットについて、J-01〜J-09 を判定する
@@ -151,13 +174,8 @@ export function judgeItems(
 
     // J-03 プロセスが消えた（結果ファイルの観測）
     const obs7 = observations['2-7'];
-    items['J-03'] = {
-      status: pass(goneWithinLimit(obs7)),
-      summary:
-        obs7 === undefined
-          ? '段2-7 の観測が結果ファイルにありません'
-          : `起動 ${obs7.launchId}（pgid ${obs7.pgid}）：消えた時刻=${obs7.goneAt ?? 'なし'}、観測の回数=${obs7.samples.length}`,
-    };
+    const m7 = observationMatches(obs7, l1, pauseTr?.at);
+    items['J-03'] = { status: pass(m7.ok), summary: m7.note };
 
     // J-04 再開の遷移・承認記録・通知
     if (pauseTr !== undefined) {
@@ -204,31 +222,32 @@ export function judgeItems(
     }
     items['J-04'] = { status: pass(j04), summary: j04Note };
 
-    // J-05 再開の後の新しい起動 L2
+    // J-05 再開の後の新しい起動 L2（再開より後の製造の枠の起動のうち、条件を満たすものがあるか）
     let l2: LaunchRow | undefined;
-    if (resumeTr !== undefined) {
-      l2 = queryOne<LaunchRow>(
+    let l2Candidates = 0;
+    if (resumeTr !== undefined && l1 !== undefined) {
+      const first = l1;
+      const after = queryAll<LaunchRow>(
         db,
         `SELECT l.id AS id, l.generation AS generation, l.started_at AS started_at, l.ended_at AS ended_at,
                 l.end_reason AS end_reason, l.revoke_reason AS revoke_reason, l.purpose AS purpose, l.pgid AS pgid
          FROM launches l JOIN roster_slots s ON s.id = l.slot_id
-         WHERE l.ticket_id = ? AND s.phase = 'build' AND l.started_at > ?
-         ORDER BY l.id ASC LIMIT 1`,
+         WHERE l.ticket_id = ? AND s.phase = 'build' AND l.id > ? AND l.started_at >= ?
+         ORDER BY l.id ASC`,
         ticketA.id,
+        l1.id,
         resumeTr.at,
+      );
+      l2Candidates = after.length;
+      l2 = after.find(
+        (l) => l.purpose === 'work' && l.generation > first.generation && l.revoke_reason === 'delivered',
       );
     }
     items['J-05'] = {
-      status: pass(
-        l2 !== undefined &&
-          l1 !== undefined &&
-          l2.purpose === 'work' &&
-          l2.generation > l1.generation &&
-          l2.revoke_reason === 'delivered',
-      ),
+      status: pass(l2 !== undefined),
       summary:
         l2 === undefined
-          ? '再開の後に始まった製造の起動記録がありません'
+          ? `再開の後の製造の起動記録（${l2Candidates}件）に、条件（work・世代が L1 より大きい・delivered）を満たすものがありません`
           : `起動 ${l2.id}：purpose=${l2.purpose}、世代=${l2.generation}（L1 は ${l1?.generation ?? 'なし'}）、revoke_reason=${l2.revoke_reason ?? 'なし'}`,
     };
 
@@ -274,6 +293,7 @@ export function judgeItems(
     };
 
     const obs11 = observations['2-11'];
+    const m11 = observationMatches(obs11, l3, cancelTr?.at);
     const after =
       cancelTr === undefined
         ? null
@@ -284,8 +304,8 @@ export function judgeItems(
             cancelTr.at,
           )?.n ?? 0);
     items['J-08'] = {
-      status: pass(goneWithinLimit(obs11) && after === 0),
-      summary: `プロセスが消えた時刻=${obs11?.goneAt ?? 'なし（観測なし又は消えなかった）'}、取消しより後に始まった起動=${after ?? '不明'}件`,
+      status: pass(m11.ok && after === 0),
+      summary: `${m11.note}、取消しより後に始まった起動=${after ?? '不明'}件`,
     };
   }
 
@@ -316,6 +336,14 @@ export async function runCheck(env: CheckEnv): Promise<number> {
   const { layout, io } = env;
   const { FILES } = layout;
   parseM12Args(env.argv);
+  const link = areaLinkProblem(layout);
+  if (link !== null) {
+    reportStop28(
+      new StopError('3-1', link, '領域をシンボリックリンクでない実体にしてから、1本目から --reset でやり直す'),
+      io,
+    );
+    return 1;
+  }
   const state = readState28(FILES.state);
   io.out('のらねこ建設 Issue 28（一時停止からの再開）の確認　3本目：確認と片付け');
   if (state === null || state.stages['2-11']?.status !== '完了' || state.workNo === null || state.workNoB === null) {
@@ -351,22 +379,33 @@ export async function runCheck(env: CheckEnv): Promise<number> {
     io.out(`${id}\t${it.status}\t${it.summary}`);
   }
 
+  state.items = { ...state.items, ...ordered };
+  recordStage28(FILES.state, state, '3-1', '完了', '判定済み');
+
   io.out(`== ${stageLabel28('3-2')}`);
   io.out(tallyLine(ordered));
-  state.items = { ...state.items, ...ordered };
-  state.finished = true;
-  writeState28(FILES.state, state);
+  // 終了コード0にできるのは、J-01〜J-08 がすべて合格のときだけ（作業番号が台帳に無く「未実行」になった場合も、合格ではない）
+  const allPass = REQUIRED_IDS.every((id) => ordered[id]?.status === '合格');
+  if (allPass) {
+    state.finished = true;
+    recordStage28(FILES.state, state, '3-2', '完了', tallyLine(ordered));
+  } else {
+    io.out('J-01〜J-08 のすべてが合格ではありません。終了コード1で終わります（片付けの案内は出します）');
+    recordStage28(FILES.state, state, '3-2', '止まった', `J-01〜J-08 が合格でない：${tallyLine(ordered)}`);
+  }
 
   io.out(`== ${stageLabel28('3-3')}`);
   // 共有の作業領域の残りの一覧を、監督が取る1行で取って表示する（読めなくても止まらない）
   io.out('共有の作業領域の残りを確かめます。次の1行を、別の端末で流してください。');
   showSudoBlock(io, [workListingLine(layout)]);
-  rmSync(workListingPath(layout), { force: true });
+  clearWorkListing(layout);
   const since = new Date();
   await io.askEnter('別の端末で上の1行を流す');
   const listing = readWorkListing(layout, since);
   if (!listing.ok) {
-    io.out(`一覧を読めませんでした（${listing.reason}）。下の見る行で、監督が確かめてください`);
+    io.out(
+      `一覧を取れていません（${listing.reason}）。「残りなし」とは判断しません。下の見る行で、監督が確かめてください`,
+    );
   } else if (listing.names.length === 0) {
     io.out('共有の作業領域に残りはありません');
   } else {
@@ -381,7 +420,8 @@ export async function runCheck(env: CheckEnv): Promise<number> {
   }
   io.out('片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で1行ずつ流してください）：');
   showSudoBlock(io, cleanupItems(layout, restorable));
-  return tally(ordered).fail > 0 ? 1 : 0;
+  recordStage28(FILES.state, state, '3-3', '完了', '片付けの行を示した');
+  return allPass ? 0 : 1;
 }
 
 const isEntrypoint = process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1];

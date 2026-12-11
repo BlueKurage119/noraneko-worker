@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hubHomeChmodLine, sudoLines } from './m12-1-prepare.ts';
 import {
+  backupRestoreLine,
   checkHubStopped,
   confirmBackupAfterSudo,
   consoleIo,
@@ -25,6 +26,7 @@ import {
   writeTestPassphrase,
 } from './m12-common.ts';
 import {
+  areaLinkProblem,
   buildM28Instructions,
   decideStart28,
   inspectWorkArea,
@@ -62,17 +64,19 @@ interface Ctx {
   io: M12Io;
   state: M28State;
   items: Record<string, ItemRecord>;
+  // 段1-2 の権限の確かめが済むまでは、結果ファイルを書かない
+  hold: boolean;
 }
 
 function saveState(ctx: Ctx): void {
   // ハブの領域が（監督の sudo の後に）できるまでは、結果ファイルを書けない
-  if (existsSync(ctx.layout.M12.hubHome)) {
+  if (!ctx.hold && existsSync(ctx.layout.M12.hubHome)) {
     writeState28(ctx.layout.FILES.state, ctx.state);
   }
 }
 
 function markStage(ctx: Ctx, id: string, status: '完了' | '止まった', note?: string): void {
-  if (existsSync(ctx.layout.M12.hubHome)) {
+  if (!ctx.hold && existsSync(ctx.layout.M12.hubHome)) {
     recordStage28(ctx.layout.FILES.state, ctx.state, id, status, note);
   } else {
     ctx.state.stages[id] = { status, at: new Date().toISOString(), ...(note !== undefined ? { note } : {}) };
@@ -169,25 +173,28 @@ async function stage12(ctx: Ctx): Promise<void> {
   const lines = sudoLines(layout, plan.action === 'take');
   showSudoBlock(io, lines);
   await io.askEnter('別の端末で、上の行を上から順に1行ずつ実行する');
-  // 控えの照合と、書換え後の値の記録は、場所・持ち主・権限の点検より先に行う（点検で止まっても、値が残るように）
+  // sudo の行の後は、領域の確かめが済むまで結果ファイルを書かない
+  ctx.hold = true;
+  // 控えの照合（読むだけ）。書換え後の値の記録は、場所・持ち主・権限の点検の後に行う
   const confirmed = confirmBackupAfterSudo(layout, ctx.state);
   if (!confirmed.ok) {
     throw new StopError('1-2', confirmed.reason, backupHelp);
   }
-  ctx.state.config_after_sha256 = confirmed.after;
-  // 結果ファイルは、ハブの領域ができていれば書く（なければ、後の点検で止まる）
-  saveState(ctx);
+  // 領域の実体を確かめるまで、結果ファイルを書かない
+  const link = areaLinkProblem(layout);
+  if (link !== null) {
+    throw new StopError('1-2', link, '領域をシンボリックリンクでない実体にしてから、1本目を流し直す');
+  }
+  // 権限の確かめより前に結果ファイルを書かない。止まったときは、書換えが済んだ設定を控えから戻してから流し直す
+  const permNext = (head: string): string =>
+    `${head}。控えを設定へ戻す行（${backupRestoreLine(layout)}）も流してから、1本目を流し直す`;
   const uid = process.getuid?.();
   for (const d of [M12.testRepo, M12.hubHome, M12.mirrorsDir]) {
     if (!existsSync(d)) {
-      throw new StopError('1-2', `${d} がありません`, '上の sudo の行を流してから、もう一度1本目を流す');
+      throw new StopError('1-2', `${d} がありません`, permNext('上の sudo の行を流す'));
     }
     if (uid !== undefined && statSync(d).uid !== uid) {
-      throw new StopError(
-        '1-2',
-        `${d} の持ち主が監督のユーザーではありません`,
-        '上の chown の行を流してから、もう一度1本目を流す',
-      );
+      throw new StopError('1-2', `${d} の持ち主が監督のユーザーではありません`, permNext('上の chown の行を流す'));
     }
   }
   const hubMode = statSync(M12.hubHome).mode & 0o777;
@@ -195,9 +202,13 @@ async function stage12(ctx: Ctx): Promise<void> {
     throw new StopError(
       '1-2',
       `${M12.hubHome} の権限が 0700 ではありません（${hubMode.toString(8)}）`,
-      `次の行を流してから、もう一度1本目を流す：${hubHomeChmodLine(layout)}`,
+      permNext(`次の行を流す：${hubHomeChmodLine(layout)}`),
     );
   }
+  ctx.state.config_after_sha256 = confirmed.after;
+  // ここまで来て初めて結果ファイルを書く
+  ctx.hold = false;
+  saveState(ctx);
   let cfg: {
     write_file?: { launch_dir?: string[] };
     clis?: { copilot?: { models?: string[] } };
@@ -403,17 +414,21 @@ function resetArtifacts(layout: M12Layout, io: M12Io): void {
       rmSync(path.join(M12.testRepo, f), { force: true });
     }
   }
-  if (existsSync(M12.testMirror)) {
-    rmSync(M12.testMirror, { recursive: true, force: true });
-  }
   io.out(
-    '試験用の領域の中の、このスクリプトが作ったものを消しました（sudo の要るもの――受注者のクローンなど――は、3本目の片付けの行で示します）。',
+    '試験用の領域の中の、このスクリプトが作ったものを消しました（共有の領域の物――本線の写し・受注者のクローンなど――は消しません。3本目の片付けの行で示します）。',
   );
 }
 
 export async function runPrepare(env: PrepareEnv): Promise<number> {
   const { layout, io } = env;
   const { reset } = parseM12Args(env.argv);
+  // 最初の書込み・削除の前に、領域の実体を確かめる
+  const link = areaLinkProblem(layout);
+  if (link !== null) {
+    io.err(`止まった段：領域の実体の確かめ（${link}）`);
+    io.err('次にすること：領域をシンボリックリンクでない実体にしてから、1本目を流し直す');
+    return 1;
+  }
   let existing: M28State | null = null;
   try {
     existing = readState28(layout.FILES.state);
@@ -437,7 +452,7 @@ export async function runPrepare(env: PrepareEnv): Promise<number> {
     for (const l of decision.lines) io.out(l);
     return decision.exitCode;
   }
-  const ctx: Ctx = { env, layout, io, state: decision.state, items: {} };
+  const ctx: Ctx = { env, layout, io, state: decision.state, items: {}, hold: false };
   // 控えとの照合の値を、初めからにした結果ファイルへ、すぐ書き戻す
   if (reset) saveState(ctx);
   io.out('のらねこ建設 Issue 28（一時停止からの再開）の確認　1本目：準備');

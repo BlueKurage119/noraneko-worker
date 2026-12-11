@@ -6,9 +6,11 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -38,7 +40,7 @@ import {
 } from '../../src/hubgit/verify/m12-common.ts';
 import { runPrepare as runPrepare28 } from '../../src/hubgit/verify/m28-1-prepare.ts';
 import { type HubHandle, runRun } from '../../src/hubgit/verify/m28-2-run.ts';
-import { runCheck } from '../../src/hubgit/verify/m28-3-check.ts';
+import { judgeItems, runCheck } from '../../src/hubgit/verify/m28-3-check.ts';
 import {
   buildM28Instructions,
   decideStart28,
@@ -49,8 +51,10 @@ import {
   newState28,
   observeProcessGone,
   readState28,
+  watchStampAndObserve,
   workListingLine,
   workListingPath,
+  workListingTmpPath,
   writeState28,
 } from '../../src/hubgit/verify/m28-common.ts';
 
@@ -212,7 +216,11 @@ function fakeHubStarter(layout: M12Layout, calls: { n: number }): () => Promise<
 // 3本目を、2本目まで終わった結果ファイルと台帳で流す。matching が true のとき、控えとの照合が合う状態にする
 async function runCheckOnFinished(
   area: Area,
-  options: { matching: boolean; ledger?: (path: string) => void },
+  options: {
+    matching: boolean;
+    ledger?: (path: string) => void;
+    observations?: M28State['processObservations'];
+  },
 ): Promise<{ out: string[]; err: string[]; code: number; before: string | null }> {
   const { M12, FILES } = area.layout;
   mkdirSync(M12.hubHome, { recursive: true, mode: 0o700 });
@@ -228,7 +236,7 @@ async function runCheckOnFinished(
   st.workNoB = 'NRK-0000014';
   st.config_before_sha256 = before;
   st.config_after_sha256 = options.matching ? after : 'e'.repeat(64);
-  st.processObservations = SAMPLE_OBSERVATIONS;
+  st.processObservations = options.observations ?? SAMPLE_OBSERVATIONS;
   writeState28(FILES.state, st);
   const fake = makeIo({ onEnter: (sudo) => runSudoLines(sudo) });
   const code = await runCheck({ layout: area.layout, argv: [], io: fake.io });
@@ -271,6 +279,8 @@ interface LedgerVariant {
   l1EndReason?: string;
   dirtyNotice?: string;
   l2Revoke?: string;
+  // 再開の直後（同じ時刻）に、条件を満たさない起動（回答用）を先に置く
+  answerBeforeL2?: boolean;
 }
 
 // 作業番号 NRK-0000013（A）・NRK-0000014（B）の、全項目が合格になる台帳を作る（外部キーは切って、判定が読む列だけを入れる）
@@ -335,19 +345,40 @@ function buildLedger(dbPath: string, variant: LedgerVariant = {}): void {
       variant.l1EndReason ?? 'killed',
       'killed',
     );
-    launch.run(
-      2,
-      1,
-      1,
-      1,
-      2,
-      't2',
-      4300,
-      '2026-12-11T01:05:01.000Z',
-      '2026-12-11T01:10:00.000Z',
-      'exited',
-      variant.l2Revoke ?? 'delivered',
-    );
+    if (variant.answerBeforeL2 === true) {
+      // 再開と同じ時刻に始まった回答用の起動（条件を満たさない）が、条件を満たす起動より先にある
+      db.prepare(
+        `INSERT INTO launches (id, assignee_id, ticket_id, slot_id, generation, token_hash, os_user, cli, args_json, home, path_env, clone_id, pgid, deadline_at, started_at, ended_at, end_reason, revoke_reason, purpose)
+         VALUES (2, 1, 1, 1, 2, 't2a', 'w', 'codex', '[]', '/h', '/p', 1, 4299, '2026-12-11T09:00:00.000Z', ?, '2026-12-11T01:05:05.000Z', 'waiting', 'exited', 'answer')`,
+      ).run(T.resume);
+      launch.run(
+        6,
+        1,
+        1,
+        1,
+        3,
+        't2',
+        4300,
+        '2026-12-11T01:05:06.000Z',
+        '2026-12-11T01:10:00.000Z',
+        'exited',
+        variant.l2Revoke ?? 'delivered',
+      );
+    } else {
+      launch.run(
+        2,
+        1,
+        1,
+        1,
+        2,
+        't2',
+        4300,
+        '2026-12-11T01:05:01.000Z',
+        '2026-12-11T01:10:00.000Z',
+        'exited',
+        variant.l2Revoke ?? 'delivered',
+      );
+    }
     launch.run(3, 2, 2, 2, 1, 't3', 4343, '2026-12-11T01:19:00.000Z', '2026-12-11T01:20:03.000Z', 'killed', 'killed');
     const post = db.prepare(
       `INSERT INTO posts (id, ticket_id, thread_seq, kind, author_kind, author_ref, to_json, summary, at)
@@ -837,15 +868,41 @@ describe('Issue 28 実機の確認スクリプト m28-*（B-23）', () => {
     assert.equal(calls.n, 0, 'ハブを起動してはいけません');
     assert.match(run.err.join('\n'), /止まった段：段2-1 /);
     viewErase(a2, run.out);
-    assert.equal(readState28(a2.layout.FILES.state)?.stages['2-1']?.status, '止まった');
+    // ハブを起動する前の点検で止まったときは、記録を残さない（残りを消せば、2本目だけをそのまま流し直せる）
+    assert.equal(readState28(a2.layout.FILES.state)?.stages['2-1'], undefined);
+    rmSync(path.join(a2.layout.M12.workRoot, 'launches'), { recursive: true, force: true });
+    mkdirSync(path.join(a2.layout.M12.workRoot, 'launches'));
+    const callsRe = { n: 0 };
+    const rerun = makeIo({
+      onEnter: (sudo, nth) => {
+        runSudoLines(sudo);
+        if (nth === 2) throw new Error('試験の打切り');
+      },
+    });
+    await assert.rejects(
+      runRun({
+        layout: a2.layout,
+        argv: [],
+        io: rerun.io,
+        walWaitMs: 50,
+        startHub: fakeHubStarter(a2.layout, callsRe),
+      }),
+      /試験の打切り/,
+    );
+    assert.equal(callsRe.n, 1, '残りを消した後は、2本目だけを流し直せる');
 
     // 一覧のファイルが無い・古いときも止まる（同じ1行を示す）
-    for (const mode of ['none', 'old'] as const) {
+    for (const mode of ['none', 'old', 'failed'] as const) {
       const a3 = await makeArea();
       assert.equal((await fullPrepare(a3)).code, 0);
       const calls3 = { n: 0 };
       const run3 = makeIo({
         onEnter: (sudo) => {
+          if (mode === 'failed') {
+            // 取得の行が失敗した：リダイレクトだけが先にでき、完成の名前へは付け替わらない
+            writeFileSync(workListingTmpPath(a3.layout), '');
+            assert.ok(sudo.length === 1);
+          }
           if (mode === 'old') {
             runSudoLines(sudo);
             const old = new Date(Date.now() - 3_600_000);
@@ -866,7 +923,21 @@ describe('Issue 28 実機の確認スクリプト m28-*（B-23）', () => {
       assert.equal(calls3.n, 0);
       assert.match(run3.err.join('\n'), /止まった段：段2-1 /);
       assert.ok(run3.out.filter((l) => l === workListingLine(a3.layout)).length >= 2, '同じ1行をもう一度示す');
+      assert.ok(!run3.out.some((l) => l.includes('残りはありません')), '「残りなし」と出してはいけません');
+      if (mode === 'failed') assert.ok(run3.out.some((l) => l.includes('一覧を取れていません')));
     }
+
+    // 段1-5 でも、取得の行が失敗して空のファイルだけが残ったときは「残りなし」としない
+    const a5 = await makeArea();
+    const fake5 = makeIo({
+      onEnter: (sudo, nth) => {
+        if (nth === 1) runSudoLines(sudo);
+        else writeFileSync(workListingTmpPath(a5.layout), '');
+      },
+    });
+    assert.equal(await prepare(a5, fake5), 1);
+    assert.match(fake5.err.join('\n'), /止まった段：段1-5 /);
+    assert.ok(!fake5.out.some((l) => l.includes('残りはありません')));
 
     // 残りが無ければ止まらない（段1-5 は fullPrepare が通り、段2-1 はハブの起動へ進む）
     const a4 = await makeArea();
@@ -1025,5 +1096,319 @@ describe('Issue 28 確認スクリプトの補助の部品（B-23 の補足）',
     assert.equal(await prepare(area, fake), 1);
     assert.match(fake.err.join('\n'), /止まった段：段1-2 /);
     assert.match(fake.err.join('\n'), /0700/);
+  });
+});
+
+describe('Issue 28 確認スクリプトの直し（独立レビューの指摘 A-1〜A-9）', () => {
+  it('B-23⑩補（A-1）: 一覧を取る行は、成功したときだけ完成の名前になる。sudo が失敗した形（false に置き換え）では完成の名前ができない。3本目も「残りなし」とは出さない', async () => {
+    const layout = (await makeArea()).layout;
+    const line = workListingLine(layout);
+    assert.equal(line.match(/\bsudo\b/g)?.length, 1);
+    assert.ok(line.includes('&&'));
+    mkdirSync(layout.M12.hubHome, { recursive: true, mode: 0o700 });
+    // 失敗する sudo（find の代わりに false）：リダイレクトで一時のファイルはできるが、完成の名前はできない
+    const failing = line.replace(/^sudo find [^>]*>/, 'false >');
+    spawnSync('/bin/sh', ['-c', failing]);
+    assert.ok(existsSync(workListingTmpPath(layout)));
+    assert.ok(!existsSync(workListingPath(layout)));
+    // 成功する形では、完成の名前ができる
+    runSudoLines([line]);
+    assert.ok(existsSync(workListingPath(layout)));
+    assert.ok(!existsSync(workListingTmpPath(layout)));
+
+    // 3本目：取得が失敗したときは、「残りなし」とは出さない
+    const area = await makeArea();
+    const { M12, FILES } = area.layout;
+    mkdirSync(M12.hubHome, { recursive: true, mode: 0o700 });
+    openLedger(FILES.ledger).close();
+    const st = newState28();
+    st.stages['2-11'] = { status: '完了', at: '2026-12-11T00:00:00.000Z' };
+    st.workNo = 'NRK-0000013';
+    st.workNoB = 'NRK-0000014';
+    writeState28(FILES.state, st);
+    const fake = makeIo({ onEnter: () => writeFileSync(workListingTmpPath(area.layout), '') });
+    await runCheck({ layout: area.layout, argv: [], io: fake.io });
+    assert.ok(fake.out.some((l) => l.includes('一覧を取れていません')));
+    assert.ok(!fake.out.some((l) => l.includes('残りはありません')));
+  });
+
+  it('B-23補（A-2）: 1本目の --reset は、共有の根の下の本線の写しを消さない', async () => {
+    const area = await makeArea();
+    assert.equal((await fullPrepare(area)).code, 0);
+    const mirror = area.layout.M12.testMirror;
+    mkdirSync(mirror, { recursive: true });
+    writeFileSync(path.join(mirror, 'HEAD'), 'ref: refs/heads/main\n');
+    const again = await fullPrepare(area, ['--reset']);
+    assert.equal(again.code, 0, again.fake.err.join('\n'));
+    assert.equal(readFileSync(path.join(mirror, 'HEAD'), 'utf8'), 'ref: refs/heads/main\n');
+  });
+
+  it('B-23補（A-2）: ハブの領域・試験用のリポジトリがシンボリックリンクなら、1本目・2本目・3本目は最初の書込み・削除の前に止まる', async () => {
+    for (const which of ['hubHome', 'testRepo'] as const) {
+      for (const script of ['prepare', 'prepare-reset', 'run', 'run-reset', 'check'] as const) {
+        const area = await makeArea();
+        const target = mkdtempSync(path.join(os.tmpdir(), 'nrk-m28-link-'));
+        tempRoots.push(target);
+        writeFileSync(path.join(target, 'keep.txt'), 'keep');
+        const link = area.layout.M12[which];
+        symlinkSync(target, link);
+        const fake = makeIo();
+        let code: number;
+        if (script.startsWith('prepare')) {
+          code = await prepare(area, fake, script === 'prepare-reset' ? ['--reset'] : []);
+        } else if (script.startsWith('run')) {
+          code = await runRun({
+            layout: area.layout,
+            argv: script === 'run-reset' ? ['--reset'] : [],
+            io: fake.io,
+            walWaitMs: 50,
+          });
+        } else {
+          code = await runCheck({ layout: area.layout, argv: [], io: fake.io });
+        }
+        assert.equal(code, 1, `${which}/${script}`);
+        assert.match([...fake.err, ...fake.out].join('\n'), /シンボリックリンク/);
+        assert.deepEqual(readdirSync(target), ['keep.txt'], `${which}/${script}: リンク先に書き込まれています`);
+      }
+    }
+  });
+
+  it('B-23補（A-2）: 段1-2 は、権限（0700）の確かめより前に結果ファイルを書かない。控えを戻す行を示す', async () => {
+    const area = await makeArea();
+    const chmod = hubHomeChmodLine(area.layout);
+    const fake = makeIo({
+      onEnter: (sudo) => {
+        runSudoLines(sudo, (l) => l === chmod);
+        chmodSync(area.layout.M12.hubHome, 0o755);
+      },
+    });
+    assert.equal(await prepare(area, fake), 1);
+    assert.match(fake.err.join('\n'), /止まった段：段1-2 /);
+    assert.match(fake.err.join('\n'), /sudo mv -f /);
+    assert.ok(!existsSync(area.layout.FILES.state), '権限の確かめの前に結果ファイルが書かれています');
+  });
+
+  it('B-23⑨補（A-3）: 合言葉のファイルが無い・準備の値と違うとき、2本目はハブを起動せず、値を表示せずに止まる', async () => {
+    for (const mode of ['missing', 'mismatch'] as const) {
+      const area = await makeArea();
+      assert.equal((await fullPrepare(area)).code, 0);
+      const { FILES } = area.layout;
+      if (mode === 'missing') rmSync(FILES.passphrase);
+      else writeFileSync(FILES.passphrase, 'otherphrase9999\n', { mode: 0o600 });
+      const calls = { n: 0 };
+      const run = makeIo({ onEnter: (sudo) => runSudoLines(sudo) });
+      const code = await runRun({
+        layout: area.layout,
+        argv: [],
+        io: run.io,
+        walWaitMs: 50,
+        startHub: fakeHubStarter(area.layout, calls),
+      });
+      assert.equal(code, 1, mode);
+      assert.equal(calls.n, 0, 'ハブを起動してはいけません');
+      const text = [...run.out, ...run.err].join('\n');
+      assert.ok(!text.includes('otherphrase9999') && !text.includes(PASSPHRASE), '合言葉の値を表示してはいけません');
+      assert.match(text, /準備で定めた値と一致しません/);
+      assert.match(text, /m28-1-prepare\.ts --reset/);
+      assert.equal(run.enters, 0);
+    }
+  });
+
+  it('B-23補（A-4）: 判子の遷移が見つかった時点から観測を始める。Enter が遅くても不合格にならず、Enter の後も見つからなければ null', async () => {
+    let t = new Date('2026-12-11T01:00:00.000Z').getTime();
+    const now = () => new Date(t);
+    const sleepFn = async (ms: number) => {
+      t += ms;
+    };
+    // 判子（01:00:05）の直後にプロセスが消える。Enter は押されないまま（10分後でも押されていない）でも観測できる
+    const found = await watchStampAndObserve({
+      findStampAt: () => (t >= new Date('2026-12-11T01:00:05.000Z').getTime() ? '2026-12-11T01:00:05.000Z' : undefined),
+      launchId: 1,
+      pgid: 4242,
+      isEnterDone: () => false,
+      readPgids: () => (t >= new Date('2026-12-11T01:00:07.000Z').getTime() ? [] : [4242]),
+      now,
+      sleepFn,
+    });
+    assert.ok(found !== null);
+    assert.equal(found.withinLimit, true);
+    assert.equal(found.stampedAt, '2026-12-11T01:00:05.000Z');
+    assert.ok(found.samples.at(-1)?.count === 0);
+    // 判子が見つからないまま Enter が済み、待ちの上限が過ぎれば null
+    t = new Date('2026-12-11T01:00:00.000Z').getTime();
+    const none = await watchStampAndObserve({
+      findStampAt: () => undefined,
+      launchId: 1,
+      pgid: 4242,
+      isEnterDone: () => true,
+      waitAfterEnterMs: 5000,
+      now,
+      sleepFn,
+    });
+    assert.equal(none, null);
+    // 中断されたら null
+    const aborted = await watchStampAndObserve({
+      findStampAt: () => undefined,
+      launchId: 1,
+      pgid: 4242,
+      isEnterDone: () => false,
+      isAborted: () => true,
+      now,
+      sleepFn,
+    });
+    assert.equal(aborted, null);
+  });
+
+  it('B-23②補（A-5）: J-05 は、再開より後の製造の起動のうち条件を満たすものがあれば合格（条件を満たさない回答用の起動が先にあっても）。再開と同じミリ秒に始まった起動も数える', async () => {
+    const area = await makeArea();
+    const out = await runCheckOnFinished(area, {
+      matching: true,
+      ledger: (p) => buildLedger(p, { answerBeforeL2: true }),
+    });
+    assert.ok(
+      out.out.some((l) => l.startsWith('J-05\t合格\t')),
+      out.out.join('\n'),
+    );
+    assert.equal(out.code, 0);
+  });
+
+  it('B-23②補（A-6）: J-03・J-08 は、観測を台帳の L1・L3 と判子の時刻に結び付けて判定する。別の起動・別の pgid・判子より前・0件を見ていない観測は不合格', async () => {
+    const cases: Array<{ name: string; obs: M28State['processObservations']; fails: string[] }> = [
+      {
+        name: '別の起動',
+        obs: {
+          '2-7': { ...SAMPLE_OBSERVATIONS['2-7'], launchId: 99 } as never,
+          '2-11': { ...SAMPLE_OBSERVATIONS['2-11'], launchId: 98 } as never,
+        },
+        fails: ['J-03', 'J-08'],
+      },
+      {
+        name: '別の pgid',
+        obs: {
+          '2-7': { ...SAMPLE_OBSERVATIONS['2-7'], pgid: 1 } as never,
+          '2-11': { ...SAMPLE_OBSERVATIONS['2-11'], pgid: 2 } as never,
+        },
+        fails: ['J-03', 'J-08'],
+      },
+      {
+        name: '判子より前の時刻',
+        obs: {
+          '2-7': {
+            ...SAMPLE_OBSERVATIONS['2-7'],
+            samples: [{ at: '2026-12-11T00:59:00.000Z', count: 0 }],
+            goneAt: '2026-12-11T00:59:00.000Z',
+          } as never,
+          '2-11': {
+            ...SAMPLE_OBSERVATIONS['2-11'],
+            samples: [{ at: '2026-12-11T01:19:00.000Z', count: 0 }],
+            goneAt: '2026-12-11T01:19:00.000Z',
+          } as never,
+        },
+        fails: ['J-03', 'J-08'],
+      },
+      {
+        name: '60秒を過ぎた',
+        obs: {
+          '2-7': { ...SAMPLE_OBSERVATIONS['2-7'], samples: [{ at: '2026-12-11T01:01:11.000Z', count: 0 }] } as never,
+          '2-11': SAMPLE_OBSERVATIONS['2-11'] as never,
+        },
+        fails: ['J-03'],
+      },
+      {
+        name: '0件を見ていない（goneAt だけがある）',
+        obs: {
+          '2-7': { ...SAMPLE_OBSERVATIONS['2-7'], samples: [{ at: '2026-12-11T01:00:13.000Z', count: 3 }] } as never,
+          '2-11': {
+            ...SAMPLE_OBSERVATIONS['2-11'],
+            samples: [{ at: '2026-12-11T01:20:03.000Z', count: null }],
+          } as never,
+        },
+        fails: ['J-03', 'J-08'],
+      },
+    ];
+    for (const c of cases) {
+      const area = await makeArea();
+      const res = await runCheckOnFinished(area, {
+        matching: true,
+        ledger: (p) => buildLedger(p),
+        observations: c.obs,
+      });
+      assert.equal(res.code, 1, c.name);
+      for (const id of ['J-03', 'J-08']) {
+        const want = c.fails.includes(id) ? '不合格' : '合格';
+        assert.ok(
+          res.out.some((l) => l.startsWith(`${id}\t${want}\t`)),
+          `${c.name}: ${id} は ${want}\n${res.out.join('\n')}`,
+        );
+      }
+    }
+  });
+
+  it('B-23②補（A-7）: 作業番号が台帳に見つからず「未実行」になった場合は終了コード1で、finished を立てず、段3-1〜3-3 を記録し、片付けの案内は出す', async () => {
+    const area = await makeArea();
+    const { M12, FILES } = area.layout;
+    mkdirSync(M12.hubHome, { recursive: true, mode: 0o700 });
+    openLedger(FILES.ledger).close();
+    copyFileSync(M12.launcherConfig, M12.launcherBackup);
+    const st = newState28();
+    st.stages['2-11'] = { status: '完了', at: '2026-12-11T00:00:00.000Z' };
+    st.workNo = 'NRK-0000099';
+    st.workNoB = 'NRK-0000098';
+    writeState28(FILES.state, st);
+    const fake = makeIo({ onEnter: (sudo) => runSudoLines(sudo) });
+    assert.equal(await runCheck({ layout: area.layout, argv: [], io: fake.io }), 1);
+    const after = readState28(FILES.state);
+    assert.equal(after?.finished, false);
+    for (const id of ['3-1', '3-2', '3-3']) assert.ok(after?.stages[id]?.at, `段${id} が記録されていません`);
+    assert.ok(fake.out.some((l) => l.startsWith('片付け（')));
+    assert.ok(fake.out.some((l) => l === workAreaEraseLine(area.layout)));
+    // 台帳に1件だけ合格でない項目があっても、終了コードは1
+    const db = openLedger(':memory:');
+    try {
+      assert.equal(judgeItems(db, null, null, {})['J-01']?.status, '未実行');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('B-23⑫補（A-9）: --reset が止まったとき、設定・合言葉・ログ・試験用のリポジトリの中身・写し・台帳・結果ファイルは、中身まで変わらない', async () => {
+    for (const script of ['prepare', 'run'] as const) {
+      const { server, port } = await listenOnFreePort();
+      servers.push(server);
+      const area = await makeArea({ mcpPort: port, uiPort: await freePort() });
+      const { FILES, M12 } = area.layout;
+      mkdirSync(M12.hubHome, { mode: 0o700 });
+      mkdirSync(path.join(M12.testRepo, '.git'), { recursive: true });
+      mkdirSync(M12.testMirror, { recursive: true });
+      writeState28(FILES.state, newState28());
+      const files = [
+        FILES.config,
+        FILES.passphrase,
+        FILES.hubLog,
+        FILES.ledger,
+        FILES.orchestratorMcp,
+        FILES.instructions,
+        FILES.orchestratorToken,
+        path.join(M12.testRepo, 'AGENTS.md'),
+        path.join(M12.testRepo, 'README.md'),
+        path.join(M12.testRepo, '.git', 'HEAD'),
+        path.join(M12.testMirror, 'HEAD'),
+      ];
+      for (const f of files) writeFileSync(f, `内容:${path.basename(f)}\n`);
+      const snapshot = new Map(
+        [...files, FILES.state, M12.launcherConfig].map((f) => [f, readFileSync(f, 'utf8')] as const),
+      );
+      const fake = makeIo();
+      const code =
+        script === 'prepare'
+          ? await prepare(area, fake, ['--reset'])
+          : await runRun({ layout: area.layout, argv: ['--reset'], io: fake.io, walWaitMs: 50 });
+      assert.equal(code, 1);
+      for (const [f, body] of snapshot) {
+        assert.ok(existsSync(f), `${f} が消されています`);
+        assert.equal(readFileSync(f, 'utf8'), body, `${f} の中身が変わっています`);
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

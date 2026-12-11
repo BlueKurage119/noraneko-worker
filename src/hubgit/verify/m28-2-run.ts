@@ -17,13 +17,14 @@ import {
   readTestPassphrase,
   StopError,
   sleep,
+  testPassphrase,
 } from './m12-common.ts';
 import {
+  areaLinkProblem,
   inspectWorkArea,
   type M28State,
   m28Layout,
   newState28,
-  observeProcessGone,
   PROCESS_GONE_LIMIT_SEC,
   type ProcessObservation,
   readPgidsFromPs,
@@ -34,6 +35,7 @@ import {
   STAGE_ORDER_28,
   stageLabel28,
   waitUntil28,
+  watchStampAndObserve,
   writeState28,
 } from './m28-common.ts';
 
@@ -121,6 +123,13 @@ export async function runRun(env: RunEnv): Promise<number> {
   const { reset } = parseM12Args(env.argv);
   const emit = io.out;
   let hub: HubHandle | null = null;
+  // 最初の書込み・削除の前に、領域の実体を確かめる
+  const link = areaLinkProblem(layout);
+  if (link !== null) {
+    io.err(`止まった段：領域の実体の確かめ（${link}）`);
+    io.err('次にすること：領域をシンボリックリンクでない実体にしてから、1本目を --reset 付きで流し直す');
+    return 1;
+  }
 
   function ledgerQuery<T>(fn: (db: ReturnType<typeof openLedgerReadOnly>) => T, fallback: T): T {
     if (!existsSync(FILES.ledger)) return fallback;
@@ -166,6 +175,19 @@ export async function runRun(env: RunEnv): Promise<number> {
           phase,
         ),
       undefined,
+    );
+  }
+
+  // そのチケットに、未終了の起動記録があるか（あれば、ハブは再開を受け付けない）
+  function hasUnfinishedLaunch(workNo: string): boolean {
+    return ledgerQuery(
+      (db) =>
+        (queryOne<{ n: number }>(
+          db,
+          'SELECT COUNT(*) AS n FROM launches l JOIN tickets t ON t.id = l.ticket_id WHERE t.work_no = ? AND l.ended_at IS NULL',
+          workNo,
+        )?.n ?? 0) > 0,
+      true,
     );
   }
 
@@ -270,22 +292,34 @@ export async function runRun(env: RunEnv): Promise<number> {
   process.once('SIGTERM', onSignal);
 
   emit('のらねこ建設 Issue 28（一時停止からの再開）の確認　2本目：通し');
+  // ハブを起動する前の点検で止まったときは、記録を残さない（2本目だけを、もう一度流し直せる）
+  let preHub = true;
   try {
-    // 段2-1 共有の作業領域の点検（ハブを起動する直前）とハブの起動
+    // 段2-1 合言葉の確かめ、共有の作業領域の点検（ハブを起動する直前）、ハブの起動
     emit(`== ${stageLabel28('2-1')}`);
+    // 合言葉のファイルが、今回の準備（1本目）で定めた固定の値であること。違う・無いときは、値を出さずに止まる
+    // （ハブは、無い合言葉を乱数で作るので、起動してはいけない）
+    if (readTestPassphrase(layout) !== testPassphrase(new Date(state.startedAt))) {
+      throw new StopError(
+        '2-1',
+        '合言葉のファイルが、準備で定めた値と一致しません（無い、又は書き換わっています）',
+        `${RESET_NEXT}（この停止は記録していません）`,
+      );
+    }
     await inspectWorkArea(
       io,
       layout,
       '2-1',
-      '中身を確かめ、全部を消す行を流してから、2本目をもう一度流す（node src/hubgit/verify/m28-2-run.ts）',
+      '中身を確かめ、全部を消す行を流してから、2本目をもう一度流す（node src/hubgit/verify/m28-2-run.ts。この停止は記録していないので、そのまま流し直せます）',
     );
     if ((await probePort(M12.mcpPort)) === 'open' || (await probePort(M12.uiPort)) === 'open') {
       throw new StopError(
         '2-1',
         `ポート ${M12.mcpPort} 又は ${M12.uiPort} が使われています`,
-        '使っているハブを止めてから、流し直す',
+        '使っているハブを止めてから、2本目をもう一度流す（この停止は記録していないので、そのまま流し直せます）',
       );
     }
+    preHub = false;
     hub = await (env.startHub ?? spawnHub)(layout);
     if (!(await waitPort(M12.mcpPort, STAGE_LIMIT_MIN_28['2-1'] * 60_000, true))) {
       throw new StopError(
@@ -442,7 +476,26 @@ export async function runRun(env: RunEnv): Promise<number> {
     emit(
       `判子を押したら、すぐに Enter を押してください（判子の後 ${PROCESS_GONE_LIMIT_SEC} 秒の間のプロセスの消滅を見ます）。`,
     );
-    await io.askEnter('一時停止の判子（理由：m28 の試験）を押す');
+    // プロセスの消滅の観測は、判子の遷移が台帳に現れた時点から始める（監督の Enter を待たない）
+    let enterDone = false;
+    let aborted = false;
+    const pauseWatch = watchStampAndObserve({
+      findStampAt: () => transitionAt(workNoA, 20, 'stamp_pause'),
+      launchId: buildLaunch.id,
+      pgid: buildLaunch.pgid,
+      isEnterDone: () => enterDone,
+      isAborted: () => aborted,
+      readPgids: env.readPgids ?? readPgidsFromPs,
+    });
+    pauseWatch.catch(() => undefined);
+    try {
+      await io.askEnter('一時停止の判子（理由：m28 の試験）を押す');
+    } catch (err) {
+      aborted = true;
+      throw err;
+    } finally {
+      enterDone = true;
+    }
     markOperator('2-6');
     finish('2-6', `起動 ${buildLaunch.id}`);
 
@@ -468,12 +521,14 @@ export async function runRun(env: RunEnv): Promise<number> {
         `不合格として止まります。${RESET_NEXT}`,
       );
     }
-    const pauseObs: ProcessObservation = await observeProcessGone({
-      launchId: buildLaunch.id,
-      pgid: buildLaunch.pgid,
-      stampedAt: pauseAt,
-      readPgids: env.readPgids ?? readPgidsFromPs,
-    });
+    const pauseObs: ProcessObservation | null = await pauseWatch;
+    if (pauseObs === null) {
+      throw new StopError(
+        '2-7',
+        '一時停止の判子の遷移を台帳で確かめられませんでした',
+        `判子の画面を確かめ、${RESET_NEXT}`,
+      );
+    }
     state.processObservations['2-7'] = pauseObs;
     writeState28(FILES.state, state);
     if (!pauseObs.withinLimit) {
@@ -486,6 +541,22 @@ export async function runRun(env: RunEnv): Promise<number> {
     emit(
       `起動 ${buildLaunch.id} のプロセス（pgid ${buildLaunch.pgid}）が消えたことを確かめました（${pauseObs.goneAt ?? ''}）`,
     );
+    // 再開の判子を案内する前に、ハブが再開を受け付けられる状態（未終了の起動記録がない）になったことを確かめる
+    const settled = await waitUntil28({
+      out: io.out,
+      stage: '2-7',
+      limitMin: STAGE_LIMIT_MIN_28['2-7'],
+      check: () => !hasUnfinishedLaunch(workNoA),
+      describe: () => '：ハブが停止の結果を処理するのを待っています',
+      pollMs: 1000,
+    });
+    if (!settled) {
+      throw new StopError(
+        '2-7',
+        '未終了の起動記録が残っています（ハブは再開を受け付けません）',
+        `ハブのログと台帳の通知を確かめ、${RESET_NEXT}`,
+      );
+    }
     finish('2-7');
 
     // 段2-8 再開の判子と、新しい起動の検知
@@ -495,46 +566,52 @@ export async function runRun(env: RunEnv): Promise<number> {
     );
     await io.askEnter('再開の判子（画面の未コミット差分を確かめる）を押す');
     markOperator('2-8');
+    // 履歴で確かめる：No.22（stamp_resume）の遷移と、その後に始まった製造の枠の work の起動記録（終了済みでもよい）
     const resumed = await waitUntil28({
       out: io.out,
       stage: '2-8',
       limitMin: STAGE_LIMIT_MIN_28['2-8'],
-      check: () => ticketState(workNoA) === 'building' && transitionAt(workNoA, 22, 'stamp_resume') !== undefined,
+      check: () => transitionAt(workNoA, 22, 'stamp_resume') !== undefined,
       describe: () => `：状態=${ticketState(workNoA)}（再開の反映を待っています）`,
     });
     if (!resumed) {
-      throw new StopError('2-8', '再開（製造中への復帰）を確かめられませんでした', `判子の画面を確かめ、${RESET_NEXT}`);
+      throw new StopError('2-8', '再開（遷移 No.22）を確かめられませんでした', `判子の画面を確かめ、${RESET_NEXT}`);
     }
     const resumeAt = transitionAt(workNoA, 22, 'stamp_resume') ?? '';
-    let newLaunch: LaunchLite | undefined;
+    let newLaunchId: number | undefined;
     const relaunched = await waitUntil28({
       out: io.out,
       stage: '2-8',
       limitMin: STAGE_LIMIT_MIN_28['2-8'],
       check: () => {
-        const l = openLaunch(workNoA, 'build');
-        const started =
-          l === undefined
-            ? undefined
-            : ledgerQuery(
-                (db) => queryOne<{ started_at: string }>(db, 'SELECT started_at FROM launches WHERE id = ?', l.id),
-                undefined,
-              );
-        if (l !== undefined && l.id !== buildLaunch.id && started !== undefined && started.started_at > resumeAt) {
-          newLaunch = l;
-          return true;
-        }
-        return false;
+        const row = ledgerQuery(
+          (db) =>
+            queryOne<{ id: number }>(
+              db,
+              `SELECT l.id AS id FROM launches l
+               JOIN roster_slots s ON s.id = l.slot_id
+               JOIN tickets t ON t.id = l.ticket_id
+               WHERE t.work_no = ? AND s.phase = 'build' AND l.purpose = 'work' AND l.id > ? AND l.started_at >= ?
+               ORDER BY l.id ASC LIMIT 1`,
+              workNoA,
+              buildLaunch.id,
+              resumeAt,
+            ),
+          undefined,
+        );
+        if (row !== undefined) newLaunchId = row.id;
+        return row !== undefined;
       },
-      describe: () => `：状態=${ticketState(workNoA)}（新しい起動を待っています）`,
+      describe: () => `：状態=${ticketState(workNoA)}（再開の後の製造の起動を待っています）`,
     });
-    if (!relaunched || newLaunch === undefined) {
+    if (!relaunched || newLaunchId === undefined) {
       throw new StopError(
         '2-8',
         '再開の後の新しい製造の起動を確かめられませんでした',
         `ハブのログを確かめ、${RESET_NEXT}`,
       );
     }
+    const newLaunch = { id: newLaunchId };
     emit(`再開の後の新しい製造の起動を確かめました（起動の番号 ${newLaunch.id}）`);
     finish('2-8', `新しい起動 ${newLaunch.id}`);
 
@@ -645,7 +722,26 @@ export async function runRun(env: RunEnv): Promise<number> {
     emit(
       `判子を押したら、すぐに Enter を押してください（判子の後 ${PROCESS_GONE_LIMIT_SEC} 秒の間のプロセスの消滅を見ます）。`,
     );
-    await io.askEnter('取消しの判子（理由：m28 の試験）を押す');
+    const cancelTarget: LaunchLite = designLaunch;
+    let cancelEnterDone = false;
+    let cancelAborted = false;
+    const cancelWatch = watchStampAndObserve({
+      findStampAt: () => transitionAt(workNoB, 24, 'stamp_cancel'),
+      launchId: cancelTarget.id,
+      pgid: cancelTarget.pgid,
+      isEnterDone: () => cancelEnterDone,
+      isAborted: () => cancelAborted,
+      readPgids: env.readPgids ?? readPgidsFromPs,
+    });
+    cancelWatch.catch(() => undefined);
+    try {
+      await io.askEnter('取消しの判子（理由：m28 の試験）を押す');
+    } catch (err) {
+      cancelAborted = true;
+      throw err;
+    } finally {
+      cancelEnterDone = true;
+    }
     markOperator('2-10');
     finish('2-10', workNoB);
 
@@ -670,12 +766,14 @@ export async function runRun(env: RunEnv): Promise<number> {
         `不合格として止まります。${RESET_NEXT}`,
       );
     }
-    const cancelObs: ProcessObservation = await observeProcessGone({
-      launchId: designLaunch.id,
-      pgid: designLaunch.pgid,
-      stampedAt: cancelAt,
-      readPgids: env.readPgids ?? readPgidsFromPs,
-    });
+    const cancelObs: ProcessObservation | null = await cancelWatch;
+    if (cancelObs === null) {
+      throw new StopError(
+        '2-11',
+        '取消しの判子の遷移を台帳で確かめられませんでした',
+        `判子の画面を確かめ、${RESET_NEXT}`,
+      );
+    }
     state.processObservations['2-11'] = cancelObs;
     writeState28(FILES.state, state);
     if (!cancelObs.withinLimit) {
@@ -701,7 +799,7 @@ export async function runRun(env: RunEnv): Promise<number> {
     return 0;
   } catch (err) {
     if (err instanceof StopError) {
-      recordStage28(FILES.state, state, err.stage, '止まった', err.message);
+      if (!preHub || err.stage !== '2-1') recordStage28(FILES.state, state, err.stage, '止まった', err.message);
       reportStop28(err, io);
       await stopOrWarn();
       return 1;

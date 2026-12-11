@@ -1,4 +1,4 @@
-import { readFileSync, rmSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import {
   M12,
@@ -271,10 +271,38 @@ export function workListingPath(layout: M12Layout): string {
   return path.join(layout.M12.hubHome, 'work-listing.txt');
 }
 
-// 共有の clones・launches・checks の直下（clones は深さ2まで）の名前の一覧を取る1行
+// 取得の途中のファイル（成功したときだけ、完成の名前へ付け替える）
+export function workListingTmpPath(layout: M12Layout): string {
+  return path.join(layout.M12.hubHome, 'work-listing.tmp');
+}
+
+// 共有の clones・launches・checks の直下（clones は深さ2まで）の名前の一覧を取る1行。
+// リダイレクトは監督のシェルが行うので、sudo や find が失敗しても空のファイルはできる。そこで、一時の名前へ書き、
+// 成功したときだけ（&&）完成の名前へ付け替える。完成の名前のファイルがあれば、取得は成功している
 export function workListingLine(layout: M12Layout): string {
   const root = layout.M12.workRoot;
-  return `sudo find ${root}/clones ${root}/launches ${root}/checks -mindepth 1 -maxdepth 2 -print > ${workListingPath(layout)}`;
+  return `sudo find ${root}/clones ${root}/launches ${root}/checks -mindepth 1 -maxdepth 2 -print > ${workListingTmpPath(layout)} && mv -f ${workListingTmpPath(layout)} ${workListingPath(layout)}`;
+}
+
+// 点検の前に、前の一覧と途中のファイルを消す
+export function clearWorkListing(layout: M12Layout): void {
+  rmSync(workListingPath(layout), { force: true });
+  rmSync(workListingTmpPath(layout), { force: true });
+}
+
+// ハブの領域・試験用のリポジトリが、別の場所へのシンボリックリンクでないこと。あれば理由を返す（無い領域は問題にしない）
+export function areaLinkProblem(layout: M12Layout): string | null {
+  for (const p of [layout.M12.hubHome, layout.M12.testRepo]) {
+    try {
+      if (lstatSync(p).isSymbolicLink()) return `${p} がシンボリックリンクです`;
+      const expected = path.join(realpathSync(path.dirname(p)), path.basename(p));
+      if (realpathSync(p) !== expected) return `${p} の実体が別の場所です`;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      return `${p} の実体を確かめられません`;
+    }
+  }
+  return null;
 }
 
 export type WorkListing = { ok: true; names: string[] } | { ok: false; reason: string };
@@ -287,7 +315,10 @@ export function readWorkListing(layout: M12Layout, since: Date): WorkListing {
   try {
     mtimeMs = statSync(file).mtimeMs;
   } catch {
-    return { ok: false, reason: '残りの一覧のファイルがありません' };
+    return {
+      ok: false,
+      reason: '一覧を取れていません（完成した一覧のファイルがありません。取得の行が失敗したかもしれません）',
+    };
   }
   if (mtimeMs < since.getTime() - 1000) {
     return { ok: false, reason: '残りの一覧のファイルが、Enter を待ち始めた時より古いものです' };
@@ -313,12 +344,12 @@ export async function inspectWorkArea(io: M12Io, layout: M12Layout, stage: strin
   io.out('共有の作業領域に、前の試行や普段のハブの残りがないかを確かめます。次の1行を、別の端末で流してください。');
   showSudoBlock(io, [workListingLine(layout)]);
   // 前の一覧が残っていても、新しく取った一覧と見間違えない
-  rmSync(workListingPath(layout), { force: true });
+  clearWorkListing(layout);
   const since = new Date();
   await io.askEnter('別の端末で上の1行を流す');
   const listing = readWorkListing(layout, since);
   if (!listing.ok) {
-    io.out('一覧を取る1行（もう一度）：');
+    io.out('一覧を取れていません。取る1行（もう一度）：');
     showSudoBlock(io, [workListingLine(layout)]);
     throw new StopError(stage, listing.reason, '上の1行を流してから、もう一度流す');
   }
@@ -418,4 +449,52 @@ export function buildM28Instructions(M: M12Layout['M12']): string {
     '各段階で、何をしたか・次に何を待つかを短く報告し、判子が要る所と、監督に伝えると決めた所でだけ止まること。チケットの作業番号は、起票の結果から必ず報告すること。',
     '',
   ].join('\n');
+}
+
+// ---- 判子の遷移を Enter 待ちと並行して見つけ、すぐ観測を始める（A-4） ----
+
+export interface StampWatchParams {
+  // 台帳から、判子の遷移の時刻を探す
+  findStampAt: () => string | undefined;
+  launchId: number;
+  pgid: number;
+  // 監督の Enter が済んでいるか
+  isEnterDone: () => boolean;
+  // Enter の待ちが失敗で終わった（観測をやめる）
+  isAborted?: () => boolean;
+  // Enter の後も、判子の遷移が見つからないときに待つ上限（ミリ秒）
+  waitAfterEnterMs?: number;
+  pollMs?: number;
+  readPgids?: () => number[] | null;
+  now?: () => Date;
+  sleepFn?: (ms: number) => Promise<void>;
+}
+
+// 判子の遷移が台帳に現れた時点から、プロセスの消滅を観測する。Enter の遅れに左右されない。
+// Enter の後、waitAfterEnterMs の間に遷移が見つからなければ null
+export async function watchStampAndObserve(params: StampWatchParams): Promise<ProcessObservation | null> {
+  const now = params.now ?? (() => new Date());
+  const wait = params.sleepFn ?? sleep;
+  const poll = params.pollMs ?? 1000;
+  const after = params.waitAfterEnterMs ?? 120_000;
+  let enterSeenAt: number | null = null;
+  for (;;) {
+    if (params.isAborted?.() === true) return null;
+    const at = params.findStampAt();
+    if (at !== undefined) {
+      return await observeProcessGone({
+        launchId: params.launchId,
+        pgid: params.pgid,
+        stampedAt: at,
+        ...(params.readPgids !== undefined ? { readPgids: params.readPgids } : {}),
+        ...(params.now !== undefined ? { now: params.now } : {}),
+        ...(params.sleepFn !== undefined ? { sleepFn: params.sleepFn } : {}),
+      });
+    }
+    if (params.isEnterDone()) {
+      enterSeenAt ??= now().getTime();
+      if (now().getTime() - enterSeenAt >= after) return null;
+    }
+    await wait(poll);
+  }
 }
