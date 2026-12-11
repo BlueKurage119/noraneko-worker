@@ -51,6 +51,8 @@ interface ListedTool {
   inputSchema: Json;
 }
 
+const DESIGN_DOC_PATH = 'docs/design.md';
+
 interface Commits {
   designTarget: string;
   designDelivery: string;
@@ -65,6 +67,8 @@ interface Flow {
   workNo: WorkNo;
   // 設計の納品で宣言したコミット／ハブが作った設計の納品コミット／製造の同じ2つ。いずれも流れの中で納品が受理され、台帳に行がある
   commits: Commits;
+  // 設計の納品に使った設計書のパス
+  designDocPath: string;
   close: () => Promise<void>;
 }
 
@@ -147,12 +151,12 @@ async function buildFlow(): Promise<Flow> {
       await callMcpTool(design.client, 'claim_contract', { idempotency_key: key('claim') });
       launcher.setCloneHead(designRec.clonePath, COMMIT_DESIGN_1);
       launcher.nextDeliveryMap.set(COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV);
-      git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# Design');
+      git.files.set(`${COMMIT_DESIGN_1_DELIV}:${DESIGN_DOC_PATH}`, '# Design');
       const d = await callMcpTool(design.client, 'submit_deliverable', {
         idempotency_key: key('deliv'),
         target_commit: COMMIT_DESIGN_1,
         report,
-        design: { doc_path: 'docs/design.md' },
+        design: { doc_path: DESIGN_DOC_PATH },
       });
       assert.equal(d.outcome, 'accepted');
     } finally {
@@ -165,7 +169,7 @@ async function buildFlow(): Promise<Flow> {
       idempotency_key: key('app'),
       work_no: workNo,
       design_commit: COMMIT_DESIGN_1_DELIV,
-      design_doc_path: 'docs/design.md',
+      design_doc_path: DESIGN_DOC_PATH,
       key_points: '要点',
       open_questions: [],
       deferred_points: 'なし',
@@ -215,14 +219,28 @@ async function buildFlow(): Promise<Flow> {
     const accept = await connectInMemoryMcp(hub, acceptRec.token, orchToken);
     try {
       lists.set('accept_work', await listOn(accept));
+      // 検収の合格を記録する（マージ可能宣言の対象は、台帳の accepted_commit。合格を出すと検収の起動は失効するので、一覧を取った後に出す）
+      await callMcpTool(accept.client, 'claim_contract', { idempotency_key: key('aclaim') });
+      const verdict = await callMcpTool(accept.client, 'submit_verdict', {
+        idempotency_key: key('averd'),
+        verdict: 'pass',
+        target_commit: COMMIT_BUILD_1_DELIV,
+        summary: '合格',
+      });
+      assert.equal(verdict.outcome, 'accepted');
     } finally {
       await accept.close();
     }
+    await hub.jobs.drainJobs();
     await answerList('build', workNo);
     await answerList('accept', workNo);
 
     // 起票した作業番号と、納品に使ったコミットが、試験の台帳にある
     assert.ok(hub.db.prepare('SELECT 1 FROM tickets WHERE work_no = ?').get(workNo) !== undefined);
+    const accepted = hub.db.prepare('SELECT accepted_commit FROM tickets WHERE work_no = ?').get(workNo) as {
+      accepted_commit: string | null;
+    };
+    assert.equal(accepted.accepted_commit, COMMIT_BUILD_1_DELIV, '検収の合格が台帳に記録されている');
     for (const [phase, declared, delivery] of [
       ['design', COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV],
       ['build', COMMIT_BUILD_1, COMMIT_BUILD_1_DELIV],
@@ -237,6 +255,7 @@ async function buildFlow(): Promise<Flow> {
     return {
       lists,
       workNo,
+      designDocPath: DESIGN_DOC_PATH,
       commits: {
         designTarget: COMMIT_DESIGN_1,
         designDelivery: COMMIT_DESIGN_1_DELIV,
@@ -508,9 +527,11 @@ const KEY = 'idem_key_0001';
 interface Fixed {
   workNo: WorkNo;
   commits: Commits;
+  designDocPath: string;
 }
 const PLACEHOLDER: Fixed = {
   workNo: 'NRK-0000011' as WorkNo,
+  designDocPath: 'docs/x.md',
   commits: {
     designTarget: '1'.repeat(40),
     designDelivery: '2'.repeat(40),
@@ -699,13 +720,13 @@ function makeReps(f: Fixed): Rep[] {
         idempotency_key: KEY,
         target_commit: f.commits.designTarget,
         report: REPORT,
-        design: { doc_path: 'docs/a.md' },
+        design: { doc_path: f.designDocPath },
       },
       full: {
         idempotency_key: KEY,
         target_commit: f.commits.designTarget,
         report: REPORT,
-        design: { doc_path: 'docs/a.md', questions_path: 'docs/q.md' },
+        design: { doc_path: f.designDocPath, questions_path: 'docs/q.md' },
       },
     },
     {
@@ -825,7 +846,7 @@ function makeReps(f: Fixed): Rep[] {
         idempotency_key: KEY,
         work_no: f.workNo,
         design_commit: f.commits.designDelivery,
-        design_doc_path: 'docs/a.md',
+        design_doc_path: f.designDocPath,
         key_points: 'k',
         open_questions: [],
         deferred_points: 'd',
@@ -834,7 +855,7 @@ function makeReps(f: Fixed): Rep[] {
         idempotency_key: KEY,
         work_no: f.workNo,
         design_commit: f.commits.designDelivery,
-        design_doc_path: 'docs/a.md',
+        design_doc_path: f.designDocPath,
         key_points: 'k',
         open_questions: [
           {
@@ -883,7 +904,7 @@ describe('Issue 17 AC-A5(b)：説明文のとおりに作った代表の入力�
     for (const view of rep.views) {
       it(`AC-A5(b)：${rep.label}（${view}）：必須だけ・任意の項目をすべて足したもの`, async () => {
         const flow = await getFlow();
-        const real = makeReps({ workNo: flow.workNo, commits: flow.commits }).find(
+        const real = makeReps({ workNo: flow.workNo, commits: flow.commits, designDocPath: flow.designDocPath }).find(
           (r) => r.label === rep.label && r.tool === rep.tool && r.role === rep.role,
         );
         assert.ok(real !== undefined);
