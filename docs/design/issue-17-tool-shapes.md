@@ -1,0 +1,373 @@
+# Issue 17 設計書：担当に見せる道具の形の作り分け（M1-3）
+
+| 項目 | 内容 |
+|---|---|
+| 版 | 0.2 |
+| 日付 | 2026-12-11 |
+| 作成 | Claude Opus（設計担当） |
+| 状態 | 設計案。監督の承認前（独立レビュー1本の指摘を反映。変更履歴は末尾） |
+| 出発点 | `main` の `640ed7c` |
+
+## 1. 目的
+
+担当（設計・製造・検収）が道具を呼ぶとき、最初の1回を入力の形の誤りで拒否されないようにする（DD-53）。守りはハブの検証（`tools/call`）に置いたままにする。そのうえで、`tools/list` で見せる入力の形と説明文を、役割と起動の目的ごとに作り分ける。
+
+規模はロードマップ（`docs/roadmap.md` 3節の M1-3）で「小」。作り込みは費用対効果で決める。
+
+## 2. 範囲
+
+| 区分 | 内容 |
+|---|---|
+| 入れる | ①`tools/list` の `inputSchema` と `description` を、役割と起動の目的（作業・回答）で作り分ける（各相手に見える道具すべてに説明文を付ける）。②回答の起動の指示文2か所に、`get_board` の呼び方の1文を足す（4.4）。③自動試験。④実機の確認スクリプト `m12-*` に、判定 J-07（最初の呼出し）と証拠の控えを足す（4.5） |
+| 入れない | `tools/call` の検証の順序・拒否の区分・条件の名前と、検証に使う定義（3節・4.3）。道具の追加・削除。作業の起動の指示文（4.4 の理由）。`brief.json` を読めなかった件（12節「次へ回すもの」） |
+
+Issue の「順序」のとおり、M1-2（Issue 16）と同じファイルを直す。そのため製造は、#16 の J-01〜J-06 の正式な記録と、#28 の通しが済んでから始める（統括担当の伝達による前提）。
+
+## 3. 分かっている事実
+
+### 3.1 いまのコード（`640ed7c` で読んだ）
+
+- `src/hub/mcp.ts` 89〜96行の `tools/list` は、役割で道具を絞る（`isRoleAllowed`）。回答の起動（`isAnswerOnlyLaunch`、`src/hub/operations.ts` 87行）では、`get_board` と `post_message` だけにする。`description` は道具名そのまま。`inputSchema` は `z.toJSONSchema(z.object(t.shape).strict(), MCP_JSON_SCHEMA_OPTIONS)` で作る。
+- 役割ごとに見える道具（`src/contracts/mcp-tools.ts` の `toolRoles`）は次のとおり。
+  - 統括：8本（`post_contract`・`propose_roster`・`decide_return`・`post_message`・`get_board`・`submit_approval_request`・`declare_mergeable`・`wait_for_event`）。
+  - 設計・製造：各5本（`register`・`claim_contract`・`submit_deliverable`・`post_message`・`get_board`）。
+  - 検収：5本（`register`・`claim_contract`・`submit_verdict`・`post_message`・`get_board`）。
+  - 回答の起動：2本（`get_board`・`post_message`）。
+  - 全役割の合計が12本。
+- `GetBoardShape`（一覧用の平たい形）は、`scope` に `tickets`・`thread`・`my_queue` の3つを持ち、`project`・`work_no` も持つ。担当にもこのまま見える。検証の型 `GetBoardOrchestratorInput`（`mcp-tools.ts` 276〜291行）の分岐は2つ。`tickets` の分岐は `project`（任意）だけを持つ。`thread` の分岐は、`work_no`（必須）・`after_post_id`（任意）・`limit`（任意、既定100）を持つ。担当用 `GetBoardAssigneeInput`（296〜311行）は、`thread`・`my_queue` とも `after_post_id`・`limit` だけを持つ。
+- `SubmitVerdictShape` も平たい形で、`target_commit`・`summary`・`findings`・`proposed_return` がすべて任意に見える。検証は `SubmitVerdictInput`（`verdict` による判別共用体、`.strict()`）で行う。
+- `SubmitDeliverableShape` の `design` は任意に見える。しかしハブは、設計の納品では必須、製造の納品では禁止とする（`operations.ts` 1082〜1086行、`missing_design_meta`・`unexpected_design_meta`）。
+- `PostMessageShape` の `work_no` は任意に見える。しかし担当が渡すと `work_no_forbidden`、統括が省くと `work_no_required` で拒否される（`operations.ts` 2222〜2226行）。`kind` は8種すべて見えるが、使える種類は役割で決まる（`src/contracts/domain.ts` 173行 `postKindsByRole`）。回答の起動では `answer` 以外を拒否する（2228行）。
+- `reply_to_post_id` は、`kind` が `answer` 以外なら `reply_to_not_allowed` で拒否される。`answer` で省いた場合のふるまい（`operations.ts` 2311〜2350行）：未回答の質問が1件ならその質問に結び付ける。未回答が無ければ結び付けない。複数あれば `reply_to_required` で拒否する。
+- `wait_for_event`（`operations.ts` 2354〜2400行）は、`after_event_id`（省けば0）より後の投稿を返し、`work_no` を渡したときだけそのチケットに絞る。宛先では絞らない。
+- `tools/call` の `get_board`（`mcp.ts` 131〜156行）は2段で判定する。担当用の型で通らず統括用の型で通る入力は `forbidden`／`orchestrator_scope_forbidden`。どちらでも通らなければ `invalid_input`／`invalid_arguments`。未知の道具名は `McpError` を投げ、`operation_log` に残らない（106〜109行）。
+- 指示文
+  - 作業の起動：依頼票の `hub.task` に、`get_board` の呼び方（`src/hub/jobs.ts` 72〜73行 `GET_BOARD_INSTRUCTION`）が入る。検収では `submit_verdict` の分岐（75〜76行）も入る。
+  - 回答の起動：`hub.task`（`jobs.ts` 104行 `ANSWER_TASK_INSTRUCTION`）と引数の文（`src/hub/main.ts` 148〜149行 `buildAnswerPrompt`）は「`scope=thread` で呼ぶ」とだけ書く。`work_no` と `project` を渡さないことは書いていない。
+  - 作業の起動の引数の文（`buildWorkerPrompt`）は `get_board` に触れない。
+- 依頼票の作り（`jobs.ts` 1474〜1526行）
+  - 回答の起動：`hub.work_no` を持ったまま、`hub.task` を回答用に替える（1507〜1510行）。
+  - 作業の起動で、起こした元の投稿（`wake_requests`）があるとき：前置き（回答が付いた旨など）を `PHASE_TASK_INSTRUCTIONS` に足す（1519〜1526行）。
+  - #28 の再開の判子（`src/hub/stamps.ts` 1642〜1661行）が作る予約：目的が `work` で、`wakeRequestIds` を持たない。そのため再開の後の起動の `hub.task` は、前置きの無い `PHASE_TASK_INSTRUCTIONS` そのままになる。
+- 起動の出力の保存（`src/hubgit/launch-output.ts`、#33）には限界がある。
+  - 量：1本につき先頭 64 KiB と末尾 192 KiB だけを残す。
+  - 本数：200本を超えると古いものから消す。
+  - 失敗：保存に失敗しても起動は続く（#33 の AC-B2・B4・B5）。
+
+### 3.2 実機での誤り
+
+| 記録 | CLI | 起動 | 最初の呼出しの誤り |
+|---|---|---|---|
+| 段階1の通し1回目・2回目（`docs/poc/issue-5-e2e.md` 7節の M-11 と、その下の段落） | Copilot（検収） | 作業 | `get_board` を統括用の形で呼び `orchestrator_scope_forbidden`。`submit_verdict` の最初の1回が `invalid_input`。2回とも |
+| #16 の通し（2026-12-11。試験用の領域の台帳 `operation_log` を読取り専用で確かめた） | codex（設計） | 回答（起動2） | `get_board` が `orchestrator_scope_forbidden`。出し直しで成功 |
+| 同上 | copilot（検収。Gemini） | 作業（起動4） | `get_board` が `orchestrator_scope_forbidden`。出し直しで成功。`submit_verdict` は1回で成功 |
+
+起動1（codex・設計・作業）と起動3（codex・製造・作業）は、拒否が無かった。
+
+### 3.3 原因の見立て（推測を含む）
+
+1. **一覧の形が統括用の入力を見せている（確か）。** 担当に見える `get_board` の形に、`work_no`・`project`・`scope=tickets` がある。依頼票には作業番号（`hub.work_no`）があるので、`work_no` を添えるのは自然な誤りである。3件すべてに共通する。
+2. **回答の起動の指示文に、`work_no` を渡さない旨が無い（確か）。** 起動2の誤りは、これと1の組合せで説明できる（推測）。
+3. **依頼票を読めないと、指示文の注意が届かない。** 起動4の出力に、`brief.json` を読めなかったという語りがある（統括担当の確認。本設計担当は出力を開いていない）。この場合、担当の手掛かりは一覧の形と説明文だけになる（推測）。段階1の Copilot の誤りも、依頼票の注意（A-12・A-13）が効かなかった点で同じ型と見る（推測）。
+4. **説明文が無い（確か）。** `description` が道具名だけなので、分岐の必須の項目（`submit_verdict`）や、役割で変わる項目（`submit_deliverable` の `design`）を、一覧から知る手段が無い。
+
+したがって、効き目の主は「一覧の形と説明文の作り分け」（1・4）とし、指示文の直し（2）は小さな補いとする。
+
+## 4. 方式
+
+### 4.1 一覧の作り方
+
+- `src/contracts/mcp-tools.ts` に、一覧に見せる形（以下「見せる形」）と説明文を、道具と見せ方の区分ごとに持たせる。
+  - 区分は `orchestrator`・`assignee_work`（設計・製造・検収の作業の起動）・`assignee_answer`（回答の起動）の3つ。
+  - 役割で変わる部分（`submit_deliverable` の `design`、`post_message` の `kind`）は、役割で引く。
+  - 型の名前は製造に任せる。
+- 見せる形と説明文は、新しい定義として足す。検証に使う既存の定義（`toolRoles`、各道具の `roles`・`input`・`inputsByRole` と、それが参照する zod 型）は変えない（AC-A7）。
+- `src/hub/mcp.ts` の `tools/list` は、いまの絞り込み（役割、回答の起動）を変えない。`description` と `inputSchema` だけを、見せる形から作る。`MCP_JSON_SCHEMA_OPTIONS` は今のまま使う。
+- **見せる形の約束**（JSON Schema に出ない制約があるので、「検証の型より狭い」とは言わない）は次の2つ。
+  - (a) **見せる項目の名前と列挙値は、その相手に許される範囲を超えない。** 項目は、その相手が検証のどこかの分岐で渡せる項目に限る。列挙値は、その相手に許される値に限る。
+  - (b) **説明文のとおりに作った、分岐ごとの代表の入力は、検証を通る。**
+  - 平たい形では、分岐の必須（`submit_verdict`、統括の `get_board`）や、字数・重複などの制約（`summary` の500字、`propose_roster` の枠の重複、`refine`）は表せない。これらは説明文と検証に任せる。
+- `tools/call` は変えない（4.3）。
+
+### 4.2 JSON Schema の出し方
+
+| 案 | 内容 | 手間 | 効き目と危うさ |
+|---|---|---|---|
+| A（推す） | どの道具も、最上位は `type: "object"` の平たい形1つにする。役割で要らない項目は形から外す。分岐で必須が変わる項目は任意として出し、説明文と項目ごとの `description` に、分岐ごとの必須を書く | 小 | 4つの CLI のどれでも受け取れる見込みが高い。最上位が object の平たい形は、いまも受け取られている（段階1と #16 の通しで、codex・copilot・agy が道具を呼べた実績。claude は担当としての実績なし）。分岐の誤りは形では防げず、説明文に頼る |
+| B | 分岐のある道具（`submit_verdict`）だけ、`oneOf`（又は `anyOf`）で分岐ごとの形を出す | 小〜中 | 形で分岐を示せる。ただし、最上位の `oneOf`／`anyOf` を受け付けない、又は落とす CLI・モデルの API がある、という話がある（未確認。4つの CLI のどれがどう扱うかは確かめていない）。受け付けない場合、その道具が一覧から消えるか、起動が失敗するおそれがある |
+
+**推す案は A。** 理由は3つある。
+- 今日の誤りの主は `get_board` である。担当用の2つの分岐（`thread`・`my_queue`）は項目が同じなので、平たい形でも正確に表せる（`scope` の列挙を絞るだけ）。
+- `submit_verdict` は今日は1回で通った。説明文で足りるかは、実機で測ってから B を考えれば足りる。
+- B は各 CLI の受け取り方の調べが要り、小さな Issue に見合わない。
+
+### 4.3 守りはハブの検証のまま
+
+`tools/call` の次の検証は、コードを変えない。
+- ①役割照合（`role_forbidden`）。
+- ①b 回答の起動の照合（`answer_only_launch`）。
+- ②形の検証（`get_board` の `orchestrator_scope_forbidden`・`invalid_arguments`、ほかの道具の `invalid_arguments`）。
+- ③失効の扱い。
+- 各処理の中の検査（`work_no_forbidden`、`missing_design_meta` など）。
+
+見せる形は検証に使わない。検証に使う定義も変えない（4.1）。
+
+固定の方法：
+- 自動試験で、一覧に無い入力を `tools/call` に直接送り、今と同じ区分・条件で拒否され、`operation_log` に拒否の行が残ることを確かめる（AC-A6）。
+- PR の差分で、検証の処理と定義が変わっていないことを検収が確かめる（AC-A7）。
+
+### 4.4 起動の目的・再開と、指示文
+
+| 起動 | 見せる道具 | 見せる形・説明 |
+|---|---|---|
+| 作業（初回・起こした元の投稿のある再起動・#28 の再開の後） | 役割の道具（今と同じ） | `assignee_work` の形と説明。再開の後も目的は作業で、依頼票は前置きの無い作業の文になる（3.1）ので、作業の起動と同じにする。再開で見せ方を変える理由は見当たらない |
+| 回答（#16・#33） | `get_board`・`post_message`（今と同じ） | `assignee_answer` の形と説明。`post_message` の `kind` を `answer` だけにし、`reply_to_post_id` の説明を厚くする |
+
+指示文：
+
+- **直す（範囲に入れる）。** 回答の起動の2つの文（`ANSWER_TASK_INSTRUCTION` と `buildAnswerPrompt`）の `get_board` の箇所に、「`work_no` と `project` は渡さないでください」の旨を足す。今日の起動2の誤りへの直接の手当てで、#33 の照合の試験（`test/hub/answer-prompt.test.ts`）の延長で済む。
+- **直さない。** 作業の起動の文。依頼票には既に注意があり（3.1）、効き目の主は一覧の作り分けにある。#33 の AC-A3（作業の起動の引数の文が版0.1 と同じ）を崩す費用にも見合わない。実機で作業の起動の誤りが残れば、11節の先送りの扱いにする。
+
+### 4.5 実機の確かめ方
+
+| 案 | 内容 | 手間 | 効き目 |
+|---|---|---|---|
+| A（推す） | `m12-*` の通しを土台にする。`m12-3-check.ts` に判定 J-07（最初の呼出し）を足す（`m12-*` の既存の判定は J-01〜J-06）。台帳から機械的に出す部分（J-07a）と、出力を人が見た記録（J-07b）に分ける。4つの CLI は、`--roster` を替えて通しを2回流して覆う | 小〜中（判定の関数1つ、問い1つ、証拠の控え。通しの手順は今のまま） | Issue の条件3の「実機の通し」をそのまま満たす。作業の起動・回答の起動・検収の分岐を、本物の流れで踏む |
+| B | `m33-answer-live.ts` に倣った小さなスクリプト（CLI を1本ずつ、起動係を通さずに起こす）を足し、4つの CLI を `--cli` で回す | 中（新しいスクリプト1本と試験） | 速く回せるが「通し」ではないので、条件3の合否には使えない。補いにしかならない |
+
+**推す案は A。** 案B は、A で誤りが出たときに原因の切り分けが要るなら、その時に足す（12節）。
+
+#### 4.5.1 通しの回し方（案。編成は監督が決める。9節の Q2）
+
+| 回 | 準備（1本目）の引数 | 覆う CLI |
+|---|---|---|
+| 1 | `--roster` なし（既定。設計 codex・製造 codex・検収 copilot） | codex、copilot |
+| 2 | `--roster design=claude:default,build=agy:default,accept=codex:default --vendor build=google` | claude、agy、codex |
+
+- 2回目の引数に `--vendor build=google` を添える理由：`agy:default` は確認スクリプトの既知の提供元の表（`src/hubgit/verify/m12-common.ts` 110〜115行 `KNOWN_MODEL_VENDORS`）に無く、無いと準備が止まる。
+- 2回目の引数は、純関数 `parseRosterSpec`（同 130行）と `rosterIndependenceProblems`（同 206行）を、設計担当がこの引数で実行して確かめた。結果は解析が通り、独立性の問題は0件。準備のスクリプトそのものは流していない。台帳の履歴による判定（BR-058）は、準備では見ない。
+- どちらの回も、`m12-*` の既存の流れのとおり、統括から設計担当へ宛先付きの質問が出て、回答の起動が1回起きる前提である（#16 の J-04 の判定の対象）。
+- スクリプトの既存のふるまいは、そのまま使う（新しく作らない）。
+  - `sudo` の行を1行ずつ空けて出す。
+  - 合言葉を試験用に固定する。
+  - `--cleanup-only` で片付ける。
+
+#### 4.5.2 「最初の呼出し」の定義（J-07a。機械的な判定）
+
+1. 対象：その通しの台帳の `operation_log` のうち、`caller_kind = 'launch'` の行。ただし `result = 'in_progress'` の行は除く（冪等の再送で「処理中」を返したときの行で、呼出しの成否ではない）。
+2. 組：`(caller_ref, operation)`。`caller_ref` は起動記録の id（`src/hub/auth.ts` 45行）なので、起動ごと・道具ごとの組になる。
+3. 最初の呼出し：組ごとに `id` が最小の行。
+4. 誤り：最初の呼出しの `result` が `rejected` のもの。**拒否の区分で除外しない**（`forbidden`・`invalid_input` に限らず、状態や失効の拒否も数える）。区分と条件は表示する。
+5. 覆いの要件：
+   - その通しで担当に充てた CLI ごとに、少なくとも1つの組がある。
+   - 目的が `answer` の起動（`launches.purpose`）に、少なくとも1つの組がある。
+   - 欠けていれば、J-07a は「不合格」とする。呼んでいない CLI、踏んでいない回答の起動を、合格に数えない。
+6. 表示：組ごとに、CLI・起動の目的・道具・結果・区分・条件を並べる。
+
+定義の限界：
+- `id` は記録の順で、呼出しを始めた順とは限らない。ハブは、時間のかかる処理の成否を処理の後に記録するので、同じ起動の別の道具の行と前後しうる。ただし、組は道具ごとなので、同じ道具の2回の呼出しの順が入れ替わるのは、並行して呼んだときだけである（推測）。この限界は結果の表示に注記する。
+- 台帳に残らない誤りは、J-07a では拾えない。CLI の側で呼出しを組み立てられずハブに届かなかったもの、未知の道具名による JSON-RPC の誤り（3.1）がこれに当たる。
+
+#### 4.5.3 出力を人が見る記録（J-07b）
+
+J-07a の限界を補うため、3本目は、起動ごとの出力（`launch-output/<id>.log`）の場所を並べ、監督に問う。問いは「各起動の出力に、道具の呼出しの誤り（未知の道具、引数の組立ての失敗、ハブに届かなかった呼出し）の語りはありませんか」。既存の申告の問いと同じ形にする。
+- 「無い」と答えたとき：J-07b を「合格（監督の申告による）」とする。
+- 「ある」と答えたとき：「不合格」とする。
+- 見ていない、又は答えなかったとき：「未検証」とする。
+- 出力の保存の限界（3.1 の、量・本数・失敗のときの続行）により、出力が欠けている起動、又は省略の行がある起動は、その旨を表示する。その起動について監督が「見られた範囲に無い」と答えた場合も「合格（監督の申告による。出力の一部が欠けている）」と記録する。
+
+**J-07 の合格は、J-07a と J-07b の両方が合格のときだけ。** どちらかが未検証なら、J-07 は未検証とし、合格に数えない。
+
+未知の道具名を台帳に記録する直し（記録だけで、検証は変えない）も考えた。
+
+| 案 | 内容 | 手間 | 推すか |
+|---|---|---|---|
+| 記録しない（推す） | J-07b の人の確認で補う | なし | 推す。`tools/call` の処理に触れずに済み、AC-A7（検証の処理に差分が無い）をそのまま保てる。未知の道具名は、一覧を見て呼ぶ CLI ではまれと見込む（推測） |
+| 記録する | `mcp.ts` 106〜109行の手前で `logEarlyReject` 相当の行を残す | 小（ただし拒否の区分の CHECK 制約に合う区分を選ぶ要がある） | 推さない。検証の処理の場所に差分が出るので、AC-A7 を「記録の1行だけの差分」と書き分ける必要があり、検収の確かめが増える |
+
+#### 4.5.4 途中で止まったときと、証拠の控え
+
+いまの `m12-*` のふるまいを実物で確かめた。
+- 2本目が途中で止まると、3本目は判定に進まず止まる（`m12-3-check.ts` 296〜320行）。例外は、最後の段がハブの停止の未確認で止まった場合だけ。
+- `--cleanup-only` は判定をしない（225行の注記）。
+- 1本目の `--reset` は、結果ファイル・台帳・ハブのログ・`launch-output/` を消す（`m12-common.ts` 62〜80行、`m12-1-prepare.ts` 424行〜）。
+
+足すもの：
+
+- **止まったときの J-07。** 2本目が途中で止まっても、台帳があれば、3本目（通常の入口と `--cleanup-only` の両方）は J-07a だけを計算して結果ファイルに書く。台帳は読取り専用で開く。
+  - 誤りが1件でもあれば、J-07 は「不合格」とする。
+  - 誤りが無ければ「未検証」とする（通しが完走しておらず、覆いの要件を確かめきれないため）。
+  - ほかの J の扱い（#33 の AC-F2。未実行のまま）は変えない。
+- **証拠の控え。** 3本目は、判定（又は `--cleanup-only` での J-07a の計算）の後、片付けの行を出す前に、試験用の領域の中の `evidence/<流した日時>/` へ、次を写す。
+  - 結果ファイル。
+  - 台帳（`node:sqlite` の読取り専用の接続から `VACUUM INTO` で写す）。
+  - `launch-output/` の中身。
+  - 写す先は、`--reset` が消す対象（名前で限っている）に入れない。片付けの行でも消さない。
+  - 写した場所を1行表示する。
+  - 監督は値を置き換えずに、2回目の準備（`--reset`）へ進める。
+- 証拠には、起動の出力が含まれる。出力の伏せ字は #33 の保存のときに済んでいる。`evidence/` の権限は、ハブの領域と同じく所有者だけにする。
+
+この節の追加で、`m12-*` の手間は小から小〜中に増える（判定の関数、問い1つ、控えの関数1つと、それぞれの試験）。
+
+## 5. 道具ごとの見せ方
+
+凡例：「統」は統括、「設」「製」「検」は作業の起動の担当、「回」は回答の起動の担当（役割は問わない）。「今と同じ形」は、`*Shape` から作る今の形。説明文は文面の案で、製造はこのまま使う（言い回しの微修正は可。項目名と必須の書き方は変えない）。
+
+### 5.1 一覧
+
+| 道具 | 見せる相手 | 見せる形 | 今との違い |
+|---|---|---|---|
+| register | 設・製・検 | 今と同じ形 | 説明文だけ |
+| claim_contract | 設・製・検 | 今と同じ形 | 説明文だけ |
+| submit_deliverable | 設 | `design` を **必須**にした形 | 形と説明文 |
+| submit_deliverable | 製 | `design` を **外した**形 | 形と説明文 |
+| submit_verdict | 検 | 今と同じ平たい形。項目ごとに `description` | 説明文（道具と項目） |
+| post_message | 統 | `work_no` を必須にした形。`kind` は `order`・`question`・`answer` | 形と説明文 |
+| post_message | 設・製・検 | `work_no` を外した形。`kind` は `postKindsByRole` の役割の3種 | 形と説明文 |
+| post_message | 回 | `work_no` を外し、`kind` は `answer` だけ | 形と説明文 |
+| get_board | 統 | `scope` は `tickets`・`thread`。`project`・`work_no`・`after_post_id`・`limit`（平たい形。分岐ごとの項目は説明文に書く） | 形（`my_queue` を外す）と説明文 |
+| get_board | 設・製・検・回 | `scope` は `thread`・`my_queue`。`after_post_id`・`limit` だけ | 形と説明文 |
+| post_contract、propose_roster、decide_return、submit_approval_request、declare_mergeable、wait_for_event | 統 | 今と同じ形 | 説明文だけ |
+
+補足：
+
+- 統括の `post_message` で `work_no` を必須に見せるのは、統括が省くと `work_no_required` で拒否されるため（4.1 の (a) の範囲の中）。統括の `get_board` から `my_queue` を外すのは、`GetBoardOrchestratorInput` に `my_queue` が無いため。
+- 担当の `post_message` の `kind` を役割で絞るのは、`post_kind_forbidden` を一覧の段階で避けるため。今日は誤りが出ていないので効き目は小さいが、手間も小さい（列挙を引くだけ）。
+- `limit` の `.default(100)` は、今と同じく `required` に入れない。
+
+### 5.2 説明文の案
+
+| 道具・相手 | 説明文（`description`） |
+|---|---|
+| register（設・製・検） | 起動の最初に1回呼び、この起動の役割・作業番号・作業クローンを受け取ります。`display_name` は必須です。 |
+| claim_contract（設・製・検） | `register` の後に1回呼び、発注を引き受けます。入力は `idempotency_key` だけです。 |
+| submit_deliverable（設） | 設計の納品です。必須は次の4つです。`idempotency_key`。`target_commit`（作業ブランチの先頭のコミット、40桁）。`report`（`summary`・`refs`・`verification_done`・`not_verified`・`subagents_used` の5項目すべて）。`design`（`doc_path` は必須、`questions_path` は任意。どちらも作業クローンの中の相対パス）。受理されると、この起動の識別子は失効します。 |
+| submit_deliverable（製） | 製造の納品です。必須は次の3つです。`idempotency_key`。`target_commit`（作業ブランチの先頭のコミット、40桁）。`report`（`summary`・`refs`・`verification_done`・`not_verified`・`subagents_used` の5項目すべて）。`design` は渡さないでください。受理されると、この起動の識別子は失効します。 |
+| submit_verdict（検） | 検収の判定です。`idempotency_key` と `verdict` は共通で必須です。`verdict` が `pass` のときは、`target_commit`（判定した対象のコミット、40桁）と `summary` を渡し、`findings` と `proposed_return` は渡さないでください。`fail` のときは、`findings`（`title` と `detail` を持つ1件以上の配列）と `proposed_return`（`building` か `designing`）を渡し、`target_commit` と `summary` は渡さないでください。受理されると、この起動の識別子は失効します。 |
+| submit_verdict の項目（`description`） | `target_commit`：「pass のとき必須。fail のときは渡さない」。`summary`：「pass のとき必須。fail のときは渡さない」。`findings`：「fail のとき必須（1件以上）。pass のときは渡さない」。`proposed_return`：「fail のとき必須。pass のときは渡さない」 |
+| post_message（統） | 盤面に投稿します。`idempotency_key`、`work_no`、`kind`（`order`・`question`・`answer`）、`summary`（500字以内）が必須です。担当の質問に答えるときは、`kind` を `answer` にし、`reply_to_post_id` に質問の `post_id` を入れてください。`reply_to_post_id` は `kind` が `answer` のときだけ渡し、ほかの種類では渡さないでください。 |
+| post_message（設・製・検） | 自分のチケットの盤面に投稿します。`idempotency_key`、`kind`（この役割で使える種類）、`summary`（500字以内）が必須です。作業番号は渡しません（ハブが起動から決めます）。質問に答えるときは、`kind` を `answer` にし、`reply_to_post_id` に質問の `post_id` を入れてください。`reply_to_post_id` は `kind` が `answer` のときだけ渡し、ほかの種類では渡さないでください。 |
+| post_message（回） | 質問への回答を投稿します。`idempotency_key`、`kind`（`answer` だけ）、`summary`（500字以内）が必須です。`reply_to_post_id` に、答える質問の `post_id`（依頼票の `hub.questions` にあります）を入れてください（未回答の質問が複数あるとき、省くと拒否されます）。作業番号は渡しません。 |
+| get_board（統） | 盤面を読みます。`scope` が `tickets` のときは、チケットの一覧を返します。渡せるのは `project`（任意。絞込み）だけです。`scope` が `thread` のときは、そのチケットの投稿を返します。`work_no` が必須で、`after_post_id`（この投稿より後から）と `limit`（既定100、最大200）を任意で渡せます。`project` は渡しません。 |
+| get_board（設・製・検・回） | 自分のチケットの盤面を読みます。`scope` は `thread`（自分のチケットの投稿）か `my_queue`（自分宛ての投稿）です。作業番号やプロジェクトは渡しません（ハブが起動から決めます）。`after_post_id`（この投稿より後から）と `limit`（既定100、最大200）を任意で渡せます。 |
+| post_contract（統） | チケットを起票します。`idempotency_key`、`project`、`requirement`、`acceptance`（1件以上）が必須です。 |
+| propose_roster（統） | 編成を出します。`idempotency_key`、`work_no`、`slots` が必須です。`slots` には、`design`・`build`・`accept` の3相を1件ずつ、それぞれ `phase`・`cli`・`model` を付けて入れます。 |
+| decide_return（統） | 不合格の判定を受けて、戻し先を決めます。`idempotency_key`、`work_no`、`return_to`（`building` か `designing`）が必須です。 |
+| submit_approval_request（統） | 設計承認を依頼します。必須は次の7つです。`idempotency_key`、`work_no`、`design_commit`（設計の納品コミット、40桁）、`design_doc_path`、`key_points`、`open_questions`、`deferred_points`。 |
+| declare_mergeable（統） | マージ可能を宣言します。`idempotency_key`、`work_no`、`target_commit`（40桁）が必須です。 |
+| wait_for_event（統） | 盤面の新しい投稿を待ちます。宛先では絞りません。初回は `after_event_id` を省くか0にし、2回目からは前の応答の `last_event_id` を渡してください。`work_no` を渡すと、そのチケットの投稿に絞ります。 |
+
+説明文は利用者に見える文なので、秘密（トークン、合言葉、パス）を含めない。
+
+## 6. Issue の「できたと言える条件」との対応
+
+| 条件（Issue の原文） | 満たし方 | 受け入れ条件 |
+|---|---|---|
+| 「担当の起動識別子で道具の一覧を取ると、その役割の形だけが返る。統括用の入力の形は含まれない。」 | 4.1・5節。担当の一覧の `get_board` に `project`・`work_no`・`tickets` が無く、`post_message` に `work_no` が無い | AC-A1〜A4 |
+| 「役割に合わない入力は、今までどおり拒否される（守りは、見せ方ではなくハブの検証に置いたまま）。」 | 4.3。`tools/call` と、検証に使う定義を変えない | AC-A6、A7 |
+| 「実機の通しで、4つの CLI の担当が、道具の最初の呼出しを誤らない（段階1では Copilot が2回とも誤った）。誤った場合は、記録して不合格とし、扱いは監督が決める。」 | 4.5。そのまま合否の基準にする。判定は J-07（J-07a と J-07b） | AC-J1〜J3 |
+
+「4つの CLI」は、文面どおり claude・codex・copilot・agy の4つとする。いまの開発の編成では AGY を使っていないが、AGY を測らなければ、条件3は満たされない（AC-J3 は合格にしない）。測るかどうかは監督の判断（9節の Q2）だが、測らないことを合格の理由にはしない。
+
+## 7. 受け入れ条件
+
+### 7.1 自動（検収担当が流す）
+
+検収の環境では待受けが禁じられていることがあるので、#33 の 8.1 と同じく分ける。
+- AC-A1〜A8 の試験は、`test/hub/fakes.ts` 594行の `connectInMemoryMcp`（MCP の Server をメモリ内でつなぐ。待受けなし）で書き、新しいファイル `test/hub/tool-shapes.test.ts` と、既存の `test/hub/answer-prompt.test.ts` に置く。
+- AC-A9・A10 の試験は、新しいファイル `test/hubgit/first-call.test.ts` に置く。台帳はメモリ内の SQLite（`:memory:`）で作り、待受けを使わない。
+- 証拠の控え（AC-A10）の試験は一時ディレクトリへの書込みが要る。書込みが禁じられた環境では、その試験だけを「未検証」と記録し、統括の環境で流した出力を証拠にする（測定担当方式。`docs/standards/work-standard.md` 4節）。
+- 既存の `test/hubgit/verify-m12.test.ts` は待ち受ける試験を含む（`listenOnFreePort`）ので、AC-0b には入れず、AC-0c で扱う。
+
+| 番号 | 確かめること | 合格の条件 |
+|---|---|---|
+| AC-0a | 型検査と lint | `npm run check` の型検査と lint の段を単独で流し、終了コード0 |
+| AC-0b | 対象の試験 | `test/hub/tool-shapes.test.ts`、`test/hub/answer-prompt.test.ts`、`test/hubgit/first-call.test.ts` を `node --test --test-timeout=120000 <ファイル>` で流し、失敗0 |
+| AC-0c | 全体 | `npm run check` が終了コード0。待受けが禁じられて流せない環境では「未検証」と記録し、合格に数えない。その場合は、統括の環境で流した出力を証拠にする（測定担当方式） |
+| AC-A1 | 担当の `get_board` | 設計・製造・検収の作業の起動、と回答の起動で `tools/list` を取る。`get_board` の `inputSchema.properties` の名前の集合がちょうど `{scope, after_post_id, limit}`、`scope` の列挙がちょうど `[thread, my_queue]`。`project`・`work_no`・`tickets` の文字列が、その道具の `inputSchema` のどこにも無い |
+| AC-A2 | 担当のほかの道具 | 担当の一覧の `post_message` の `properties` に `work_no` が無い。製造の `submit_deliverable` に `design` が無く、設計では `design` が `required` にある。回答の起動の `post_message` の `kind` の列挙がちょうど `[answer]`。作業の起動では、`postKindsByRole` の役割の列挙と等しい |
+| AC-A3 | 道具名の集合と統括の一覧 | 一覧の道具名の集合が、次とちょうど等しい。統括：8本（3.1 の名前）。設計・製造：各5本（`register`・`claim_contract`・`submit_deliverable`・`post_message`・`get_board`）。検収：5本（`submit_deliverable` の代わりに `submit_verdict`）。回答の起動：`get_board`・`post_message` の2本（設計・製造・検収のどの役割でも）。あわせて、統括の `get_board` の `scope` がちょうど `[tickets, thread]`、統括の `post_message` の `required` に `work_no` がある。統括の残り6本の `inputSchema` は、版0.1 の時点（`640ed7c`）の形と等しい |
+| AC-A4 | 説明文 | 各相手に見える道具すべてで、`description` が 5.2 の文と一致する（試験に文を持つ）。道具名だけの説明が残っていない。`submit_verdict` の説明に、`pass`・`fail`・`target_commit`・`summary`・`findings`・`proposed_return` が含まれる |
+| AC-A5 | 見せる形の約束（4.1） | (a) 区分・道具ごとに、見せる形の `properties` の名前が、その相手の検証の型（`input`、又は `inputsByRole` の該当の型）のいずれかの分岐の項目名に含まれる。列挙値が、その相手に許される値（検証の型の列挙、`postKindsByRole`、回答の起動の `answer`）に含まれる。(b) 5.2 の説明文のとおりに作った分岐ごとの代表の入力が、検証の型を通る。代表の入力は、分岐ごとに「必須の項目だけ」と「任意の項目をすべて」の2つ。`submit_verdict` は pass・fail、統括の `get_board` は tickets・thread、担当の `get_board` は thread・my_queue、の各分岐 |
+| AC-A6 | 拒否は今までどおり | `tools/call` に直接送った次の入力が、それぞれ今と同じ区分・条件で拒否され、`operation_log` に拒否の行が1行残る。①設計の作業の起動から `get_board` に `{scope:"thread", work_no:<そのチケットの有効な作業番号>}` → `forbidden`／`orchestrator_scope_forbidden`。②同じ起動から `{scope:"tickets"}` → 同じ。③同じ起動から `post_message` に `work_no` 付き（`kind:"question"`） → `forbidden`／`work_no_forbidden`。④製造の作業の起動から `submit_deliverable` に `design` 付き → `unexpected_design_meta`。⑤検収の作業の起動から `submit_verdict` の pass に `findings` 付き → `invalid_input`／`invalid_arguments`。⑥製造の作業の起動から `submit_verdict` → `role_forbidden`。⑦役割が設計の回答の起動から `submit_deliverable` → `answer_only_launch` |
+| AC-A7 | 検証を変えていない | PR の差分で、次に変更が無い（検収がコードで確かめる）。`src/hub/mcp.ts` の `CallToolRequestSchema` の処理。`src/hub/operations.ts`。`src/contracts/mcp-tools.ts` の `toolRoles`、`mcpTools` の各要素の `roles`・`input`・`inputsByRole`・`hubOutput`、それらが参照する検証の zod 型（`*Input`、`GetBoard*Input`、`SubmitVerdict*Input`）。足してよいのは、見せる形と説明文の新しい定義と、`tools/list` の処理だけ |
+| AC-A8 | 回答の起動の指示文 | `ANSWER_TASK_INSTRUCTION` と `buildAnswerPrompt(…)` の両方が、`get_board` の箇所で `work_no` と `project` の両方を渡さない旨を含む（文字列 `work_no` と `project` を含む）。#33 の AC-A1・A5 の試験が引き続き通る。作業の起動の引数の文は版0.1 の時点と同じ（#33 の AC-A3 が引き続き通る） |
+| AC-A9 | 判定 J-07a の関数 | メモリ内の台帳に `launches` と `operation_log` の行を置き、判定の関数が 4.5.2 の定義どおりに返す。①誤り0で覆いの要件を満たせば合格。②組の最初の行が拒否なら、区分によらず不合格とし、その行の起動・道具・区分・条件を返す。③2行目以降の拒否は数えない。④`in_progress` の行は除く。⑤充てた CLI に行が無い、又は目的が `answer` の起動に行が無ければ、不合格。⑥結果の表示に、台帳に残らない誤りは拾えない旨と、`id` の順の限界の注記が出る |
+| AC-A10 | J-07 の組立てと控え | ①J-07a と J-07b の組合せの表のとおりに J-07 を出す（両方合格のときだけ合格。どちらかが未検証なら未検証）。②2本目が止まった結果ファイルで、J-07a の誤りがあれば J-07 は不合格、無ければ未検証。ほかの J は未実行のまま。③控えの関数が、一時ディレクトリの写しの領域で `evidence/<日時>/` に、結果ファイル・台帳・`launch-output/` を写す。その後の `--reset` 相当の消去で `evidence/` が残る |
+
+### 7.2 実機（監督が流す。検収担当は監督の記録で合否を付ける）
+
+| 番号 | 確かめること | 合格の条件 |
+|---|---|---|
+| AC-J1 | 通し1回目（既定の編成） | `m12-*` を `--roster` なしで流し、3本目で J-07（J-07a と J-07b）が合格、かつ J-04（回答の起動と回答）が合格 |
+| AC-J2 | 通し2回目（残りの CLI） | `m12-*` を、監督が決めた編成（4.5.1 の2回目の例）で流し、3本目で J-07 と J-04 が合格 |
+| AC-J3 | 4つの CLI を覆う | AC-J1・J2 の J-07a の表を合わせ、claude・codex・copilot・agy のそれぞれが、少なくとも1つの起動で担当になり、J-07 の対象に入っている。どれかの CLI を測っていなければ、AC-J3 は合格にしない（測っていない分は「未検証」と記録する） |
+
+- 誤りが出たら「不合格」と記録し、直しを足すか見送るかは監督が決める（`docs/standards/work-standard.md` 4節）。
+- 1回目の証拠は、3本目が `evidence/` に写したものを使う（4.5.4）。
+
+## 8. 変更するファイル
+
+### 8.1 一覧
+
+| 区分 | ファイル | 内容 | 前の Issue との重なり（`git log` で確かめた） |
+|---|---|---|---|
+| 変更 | `src/contracts/mcp-tools.ts` | 見せる形と説明文の新しい定義（4.1・5節）。検証に使う定義は変えない | #16（`f47fa48`）。#28・#33 は触っていない |
+| 変更 | `src/hub/mcp.ts` | `tools/list` の `description`・`inputSchema` の作り方だけ | #16（`defd335`）。#28・#33 は触っていない |
+| 変更 | `src/hub/jobs.ts` | `ANSWER_TASK_INSTRUCTION` の1文 | #28（`df59ee0`）、#33（`34719d8`、`ad776e8`） |
+| 変更 | `src/hub/main.ts` | `buildAnswerPrompt` の1文 | #33（`34719d8`、`ad776e8`） |
+| 新規 | `src/hubgit/verify/first-call.ts` | J-07a の判定の関数（純関数。台帳の接続を受け取る） | ― |
+| 変更 | `src/hubgit/verify/m12-3-check.ts`、`src/hubgit/verify/m12-common.ts` | J-07 の組立て・J-07b の問い・止まったときの J-07a・証拠の控え。`--reset` の消す対象は名前で限っているので、`evidence/` を足さない | #33（`a31b505`、`fada493`、`0970a50`）、#30（`0077a91`、`de59116`）、#16 の直し（`63886cf`、`551d4bf`、`e4fbf90`）。#28 の `m28-*` は変えない |
+| 変更 | `test/hub/answer-prompt.test.ts` | AC-A8 | #33（`34719d8`） |
+| 新規 | `test/hub/tool-shapes.test.ts` | AC-A1〜A7 | ― |
+| 新規 | `test/hubgit/first-call.test.ts` | AC-A9・A10 | ― |
+
+`m12-*` は #16 の J-01〜J-06 の正式な記録で使う最中なので、製造はその記録の後にする（2節）。
+
+### 8.2 変えないもの
+
+- 製造の PR で変えないもの：`src/hub/operations.ts`、`src/hub/auth.ts`、`src/contracts/domain.ts`、`src/contracts/common.ts`、`m28-*`、`m33-answer-live.ts`、要件定義書。
+- 基本設計書：本設計の製造の範囲では変えない。ただし、10節の改めを監督が承認した場合に限り、その改めだけを製造の PR（又は別の PR。9節の Q3）に入れる。
+
+## 9. 監督の判断が要る点
+
+| 番号 | 判断 | 推す案と理由 |
+|---|---|---|
+| Q1 | JSON Schema の出し方（4.2） | **A（平たい形と説明文）。** 4つの CLI で受け取れる見込みが高く、今日の誤りの主（`get_board`）は平たい形で正確に表せる。B（`oneOf`）は CLI ごとの受け取り方が未確認 |
+| Q2 | 実機の通しの編成（4.5.1、6節） | 選択肢は2つで、条件は読み替えない。**①4つで測る（推す）。** 通しは2回（既定の編成と、`design=claude:default,build=agy:default,accept=codex:default --vendor build=google`）。②AGY は今回測らない。この場合、AC-J3 は「未検証」（条件3は未達）と記録し、扱い（見送るか、後で測るか）を監督が決める。①を推す理由：条件の文面が4つで、AGY を測らなければ Issue を閉じられないため |
+| Q3 | 基本設計書の改め方（10節） | **製造の PR の中で、実機の合格の後に改める。** 改める文は短く、実装と同じ PR にすると食い違いが残らない。DD-53 の【確定】への格上げは、AC-J1〜J3 の合格の後に別に判断する |
+| Q4 | 未知の道具名を台帳に記録するか（4.5.3） | **記録しない（J-07b の人の確認で補う）。** `tools/call` の処理を変えずに済む |
+
+## 10. 基本設計書・要件定義書との関係
+
+本文は、基本設計書を書き換えない前提で書いた。DD-53（表D11-4、2068行）は【設計案】のままとする。要件定義書の改訂は要らない（道具の名前・利用者・入力の意味を変えないため）。
+
+監督の承認を仰ぐ改めを次に示す。承認の後、製造の PR の中で行う案と、別の PR にする案がある（Q3）。
+
+| 箇所 | いまの文面（要旨。原文は基本設計書） | 改める案 | 理由 |
+|---|---|---|---|
+| 表D11-4 の DD-53（2068行）の内容の列 | `get_board` を役割で分け、`submit_verdict` は説明文に分岐ごとの項目を書く | 末尾に次を足す。「ほかの道具も、役割と起動の目的（作業・回答）で、要らない入力を一覧に見せない（`submit_deliverable` の `design`、`post_message` の `work_no` と種類）。見せる項目と列挙値は、その相手に許される範囲を超えない。検証は `tools/call` に置く。見える道具すべてに説明文を付ける。Issue 17 で作った」。印は【設計案】のまま | Issue 17 で範囲を広げたことを残す |
+| 同じ行の印 | 【設計案】 | AC-J1〜J3 の合格の後に【確定】へ上げるかを、監督が判断する（この設計書では上げない） | 実機で効き目を測ってから決めるため |
+| 6.2.3 の注記（1086行） | 「担当に見せる入力の形の作り分けは DD-53」 | 「担当に見せる入力の形と説明文の作り分けは DD-53（Issue 17）」 | 説明文を足したことへの参照 |
+| 11.2 の末尾（1989行） | 不合格のまま残した項目と、直しを次の段階へ回した旨 | 本文は変えない。版の履歴に「Issue 17 で直しを入れ、実機の結果は Issue 17 の記録による」と足す | 段階1の記録は記録として残す |
+
+表D6-2（1088行〜）の「主な入力」の列は改めない。役割で見せ方を変えても、入力の意味は同じなので。
+
+## 11. 判断を先送りにした点
+
+- `submit_verdict` を `oneOf` で出すか（Q1 の B）。AC-J1・J2 で、検収の最初の `submit_verdict` が誤ったときに考える。
+- 作業の起動の引数の文（`buildWorkerPrompt`）に、`get_board` の注意を足すか。AC-J1・J2 で作業の起動の誤りが残ったときに考える（#33 の AC-A3 を改めることになる）。
+- 台帳に残らない誤りを、機械で拾うか（Q4 の「記録する」案）。J-07b で誤りが見つかったときに考える。
+
+## 12. 次へ回すもの
+
+- 起動4（copilot 経由の Gemini）で、依頼票 `brief.json` を読めなかったという語り。道具の形の問題ではないので Issue 17 の範囲外とする。依頼票の置き場所・権限、又は CLI のファイル読取りの許可の問題と見られる（推測）。原因を確かめる Issue を別に立てる案。
+- 小さな実機の確かめ（4.5 の案B。`m33-answer-live.ts` に倣うもの）。AC-J1・J2 で誤りが出て、切り分けが要るときに足す。
+- `m28-*` の通しに J-07 を入れるか。#28 の通しの後に考える。
+
+## 変更履歴
+
+| 版 | 日付 | 内容 |
+|---|---|---|
+| 0.1 | 2026-12-11 | 初版 |
+| 0.2 | 2026-12-11 | 独立レビュー（1本）の指摘18件を反映した。指摘の番号との対応は次のとおり。1：J-07 を J-07a（台帳）と J-07b（出力を人が見る）に分け、未検証を合格に数えないようにした。未知の道具名の記録の案と、出力の保存の限界を書いた（4.5.2〜4.5.3、Q4）。2：`in_progress` の除外と、`id` の順の限界（4.5.2）。3：止まったときの J-07 と、証拠の控え（4.5.4、AC-A10）。4・5：「狭いか等しい」を、4.1 の約束 (a)(b) に改めた。AC-A5 と、統括の `get_board` の説明文を直した。6：役割ごとの道具の数（3.1、AC-A3）。7：AGY を測らない場合は AC-J3 を合格にしない（6節、AC-J3、Q2）。8：2回目の編成に `--vendor build=google` を添え、純関数で確かめた（4.5.1）。9：回答の起動の覆いを J-07a の要件と AC-J1・J2（J-04）に入れた。10：AC-A6 の入力と役割を一意にし、AC-A7 に検証の定義を足した。11：`post_message` の説明文に、`reply_to_post_id` の扱いを足した（3.1、5.2）。12：`wait_for_event` の説明文（5.2）。13：試験のファイルの置き場所と AC-0b（7.1）。14：AC-A8 に `project` を足した。15：8.2 と Q3 の関係を明記。16：再開の後の依頼票の記述（3.1、4.4）。17：節の参照を直した。18：8.1 の重なりのコミットを確かめ直した（#28 の `df59ee0` を足した） |
