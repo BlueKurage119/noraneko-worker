@@ -979,6 +979,24 @@ describe('Issue 28 実機の確認スクリプト m28-*（B-23）', () => {
     }
   });
 
+  it('B-23⑪（後半）: 共有の作業領域に残りがあるとき、段3-3 の出力が、一覧を取る1行 → 残りの各名前 →「片付け」の見出し、の順に並ぶ', async () => {
+    const area = await makeArea();
+    // 残りの名前を2つ置く（一覧を取る1行が、sudo を外した形で流され、この名前を拾う）
+    const { workRoot } = area.layout.M12;
+    mkdirSync(path.join(workRoot, 'clones', 'NRK-0000013'), { recursive: true });
+    mkdirSync(path.join(workRoot, 'launches', '7'), { recursive: true });
+    const { out } = await runCheckOnFinished(area, { matching: true });
+    const iLine = out.indexOf(workListingLine(area.layout));
+    const iHead = out.findIndex((l) => l.startsWith('片付け（sudo の行は表示するだけです'));
+    const iFound = out.indexOf('共有の作業領域の残り（作業の根からの名前）：');
+    const iNameA = out.indexOf('  clones/NRK-0000013');
+    const iNameB = out.indexOf('  launches/7');
+    assert.ok(iLine >= 0, '一覧を取る1行がある');
+    assert.ok(iFound > iLine, '残りの表示は、一覧を取る1行より後');
+    assert.ok(iNameA > iFound && iNameB > iFound, '残りの各名前がある');
+    assert.ok(iHead > iNameA && iHead > iNameB, '「片付け」の見出しは、残りの名前より後');
+  });
+
   it('B-23⑫: ポート 47110 相当又は 47111 相当が待ち受けていると、1本目・2本目の --reset は何も消さず終了コード1', async () => {
     for (const busy of ['mcpPort', 'uiPort'] as const) {
       const { server, port } = await listenOnFreePort();
