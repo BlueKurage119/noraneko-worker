@@ -2258,6 +2258,20 @@ describe('Issue 5 通しの1回目を受けた修正（A-11〜A-13）', () => {
           assert.deepEqual(JSON.parse(creation[0]?.to_json ?? 'null'), ['orchestrator']);
           const failureNotices = notices.filter((n) => n.summary.includes('作業クローンの作成に失敗したため'));
           assert.equal(failureNotices.length, 1, `${c.name}: ${JSON.stringify(notices.map((n) => n.summary))}`);
+          // そのチケットの通知の全体：起票の遷移の通知、クローン失敗の通知、一時停止への遷移の通知（統括宛て）、
+          // 統括が受け取っていないための後追いの通知（監督宛て）の4件
+          assert.equal(notices.length, 4, `${c.name}: ${JSON.stringify(notices.map((n) => n.summary))}`);
+          const transitionNotice = notices.filter((n) => n.summary.includes('（遷移 No.20）'));
+          assert.equal(transitionNotice.length, 1, c.name);
+          assert.deepEqual(JSON.parse(transitionNotice[0]?.to_json ?? 'null'), ['orchestrator']);
+          const followUp = notices.filter((n) => n.summary.includes('統括が受け取っていないため監督へ知らせます'));
+          assert.equal(followUp.length, 1, c.name);
+          assert.deepEqual(JSON.parse(followUp[0]?.to_json ?? 'null'), ['supervisor']);
+          // 外部のエラーの生文は、そのチケットの全部の通知に入っていない
+          for (const n of notices) {
+            assert.ok(!n.summary.includes('RAW-EXTERNAL-ERROR-TEXT'), n.summary);
+            assert.ok(!n.summary.includes('/path/leak'), n.summary);
+          }
           const notice = failureNotices[0];
           assert.ok(notice !== undefined);
           assert.equal(notice.author_kind, 'hub');

@@ -480,7 +480,7 @@ export async function startStampUi(options: StampUiOptions): Promise<StampUiHand
           if (route.kind === 'stamp_pause') {
             const parsed = PauseStampInput.safeParse(bodyResult.data);
             if (!parsed.success) {
-              sendRejected(res, 400, 'invalid_input', 'invalid_body', '一時停止の入力が不正です');
+              sendRejected(res, 400, 'invalid_input', 'invalid_pause_input', '一時停止の入力が不正です');
               return;
             }
             const envelope = await options.stampService.submitPause(parsed.data, session);
@@ -488,7 +488,7 @@ export async function startStampUi(options: StampUiOptions): Promise<StampUiHand
           } else if (route.kind === 'stamp_resume') {
             const parsed = ResumeStampInput.safeParse(bodyResult.data);
             if (!parsed.success) {
-              sendRejected(res, 400, 'invalid_input', 'invalid_body', '再開の入力が不正です');
+              sendRejected(res, 400, 'invalid_input', 'invalid_resume_input', '再開の入力が不正です');
               return;
             }
             const envelope = await options.stampService.submitResume(parsed.data, session);
@@ -496,7 +496,7 @@ export async function startStampUi(options: StampUiOptions): Promise<StampUiHand
           } else {
             const parsed = CancelStampInput.safeParse(bodyResult.data);
             if (!parsed.success) {
-              sendRejected(res, 400, 'invalid_input', 'invalid_body', '取消しの入力が不正です');
+              sendRejected(res, 400, 'invalid_input', 'invalid_cancel_input', '取消しの入力が不正です');
               return;
             }
             const envelope = await options.stampService.submitCancel(parsed.data, session);

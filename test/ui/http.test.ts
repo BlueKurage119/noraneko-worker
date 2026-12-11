@@ -1094,9 +1094,15 @@ describe('Issue 28 B-22: 一時停止・再開・取消しの判子の API', () 
 
       // 入力の形が違えば 400。サービスは呼ばれない
       const before = fake.totalCalls();
+      const invalidNames: Record<(typeof postPaths)[number], string> = {
+        '/api/stamps/pause': 'invalid_pause_input',
+        '/api/stamps/resume': 'invalid_resume_input',
+        '/api/stamps/cancel': 'invalid_cancel_input',
+      };
       for (const p of postPaths) {
         const res = await post(p, { ...(bodies[p] as object), unexpected: 1 });
         assert.equal(res.status, 400, p);
+        assert.equal(res.json<{ rejection: { condition: string } }>().rejection.condition, invalidNames[p], p);
       }
       assert.equal(fake.totalCalls(), before);
     } finally {

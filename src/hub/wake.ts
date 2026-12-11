@@ -125,9 +125,12 @@ export function slotDeliveredInCurrentTurn(
   ticket: TicketRow,
   slot: Pick<RosterSlotRow, 'id' | 'phase'>,
 ): boolean {
-  const arrived = db
-    .prepare('SELECT MAX(at) AS at FROM transitions WHERE ticket_id = ? AND to_state = ? AND transition_no <> 22')
-    .get(ticket.id, ticket.state) as { at: string | null };
+  // No.22 を除いた、今の状態へ入った遷移のうち seq が最大のもの（at の最大ではなく、遷移の順で決める）
+  const arrived = (db
+    .prepare(
+      'SELECT at FROM transitions WHERE ticket_id = ? AND to_state = ? AND transition_no <> 22 ORDER BY seq DESC LIMIT 1',
+    )
+    .get(ticket.id, ticket.state) as { at: string } | undefined) ?? { at: null };
   const kind = slot.phase === 'accept' ? 'verdict' : 'deliverable';
   const delivered = db
     .prepare(

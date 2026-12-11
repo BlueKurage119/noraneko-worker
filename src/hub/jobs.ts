@@ -118,6 +118,8 @@ export class JobCoordinator {
   // stoppingLaunches（起動記録の id → チケットの id）は監督の停止の結果が出るまで残る
   private readonly stoppingTickets = new Set<number>();
   private readonly stoppingLaunches = new Map<number, number>();
+  // 走っている停止の照会（起動記録の id → 照会）。同じ起動への照会は1本にまとめる
+  private readonly killInFlight = new Map<number, Promise<void>>();
   private readonly pendingKillReasons = new Map<number, 'delivered' | 'verdict' | 'timeout' | 'killed'>();
   private readonly requestedEndReasons = new Map<number, 'delivered' | 'verdict' | 'timeout' | 'killed'>();
   private readonly runningLaunchPromises = new Map<number, Promise<void>>();
@@ -297,6 +299,12 @@ export class JobCoordinator {
     if (!this.requestedEndReasons.has(launchId)) {
       this.requestedEndReasons.set(launchId, reason);
     }
+    // 同じ起動への照会が走っていれば、それを待つ（印は走っている照会が終わるときに外れる）
+    const running = this.killInFlight.get(launchId);
+    if (running !== undefined) {
+      await running.catch(() => undefined);
+      return;
+    }
     const effectiveReason = this.requestedEndReasons.get(launchId) ?? reason;
     const raw = this.deps.db.prepare('SELECT * FROM launches WHERE id = ?').get(launchId);
     if (raw === undefined) {
@@ -314,9 +322,12 @@ export class JobCoordinator {
       return;
     }
 
+    const query = this.killKnownProcessGroup(launch, launchId, effectiveReason);
+    this.killInFlight.set(launchId, query);
     try {
-      await this.killKnownProcessGroup(launch, launchId, effectiveReason);
+      await query;
     } finally {
+      this.killInFlight.delete(launchId);
       this.stoppingLaunches.delete(launchId);
     }
   }
@@ -327,10 +338,16 @@ export class JobCoordinator {
     reason: 'delivered' | 'verdict' | 'timeout' | 'killed',
   ): Promise<void> {
     if (launch.pgid === null || launch.pg_started_at === null) return;
-    const res = await this.deps.launcher.killProcessGroup({
-      pgid: launch.pgid,
-      pg_started_at: launch.pg_started_at,
-    });
+    let res: Awaited<ReturnType<LauncherPort['killProcessGroup']>>;
+    try {
+      res = await this.deps.launcher.killProcessGroup({
+        pgid: launch.pgid,
+        pg_started_at: launch.pg_started_at,
+      });
+    } catch {
+      // 呼出しが例外で終わったときも、終了を確かめられなかったものとして扱う
+      res = { ok: false, error: { code: 'internal', message: 'kill-process-group の呼出しが例外で終わりました' } };
+    }
 
     if (!res.ok || res.result.status === 'mismatch' || res.result.remaining > 0) {
       this.blockedSlots.add(launch.slot_id);
@@ -1292,8 +1309,11 @@ export class JobCoordinator {
           },
         });
         // 外部エラーの生文は入れず、操作記録上の失敗条件だけを知らせる
-        if (isWake) {
-          // 起こす仕事の予約は、通知だけで、チケットは止めない（Issue 28 の 2.8）
+        const currentState = (
+          this.deps.db.prepare('SELECT state FROM tickets WHERE id = ?').get(ticket.id) as { state: string }
+        ).state;
+        if (isWake || currentState === 'done' || currentState === 'cancelled') {
+          // 起こす仕事の予約、又は終端になったチケットは、通知だけで、チケットは止めない（Issue 28 の 2.8）
           insertPost(this.deps.db, {
             ticketId: ticket.id,
             kind: 'notice',

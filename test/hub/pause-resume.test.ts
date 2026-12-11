@@ -37,6 +37,15 @@ import {
 
 // Issue 28（一時停止からの再開、取消し、A-14e）の受け入れ試験 B-01〜B-22
 
+// 操作記録のうち、冪等の控えの応答を返したもの（detail に cached）の数
+function cachedOpLogCount(env: { hub: { db: import('node:sqlite').DatabaseSync } }): number {
+  return (
+    env.hub.db.prepare('SELECT COUNT(*) AS n FROM operation_log WHERE detail LIKE \'%"cached":true%\'').get() as {
+      n: number;
+    }
+  ).n;
+}
+
 const SESS = { session_ref: 'sup-sess-i28' };
 
 interface Env {
@@ -54,7 +63,15 @@ interface Env {
 const ORCH_TOKEN = 'orch-token-issue28';
 
 async function makeEnv(
-  opts: { config?: Partial<HubConfig>; tmpDir?: string; dbPath?: string; clockStart?: string; carry?: Env } = {},
+  opts: {
+    config?: Partial<HubConfig>;
+    tmpDir?: string;
+    dbPath?: string;
+    clockStart?: string;
+    carry?: Env;
+    // 冪等キーの採番の始まり。再起動をまたぐ試験では、起動ごとに違う値にして、控えの応答で通らないようにする
+    keyBase?: number;
+  } = {},
 ): Promise<Env> {
   const tmpDir = opts.tmpDir ?? mkdtempSync(path.join(os.tmpdir(), 'noraneko-i28-'));
   const dbPath = opts.dbPath ?? ':memory:';
@@ -75,7 +92,7 @@ async function makeEnv(
     now: clock.now,
   });
   const orch = await connectInMemoryMcp(hub, ORCH_TOKEN, ORCH_TOKEN);
-  return { tmpDir, dbPath, clock, git, launcher, hub, orch, orchToken: ORCH_TOKEN, seq: 0 };
+  return { tmpDir, dbPath, clock, git, launcher, hub, orch, orchToken: ORCH_TOKEN, seq: opts.keyBase ?? 0 };
 }
 
 // 起動中のまま残った代役のプロセスを終わらせてから、ハブを閉じる。removeDir が偽なら、試験用の領域を残す（再起動の試験用）
@@ -732,7 +749,9 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
         // 期限切れの処理を走らせる（タイマーの代わりに、その処理を直接呼ぶ）
         const jobs = env.hub.jobs as unknown as { handleLaunchTimeout(id: number): Promise<void> };
         const timeout = jobs.handleLaunchTimeout(build.launchId);
-        await waitUntil(() => killCallsFor(env, build.pgid) === 2);
+        // 同じ起動への停止の照会は1本にまとめる（走っている照会を待つ）
+        await sleep(30);
+        assert.equal(killCallsFor(env, build.pgid), 1);
         release();
         await timeout;
         await env.hub.jobs.drainJobs();
@@ -1278,15 +1297,19 @@ describe('Issue 28 B-07〜B-12: 再開の判子', () => {
         assert.deepEqual(check.pause_reasons, ['supervisor']);
         assert.equal(check.frozen, false);
 
-        accepted(await resume(env, workNo, { clones: check.clones }));
+        // 画面に出した値（shown_clones）を、問い合わせた値と違えて渡す
+        const shown = check.clones.map((c) => ({ ...c, dirty: c.dirty !== true }));
+        accepted(await resume(env, workNo, { clones: shown }));
         await env.hub.jobs.drainJobs();
         const rec = env.hub.db
           .prepare("SELECT input_json FROM approval_records WHERE kind = 'resume_command'")
           .get() as { input_json: string };
         const input = JSON.parse(rec.input_json) as {
+          shown_clones: Array<{ phase: string; dirty: boolean | null }>;
           checked_clones: Array<{ phase: string; dirty: boolean | null }>;
         };
         assert.equal(input.checked_clones.find((c) => c.phase === 'build')?.dirty, v.dirty, v.name);
+        assert.notEqual(input.shown_clones.find((c) => c.phase === 'build')?.dirty, v.dirty, v.name);
         const summary = noticeSummaries(env, workNo, '監督の指令で再開しました')[0] ?? '';
         assert.ok(summary.includes(`追跡済みファイルの未コミット差分：`), summary);
         assert.ok(summary.includes(`製造の枠：${v.word}`), `${v.name}: ${summary}`);
@@ -1303,6 +1326,8 @@ describe('Issue 28 B-13〜B-14: 取消しの判子', () => {
     try {
       const { workNo, build } = await toBuilding(env);
       const launchesBefore = launchesOf(env, workNo).length;
+      const cloneRowsBefore = (env.hub.db.prepare('SELECT COUNT(*) AS n FROM clones').get() as { n: number }).n;
+      assert.ok(cloneRowsBefore > 0);
       const res = accepted(await cancel(env, workNo));
       assert.equal(res.state, 'cancelled');
       assert.deepEqual(res.stopping_launch_ids, [build.launchId]);
@@ -1317,6 +1342,12 @@ describe('Issue 28 B-13〜B-14: 取消しの判子', () => {
         (env.hub.db.prepare('SELECT COUNT(*) AS n FROM clones WHERE discarded_at IS NOT NULL').get() as { n: number })
           .n,
         0,
+      );
+      // 元のクローンの行は残っている（行の数が変わらず、どれも discarded_at が NULL）
+      assert.equal((env.hub.db.prepare('SELECT COUNT(*) AS n FROM clones').get() as { n: number }).n, cloneRowsBefore);
+      assert.equal(
+        (env.hub.db.prepare('SELECT COUNT(*) AS n FROM clones WHERE discarded_at IS NULL').get() as { n: number }).n,
+        cloneRowsBefore,
       );
       assert.equal(noticeCount(env, workNo, '監督の指令で取り消しました'), 1);
       assert.ok(
@@ -1434,6 +1465,8 @@ describe('Issue 28 B-15〜B-16: 作業クローンの作成の拒否での一時
       const matched = noticeSummaries(env, workNo, '作業クローンの作成に失敗したため');
       assert.equal(matched.length, 1);
       assert.ok(!matched[0]?.includes('チケットを一時停止しました'));
+      // 宛先は統括担当と監督の両方
+      assert.equal(noticeCount(env, workNo, '作業クローンの作成に失敗したため'), 1);
     } finally {
       await closeEnv(env);
     }
@@ -1456,6 +1489,8 @@ describe('Issue 28 B-15〜B-16: 作業クローンの作成の拒否での一時
       const matched = noticeSummaries(env, workNo, 'チケットを一時停止しました（理由：cli_failure');
       assert.equal(matched.length, 1);
       assert.ok(matched[0]?.includes('clone_head_mismatch'));
+      // 宛先は統括担当と監督の両方
+      assert.equal(noticeCount(env, workNo, 'チケットを一時停止しました（理由：cli_failure'), 1);
     } finally {
       await closeEnv(env);
     }
@@ -1547,6 +1582,7 @@ describe('Issue 28 B-17: 納品の後処理の途中での一時停止', () => {
           dbPath: env.dbPath,
           clockStart: '2026-12-10T00:00:00.000Z',
           carry: env,
+          keyBase: 1000,
         });
         assert.equal(conditionOf(await resume(env2, workNo)), 'checks_unfinished');
       } finally {
@@ -1698,6 +1734,7 @@ async function restart(prev: Env, n: number): Promise<Env> {
     dbPath: prev.dbPath,
     clockStart: `2026-12-${String(10 + n).padStart(2, '0')}T00:00:00.000Z`,
     carry: prev,
+    keyBase: n * 1000,
   });
 }
 
@@ -1825,7 +1862,10 @@ describe('Issue 28 B-19〜B-21: ハブの再起動の後', () => {
 
         env3 = await restart(env1, 2);
         assert.equal(bootCloseCount(env3), 1);
+        const cachedBefore = cachedOpLogCount(env3);
         assert.equal(conditionOf(await resume(env3, workNo)), 'end_unconfirmed_before_restart');
+        // 控えの応答ではなく、新しい判定で拒否されている（冪等キーが env2 と重なっていない）
+        assert.equal(cachedOpLogCount(env3), cachedBefore);
         assert.equal(bootCloseCount(env3), 1);
         accepted(await cancel(env3, workNo));
         assert.equal(ticketOf(env3, workNo).state, 'cancelled');
@@ -1955,5 +1995,178 @@ describe('Issue 28 B-22: ハブの詳細の応答', () => {
     } finally {
       await closeEnv(env);
     }
+  });
+});
+
+describe('Issue 28 レビューの指摘への追加の試験', () => {
+  it('B-02c: 終了済みで未失効の起動記録も、一時停止の判子で失効する（end_reason は書き換えない）', async () => {
+    const env = await makeEnv();
+    try {
+      const { workNo, build } = await toBuilding(env);
+      env.hub.db
+        .prepare("UPDATE launches SET ended_at = ?, end_reason = 'exited', exit_code = 0 WHERE id = ?")
+        .run(env.clock.now(), build.launchId);
+      assert.equal(launchById(env, build.launchId).revoked_at, null);
+      accepted(await pause(env, workNo));
+      const l = launchById(env, build.launchId);
+      assert.ok(l.revoked_at !== null);
+      assert.equal(l.revoke_reason, 'killed');
+      assert.equal(l.end_reason, 'exited');
+      await env.hub.jobs.drainJobs();
+      assert.equal(killCallsFor(env, build.pgid), 0);
+    } finally {
+      await closeEnv(env);
+    }
+  });
+
+  it('B-04b: 同じ起動への停止の照会が重なっても、走っている照会が終わるまで再開は stop_in_progress で拒否される', async () => {
+    const env = await makeEnv();
+    try {
+      const { workNo, build } = await toBuilding(env);
+      let release: () => void = () => undefined;
+      env.launcher.killGate = new Promise<void>((r) => {
+        release = r;
+      });
+      accepted(await pause(env, workNo));
+      await waitUntil(() => killCallsFor(env, build.pgid) === 1);
+      const jobs = env.hub.jobs as unknown as { handleLaunchTimeout(id: number): Promise<void> };
+      const timeout = jobs.handleLaunchTimeout(build.launchId);
+      build.resolveExit?.({ type: 'exit', code: 0, signal: null });
+      await waitEnded(env, build.launchId);
+      await sleep(30);
+      assert.equal(killCallsFor(env, build.pgid), 1);
+      assert.equal(conditionOf(await resume(env, workNo)), 'stop_in_progress');
+      release();
+      await timeout;
+      await env.hub.jobs.drainJobs();
+      assert.equal(launchById(env, build.launchId).end_reason, 'killed');
+      accepted(await resumeWithCheck(env, workNo));
+      await env.hub.jobs.drainJobs();
+    } finally {
+      await closeEnv(env);
+    }
+  });
+
+  it('B-04c: 停止の呼出しが例外で終わったときは、終了未確認として扱う（再開は拒否される）', async () => {
+    const env = await makeEnv();
+    try {
+      const { workNo, build } = await toBuilding(env);
+      env.launcher.killProcessGroup = async () => {
+        throw new Error('試験用の例外');
+      };
+      accepted(await pause(env, workNo));
+      await env.hub.jobs.drainJobs();
+      assert.equal(noticeCount(env, workNo, 'プロセス終了確認に失敗'), 1);
+      assert.equal(conditionOf(await resume(env, workNo)), 'launch_still_running');
+      build.resolveExit?.({ type: 'exit', code: 0, signal: null });
+      await waitEnded(env, build.launchId);
+      await env.hub.jobs.drainJobs();
+      assert.equal(conditionOf(await resume(env, workNo)), 'slot_end_unconfirmed');
+    } finally {
+      await closeEnv(env);
+    }
+  });
+
+  it('B-06c: 段B（クローンの行の読取り）で例外が出ても、冪等の記録は in_progress のまま残らず、同じキーで再送できる', async () => {
+    const env = await makeEnv();
+    try {
+      const { workNo } = await toBuilding(env);
+      accepted(await pause(env, workNo));
+      await env.hub.jobs.drainJobs();
+      const input = resumeInput(env, workNo, { key: 'b06c_resume_key_01' });
+      env.hub.db.prepare("UPDATE clones SET base_commit = 'not-a-commit'").run();
+      const res = await env.hub.stamps.submitResume(input, SESS);
+      assert.equal(conditionOf(res), 'unexpected_error');
+      const row = env.hub.db.prepare("SELECT status FROM idempotency WHERE idem_key = 'b06c_resume_key_01'").get() as {
+        status: string;
+      };
+      assert.equal(row.status, 'retryable');
+      assert.equal(transitionCount(env, workNo, 22), 0);
+      // 直してから、同じキーで再送すると成立する
+      env.hub.db.prepare('UPDATE clones SET base_commit = ?').run(COMMIT_DESIGN_1_DELIV);
+      accepted(await env.hub.stamps.submitResume(input, SESS));
+      await env.hub.jobs.drainJobs();
+      assert.equal(transitionCount(env, workNo, 22), 1);
+    } finally {
+      await closeEnv(env);
+    }
+  });
+
+  it('B-09b: slotDeliveredInCurrentTurn は、No.22 を除いた最新の遷移（seq が最大）を番の始まりとして比べる', async () => {
+    const env = await makeEnv();
+    try {
+      const { workNo } = await toAccepting(env);
+      await failVerdict(env, workNo);
+      const t = ticketOf(env, workNo);
+      const verdictAt = (
+        env.hub.db
+          .prepare("SELECT MAX(at) AS at FROM deliveries WHERE ticket_id = ? AND kind = 'verdict'")
+          .get(t.id) as {
+          at: string;
+        }
+      ).at;
+      // 元の accepting への遷移の時刻を、判定より後にする。seq が最大の accepting への遷移（時刻は判定より前）を足す
+      env.hub.db
+        .prepare(
+          "UPDATE transitions SET at = '2999-01-01T00:00:00.000Z' WHERE ticket_id = ? AND to_state = 'accepting'",
+        )
+        .run(t.id);
+      const maxSeq = (env.hub.db.prepare('SELECT MAX(seq) AS m FROM transitions').get() as { m: number }).m;
+      const maxTicketSeq = (
+        env.hub.db.prepare('SELECT MAX(ticket_seq) AS m FROM transitions WHERE ticket_id = ?').get(t.id) as {
+          m: number;
+        }
+      ).m;
+      env.hub.db
+        .prepare(
+          `INSERT INTO transitions (
+            seq, ticket_id, ticket_seq, transition_no, operation, from_state, to_state, from_route, to_route,
+            from_scope, to_scope, from_return_count, to_return_count, from_paused_json, to_paused_json,
+            actor_kind, actor_ref, evidence_kind, evidence_ref, at
+          ) SELECT ?, ticket_id, ?, transition_no, operation, from_state, to_state, from_route, to_route,
+            from_scope, to_scope, from_return_count, to_return_count, from_paused_json, to_paused_json,
+            actor_kind, actor_ref, evidence_kind, evidence_ref, '2000-01-01T00:00:00.000Z'
+          FROM transitions WHERE ticket_id = ? AND to_state = 'accepting' ORDER BY seq DESC LIMIT 1`,
+        )
+        .run(maxSeq + 1, maxTicketSeq + 1, t.id);
+      assert.ok(verdictAt > '2000-01-01T00:00:00.000Z');
+      const row = env.hub.db.prepare('SELECT * FROM tickets WHERE id = ?').get(t.id);
+      const slot = { id: slotIdOf(env, workNo, 'accept'), phase: 'accept' as const };
+      assert.equal(slotDeliveredInCurrentTurn(env.hub.db, row as never, slot), true);
+    } finally {
+      await closeEnv(env);
+    }
+  });
+
+  it('B-15c: クローン作成の失敗の記録の時点で、チケットが終端なら「一時停止しました」の通知を出さない', async () => {
+    const env = await makeEnv();
+    try {
+      const workNo = await openTicket(env);
+      await proposeRoster(env, workNo);
+      await deliverDesign(env, workNo);
+      const requestId = await requestApproval(env, workNo);
+      env.launcher.createClone = async () => {
+        // 作成の応答を待つ間に、監督が取り消す
+        accepted(await cancel(env, workNo));
+        return { ok: false, error: { code: 'internal', message: '試験用の失敗' } };
+      };
+      await stampDesignApproval(env, workNo, requestId);
+      await env.hub.jobs.drainJobs();
+      assert.equal(ticketOf(env, workNo).state, 'cancelled');
+      assert.equal(transitionCount(env, workNo, 20), 0);
+      assert.equal(noticeCount(env, workNo, 'チケットを一時停止しました'), 0);
+      assert.equal(noticeCount(env, workNo, '作業クローンの作成に失敗したため'), 1);
+    } finally {
+      await closeEnv(env);
+    }
+  });
+
+  it('B-22: 画面の script は、理由・結果・操作の欄を作業番号にひもづけて持つ', async () => {
+    // 条件名の HTTP の試験は test/ui/http.test.ts にある。ここでは画面の script の作りだけを見る（ブラウザでは押していない）
+    const { renderStampUiPage } = await import('../../src/ui/page.ts');
+    const html = renderStampUiPage({ authenticated: true });
+    assert.ok(html.includes('lifecycleHostFor'));
+    assert.ok(html.includes('lifecycle.resultText'));
+    assert.ok(html.includes('lifecycle.workNo !== workNo'));
   });
 });

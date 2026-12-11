@@ -1135,13 +1135,11 @@ export class HubStampService implements StampService {
       return parseOut(pre.env);
     }
 
-    // 段B
-    const checked = spec.needClones ? await this.collectCloneViews(pre.ticket.id) : null;
-
-    // 段C
+    // 段B・段C。段Bで例外が出ても、冪等の記録を retryable で閉じる（下の catch）
     const ticketId = pre.ticket.id;
     let result: { env: Envelope<O>; after: (() => void) | null };
     try {
+      const checked: CloneDirtyView[] | null = spec.needClones ? await this.collectCloneViews(ticketId) : null;
       const commitAt = this.deps.now();
       result = withImmediateTransaction(db, () => {
         const current = TicketRow.parse(db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId));
@@ -1273,7 +1271,7 @@ export class HubStampService implements StampService {
   private revokeLaunchesAndWakes(ticketId: number, at: IsoTime): void {
     this.deps.db
       .prepare(
-        "UPDATE launches SET revoked_at = ?, revoke_reason = 'killed' WHERE ticket_id = ? AND revoked_at IS NULL AND ended_at IS NULL",
+        "UPDATE launches SET revoked_at = ?, revoke_reason = 'killed' WHERE ticket_id = ? AND revoked_at IS NULL",
       )
       .run(at, ticketId);
     this.deps.db

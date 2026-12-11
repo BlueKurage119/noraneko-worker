@@ -887,13 +887,14 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       }
     }
 
-    const lifecycleHost = makeEl('div', 'card');
+    const lifecycleHost = lifecycleHostFor(detail.ticket.work_no);
     el.ticketDetailBody.appendChild(lifecycleHost);
     void renderLifecycleControls(detail, lifecycleHost);
   }
 
-  // 一時停止・再開・取消しの操作（Issue 28）。入力中の理由は、再描画しても残す
-  const lifecycleDraft = { pause: '', cancel: '' };
+  // 一時停止・再開・取消しの操作（Issue 28）。理由の入力・結果の表示・操作の欄は作業番号にひもづけ、
+  // 詳細の再描画をまたいで残す。チケットを切り替えたら捨てる
+  const lifecycle = { workNo: null, node: null, gen: 0, resultText: '', pause: '', cancel: '' };
   const LIFECYCLE_REASON_LABEL = {
     cli_failure: 'CLI障害（再開の判子で解消扱い）',
     supervisor: '監督の指令（再開の判子で解消扱い）',
@@ -903,22 +904,45 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
     return v === true ? 'あり' : v === false ? 'なし' : '不明';
   }
 
+  function lifecycleHostFor(workNo) {
+    if (lifecycle.workNo !== workNo || lifecycle.node === null) {
+      lifecycle.workNo = workNo;
+      lifecycle.node = makeEl('div', 'card');
+      lifecycle.node.appendChild(makeEl('div', 'meta', '一時停止・再開・取消しの確かめを取得しています。'));
+      lifecycle.resultText = '';
+      lifecycle.pause = '';
+      lifecycle.cancel = '';
+      lifecycle.gen += 1;
+    }
+    return lifecycle.node;
+  }
+
   async function renderLifecycleControls(detail, host) {
     const workNo = detail.ticket.work_no;
+    const myGen = ++lifecycle.gen;
     const res = await apiRequest('/api/tickets/' + encodeURIComponent(workNo) + '/stamp-check', { method: 'GET' });
-    if (res.unauthorized || !res.data || !res.data.hub) {
-      host.appendChild(makeEl('div', 'meta', '一時停止・再開・取消しの確かめを取得できませんでした。'));
+    if (res.unauthorized) return;
+    // 応答が届くまでは操作の欄を差し替えない。別のチケットに切り替わっていたら捨てる
+    if (lifecycle.workNo !== workNo || lifecycle.gen !== myGen || state.selectedTicketWorkNo !== workNo) {
       return;
     }
-    if (state.selectedTicketWorkNo !== workNo) {
+    clearChildren(host);
+    if (!res.data || !res.data.hub) {
+      host.appendChild(makeEl('div', 'meta', '一時停止・再開・取消しの確かめを取得できませんでした。'));
       return;
     }
     const check = res.data.hub;
     const terminal = check.state === 'done' || check.state === 'cancelled';
-    const resultBox = makeEl('div', 'meta');
+    const resultBox = makeEl('div', 'meta', lifecycle.resultText);
+
+    function showResult(text) {
+      lifecycle.resultText = text;
+      resultBox.textContent = text;
+    }
 
     async function send(path, payload, label) {
-      resultBox.textContent = '';
+      if (state.selectedTicketWorkNo !== workNo || lifecycle.workNo !== workNo) return;
+      showResult('');
       try {
         const r = await apiRequest(path, {
           method: 'POST',
@@ -927,20 +951,20 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
         });
         if (r.unauthorized) return;
         if (r.status === 200 && r.data && r.data.hub) {
-          resultBox.textContent = '[' + label + '] 判子が成立しました: 状態=' + r.data.hub.state + ' / 承認記録番号=' + r.data.hub.approval_record_seq;
-          lifecycleDraft.pause = '';
-          lifecycleDraft.cancel = '';
+          lifecycle.pause = '';
+          lifecycle.cancel = '';
+          lifecycle.resultText = '[' + label + '] 判子が成立しました: 状態=' + r.data.hub.state + ' / 承認記録番号=' + r.data.hub.approval_record_seq;
           await loadTicketDetailAndBoard(workNo);
           await pollAll();
           return;
         }
         if (r.data && r.data.rejection) {
-          resultBox.textContent = '[' + label + '] 拒否 (' + r.data.rejection.category + '/' + r.data.rejection.condition + '): ' + r.data.rejection.message;
+          showResult('[' + label + '] 拒否 (' + r.data.rejection.category + '/' + r.data.rejection.condition + '): ' + r.data.rejection.message);
           return;
         }
-        resultBox.textContent = '[' + label + '] 応答の形式が不明です。';
+        showResult('[' + label + '] 応答の形式が不明です。');
       } catch {
-        resultBox.textContent = '[' + label + '] 通信エラーが発生しました。';
+        showResult('[' + label + '] 通信エラーが発生しました。');
       }
     }
 
@@ -979,13 +1003,13 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       const pauseInput = document.createElement('input');
       pauseInput.type = 'text';
       pauseInput.placeholder = '一時停止の理由';
-      pauseInput.value = lifecycleDraft.pause;
-      pauseInput.addEventListener('input', () => { lifecycleDraft.pause = pauseInput.value; });
+      pauseInput.value = lifecycle.pause;
+      pauseInput.addEventListener('input', () => { lifecycle.pause = pauseInput.value; });
       const pauseBtn = makeEl('button', null, '一時停止');
       pauseBtn.type = 'button';
       pauseBtn.addEventListener('click', () => {
         const reason = pauseInput.value.trim();
-        if (reason.length === 0) { resultBox.textContent = '一時停止の理由を入力してください。'; return; }
+        if (reason.length === 0) { showResult('一時停止の理由を入力してください。'); return; }
         if (!window.confirm('作業番号 ' + workNo + ' を一時停止し、動いている起動を止めます。よろしいですか。')) return;
         void send('/api/stamps/pause', {
           idempotency_key: crypto.randomUUID(),
@@ -1001,13 +1025,13 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       const cancelInput = document.createElement('input');
       cancelInput.type = 'text';
       cancelInput.placeholder = '取消しの理由';
-      cancelInput.value = lifecycleDraft.cancel;
-      cancelInput.addEventListener('input', () => { lifecycleDraft.cancel = cancelInput.value; });
+      cancelInput.value = lifecycle.cancel;
+      cancelInput.addEventListener('input', () => { lifecycle.cancel = cancelInput.value; });
       const cancelBtn = makeEl('button', 'danger', '取消し');
       cancelBtn.type = 'button';
       cancelBtn.addEventListener('click', () => {
         const reason = cancelInput.value.trim();
-        if (reason.length === 0) { resultBox.textContent = '取消しの理由を入力してください。'; return; }
+        if (reason.length === 0) { showResult('取消しの理由を入力してください。'); return; }
         if (!window.confirm('作業番号 ' + workNo + ' を取り消します（元に戻せません）。追跡済みファイルの未コミット差分: ' + clonesText() + '。作業クローンと作業ブランチは残します。よろしいですか。')) return;
         void send('/api/stamps/cancel', {
           idempotency_key: crypto.randomUUID(),
