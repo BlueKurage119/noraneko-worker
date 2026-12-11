@@ -45,6 +45,7 @@ export interface WorkerRuntime {
     cli: CliKind;
     model: string;
     phase: Phase;
+    purpose: 'work' | 'answer';
     briefPath: string;
     clonePath: string;
     workNo: WorkNo;
@@ -96,7 +97,7 @@ export interface JobsDeps {
 }
 
 // 回答のためだけの起動の指示（2.5.3）
-const ANSWER_TASK_INSTRUCTION =
+export const ANSWER_TASK_INSTRUCTION =
   'あなたは、このチケットの在任中の担当です。納品は済んでいるか、まだ番が来ていません。盤面の質問に答えるためだけに起動されました。`get_board` を `scope=thread` で呼んで、`hub.questions` の投稿と、その前後を読み、作業クローンと `hub.deliveries` のコミットを読んで、`post_message` で種類 `answer`、`reply_to_post_id` に質問の `post_id` を入れて回答を投稿し、終了してください。納品・判定・コミットはしないでください。この起動では、`get_board` と、種類 `answer` の `post_message` だけを使えます。';
 
 interface LaunchRunState {
@@ -936,6 +937,7 @@ export class JobCoordinator {
         cli: slot.cli,
         model: slot.model,
         phase: res.phase,
+        purpose,
         briefPath: writeRes.result.path,
         clonePath: cloneResult.clonePath,
         workNo: ticket.work_no,

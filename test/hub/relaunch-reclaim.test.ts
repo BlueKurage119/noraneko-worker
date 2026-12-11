@@ -101,7 +101,12 @@ function launchRows(env: Env, workNo: WorkNo, phase: Phase) {
        JOIN roster_slots rs ON rs.id = l.slot_id JOIN tickets t ON t.id = l.ticket_id
        WHERE t.work_no = ? AND rs.phase = ? ORDER BY l.id`,
     )
-    .all(workNo, phase) as unknown as Array<{ id: number; purpose: string; generation: number; ended_at: string | null }>;
+    .all(workNo, phase) as unknown as Array<{
+    id: number;
+    purpose: string;
+    generation: number;
+    ended_at: string | null;
+  }>;
 }
 
 function recOf(env: Env, workNo: WorkNo, phase: Phase): LaunchedWorkerRecord {
@@ -290,7 +295,7 @@ async function reinvoke(env: Env, rec: LaunchedWorkerRecord, phase: Phase): Prom
     return {
       register: brief(reg),
       claim: brief(claim),
-      claimState: claim.outcome === 'rejected' ? null : claim.hub.state,
+      claimState: claim.outcome === 'rejected' ? null : (claim.hub?.state ?? null),
       finish: brief(finish),
     };
   } finally {
