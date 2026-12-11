@@ -51,12 +51,20 @@ interface ListedTool {
   inputSchema: Json;
 }
 
+interface Commits {
+  designTarget: string;
+  designDelivery: string;
+  buildTarget: string;
+  buildDelivery: string;
+}
+
 interface Flow {
   // 起動の種類（`<役割>_<目的>`。統括は orchestrator_work）ごとの tools/list
   lists: Map<string, ListedTool[]>;
   // 試験の台帳で実際に起票したチケットの作業番号と、納品に使った実在のコミット
   workNo: WorkNo;
-  commit: string;
+  // 設計の納品で宣言したコミット／ハブが作った設計の納品コミット／製造の同じ2つ。いずれも流れの中で納品が受理され、台帳に行がある
+  commits: Commits;
   close: () => Promise<void>;
 }
 
@@ -215,10 +223,26 @@ async function buildFlow(): Promise<Flow> {
 
     // 起票した作業番号と、納品に使ったコミットが、試験の台帳にある
     assert.ok(hub.db.prepare('SELECT 1 FROM tickets WHERE work_no = ?').get(workNo) !== undefined);
+    for (const [phase, declared, delivery] of [
+      ['design', COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV],
+      ['build', COMMIT_BUILD_1, COMMIT_BUILD_1_DELIV],
+    ] as const) {
+      const row = hub.db
+        .prepare(
+          "SELECT 1 FROM deliveries WHERE kind = 'deliverable' AND phase = ? AND declared_commit = ? AND delivery_commit = ?",
+        )
+        .get(phase, declared, delivery);
+      assert.ok(row !== undefined, `${phase} の納品の行が台帳にある`);
+    }
     return {
       lists,
       workNo,
-      commit: COMMIT_DESIGN_1,
+      commits: {
+        designTarget: COMMIT_DESIGN_1,
+        designDelivery: COMMIT_DESIGN_1_DELIV,
+        buildTarget: COMMIT_BUILD_1,
+        buildDelivery: COMMIT_BUILD_1_DELIV,
+      },
       close: async () => {
         await orch.close();
         const closing = hub.close();
@@ -483,9 +507,17 @@ const KEY = 'idem_key_0001';
 // ここは、代表の入力の一覧（ラベルと見える相手）を、試験の登録の時点で作るための仮の値
 interface Fixed {
   workNo: WorkNo;
-  commit: string;
+  commits: Commits;
 }
-const PLACEHOLDER: Fixed = { workNo: 'NRK-0000011' as WorkNo, commit: '1'.repeat(40) };
+const PLACEHOLDER: Fixed = {
+  workNo: 'NRK-0000011' as WorkNo,
+  commits: {
+    designTarget: '1'.repeat(40),
+    designDelivery: '2'.repeat(40),
+    buildTarget: '3'.repeat(40),
+    buildDelivery: '4'.repeat(40),
+  },
+};
 const REPORT_BASE = {
   summary: 's',
   verification_done: ['v'],
@@ -546,8 +578,60 @@ describe('Issue 17 AC-A5(a)：見せる項目と列挙値は、その相手に�
       }
       assert.ok(shownCount > 0);
     });
+
+    it(`AC-A5(a)：${view}・${role}：見せる形に出る列挙値（入れ子を含む）は、すべて検証の型の同じ名前の項目の列挙値に含まれる`, () => {
+      for (const name of Object.keys(toolRoles) as ToolName[]) {
+        const shown = shownTool(name, view, role);
+        if (shown === undefined) continue;
+        const shownEnums = enumsByName(z.toJSONSchema(z.object(shown.shape), MCP_JSON_SCHEMA_OPTIONS));
+        const allowed = new Map<string, Set<unknown>>();
+        for (const branch of validators(name, role)) {
+          for (const [prop, values] of enumsByName(z.toJSONSchema(branch, MCP_JSON_SCHEMA_OPTIONS))) {
+            const set = allowed.get(prop) ?? new Set<unknown>();
+            for (const v of values) set.add(v);
+            allowed.set(prop, set);
+          }
+        }
+        for (const [prop, values] of shownEnums) {
+          const ok = allowed.get(prop);
+          assert.ok(ok !== undefined, `${name} の列挙の項目 ${prop} が検証の型にある`);
+          for (const v of values) assert.ok(ok.has(v), `${name}.${prop} の値 ${String(v)} が検証の型の列挙に含まれる`);
+        }
+      }
+    });
   }
 });
+
+// JSON Schema の中の、項目名ごとの列挙値（enum と const）を、入れ子の中も含めて集める
+function enumsByName(schema: unknown): Map<string, Set<unknown>> {
+  const out = new Map<string, Set<unknown>>();
+  const add = (name: string, values: unknown[]) => {
+    const set = out.get(name) ?? new Set<unknown>();
+    for (const v of values) set.add(v);
+    out.set(name, set);
+  };
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const n of node) walk(n);
+      return;
+    }
+    if (typeof node !== 'object' || node === null) return;
+    const obj = node as Record<string, unknown>;
+    const props = obj.properties;
+    if (typeof props === 'object' && props !== null) {
+      for (const [name, sub] of Object.entries(props as Record<string, unknown>)) {
+        if (typeof sub === 'object' && sub !== null) {
+          const o = sub as Record<string, unknown>;
+          if (Array.isArray(o.enum)) add(name, o.enum);
+          if ('const' in o) add(name, [o.const]);
+        }
+      }
+    }
+    for (const v of Object.values(obj)) walk(v);
+  };
+  walk(schema);
+  return out;
+}
 
 interface Rep {
   tool: ToolName;
@@ -567,7 +651,7 @@ function postMessageReps(f: Fixed): Rep[] {
   const add = (role: Role, kind: string, views: ToolView[]) => {
     const base: Json = { idempotency_key: KEY, kind, summary: 's' };
     const withWorkNo: Json = role === 'orchestrator' ? { ...base, work_no: f.workNo } : base;
-    const optional: Json = { to: ['orchestrator'], refs: [{ path: 'a.md', commit: f.commit }] };
+    const optional: Json = { to: ['orchestrator'], refs: [{ path: 'a.md', commit: f.commits.designDelivery }] };
     if (kind === 'answer') optional.reply_to_post_id = 3;
     reps.push({
       tool: 'post_message',
@@ -588,7 +672,7 @@ function postMessageReps(f: Fixed): Rep[] {
 
 const WORK_ASSIGNEES: Phase3[] = ['design', 'build', 'accept'];
 function makeReps(f: Fixed): Rep[] {
-  const REPORT = { ...REPORT_BASE, refs: [{ path: 'a.md', commit: f.commit }] };
+  const REPORT = { ...REPORT_BASE, refs: [{ path: 'a.md', commit: f.commits.designDelivery }] };
   return [
     ...WORK_ASSIGNEES.map<Rep>((role) => ({
       tool: 'register',
@@ -611,10 +695,15 @@ function makeReps(f: Fixed): Rep[] {
       role: 'design',
       views: ['assignee_work'],
       label: 'submit_deliverable(design)',
-      minimal: { idempotency_key: KEY, target_commit: f.commit, report: REPORT, design: { doc_path: 'docs/a.md' } },
+      minimal: {
+        idempotency_key: KEY,
+        target_commit: f.commits.designTarget,
+        report: REPORT,
+        design: { doc_path: 'docs/a.md' },
+      },
       full: {
         idempotency_key: KEY,
-        target_commit: f.commit,
+        target_commit: f.commits.designTarget,
         report: REPORT,
         design: { doc_path: 'docs/a.md', questions_path: 'docs/q.md' },
       },
@@ -624,16 +713,16 @@ function makeReps(f: Fixed): Rep[] {
       role: 'build',
       views: ['assignee_work'],
       label: 'submit_deliverable(build)',
-      minimal: { idempotency_key: KEY, target_commit: f.commit, report: REPORT },
-      full: { idempotency_key: KEY, target_commit: f.commit, report: REPORT },
+      minimal: { idempotency_key: KEY, target_commit: f.commits.buildTarget, report: REPORT },
+      full: { idempotency_key: KEY, target_commit: f.commits.buildTarget, report: REPORT },
     },
     {
       tool: 'submit_verdict',
       role: 'accept',
       views: ['assignee_work'],
       label: 'submit_verdict(pass)',
-      minimal: { idempotency_key: KEY, verdict: 'pass', target_commit: f.commit, summary: 's' },
-      full: { idempotency_key: KEY, verdict: 'pass', target_commit: f.commit, summary: 's' },
+      minimal: { idempotency_key: KEY, verdict: 'pass', target_commit: f.commits.buildDelivery, summary: 's' },
+      full: { idempotency_key: KEY, verdict: 'pass', target_commit: f.commits.buildDelivery, summary: 's' },
     },
     {
       tool: 'submit_verdict',
@@ -735,7 +824,7 @@ function makeReps(f: Fixed): Rep[] {
       minimal: {
         idempotency_key: KEY,
         work_no: f.workNo,
-        design_commit: f.commit,
+        design_commit: f.commits.designDelivery,
         design_doc_path: 'docs/a.md',
         key_points: 'k',
         open_questions: [],
@@ -744,7 +833,7 @@ function makeReps(f: Fixed): Rep[] {
       full: {
         idempotency_key: KEY,
         work_no: f.workNo,
-        design_commit: f.commit,
+        design_commit: f.commits.designDelivery,
         design_doc_path: 'docs/a.md',
         key_points: 'k',
         open_questions: [
@@ -765,8 +854,8 @@ function makeReps(f: Fixed): Rep[] {
       role: 'orchestrator',
       views: ['orchestrator'],
       label: 'declare_mergeable',
-      minimal: { idempotency_key: KEY, work_no: f.workNo, target_commit: f.commit },
-      full: { idempotency_key: KEY, work_no: f.workNo, target_commit: f.commit },
+      minimal: { idempotency_key: KEY, work_no: f.workNo, target_commit: f.commits.buildDelivery },
+      full: { idempotency_key: KEY, work_no: f.workNo, target_commit: f.commits.buildDelivery },
     },
     {
       tool: 'wait_for_event',
@@ -794,7 +883,7 @@ describe('Issue 17 AC-A5(b)：説明文のとおりに作った代表の入力�
     for (const view of rep.views) {
       it(`AC-A5(b)：${rep.label}（${view}）：必須だけ・任意の項目をすべて足したもの`, async () => {
         const flow = await getFlow();
-        const real = makeReps({ workNo: flow.workNo, commit: flow.commit }).find(
+        const real = makeReps({ workNo: flow.workNo, commits: flow.commits }).find(
           (r) => r.label === rep.label && r.tool === rep.tool && r.role === rep.role,
         );
         assert.ok(real !== undefined);
