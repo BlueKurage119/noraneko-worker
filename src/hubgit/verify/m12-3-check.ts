@@ -342,16 +342,24 @@ async function runCleanupOnly(env: CheckEnv): Promise<number> {
       `結果ファイルが${unreadable ? '読めません' : 'ありません'}。控えとの照合ができないので、起動係の設定を戻す行は示しません`,
     );
   }
-  // J-07a だけは、台帳があれば計算する（覆いを確かめきれないので、誤りが無ければ未検証）
-  const j07a = judgeJ07a(env, state, false);
-  if (existsSync(FILES.ledger)) {
-    showJ07(io, j07a);
-    if (state !== null && j07a !== null) {
-      state.items['J-07'] = j07Item(j07a);
-      writeState(FILES.state, state);
+  // J-07a だけは、台帳があれば計算する（覆いを確かめきれないので、誤りが無ければ未検証）。
+  // ただし、結果ファイルに J-07 が合格又は不合格で記録されているときは、その記録と firstCall を上書きしない（#33 の取決め）。
+  // その場合は、記録済みの値を表示し、控えだけを写す
+  const recorded = state?.items['J-07'];
+  if (recorded !== undefined && (recorded.status === '合格' || recorded.status === '不合格')) {
+    io.out(`J-07\t${recorded.status}\t${recorded.summary}（記録済み。上書きしません）`);
+    keepEvidence(env, state, null);
+  } else {
+    const j07a = judgeJ07a(env, state, false);
+    if (existsSync(FILES.ledger)) {
+      showJ07(io, j07a);
+      if (state !== null && j07a !== null) {
+        state.items['J-07'] = j07Item(j07a);
+        writeState(FILES.state, state);
+      }
     }
+    keepEvidence(env, state, j07a);
   }
-  keepEvidence(env, state, j07a);
   io.out(`== ${stageLabel('3-3')}`);
   showCleanup(layout, state, io);
   return 1;
