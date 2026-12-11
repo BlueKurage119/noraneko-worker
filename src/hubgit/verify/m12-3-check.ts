@@ -3,6 +3,8 @@ import { fileURLToPath } from 'node:url';
 import {
   backupRestorable,
   backupRestoreLine,
+  CLEANUP_ONLY_SUMMARY,
+  cleanupOnlyHint,
   consoleIo,
   formatOutput,
   type ItemRecord,
@@ -11,7 +13,7 @@ import {
   type M12State,
   m12Layout,
   openLedgerReadOnly,
-  parseM12Args,
+  parseCheckArgs,
   queryAll,
   queryOne,
   readState,
@@ -205,10 +207,52 @@ export interface CheckEnv {
   io: M12Io;
 }
 
+const J_IDS = ['J-01', 'J-02', 'J-03', 'J-04', 'J-05', 'J-06'] as const;
+
+// 片付けだけの入口（--cleanup-only。Issue 33 の F）。結果ファイルの段の状態を見ず、判定もしない。
+// J の各項目は「未実行」とし、結果ファイルがあれば、記録のない項目だけを「未実行」で記録する（合格・不合格は上書きしない）。
+// 終了コードは常に1（判定していないので、合格にしない）
+async function runCleanupOnly(env: CheckEnv): Promise<number> {
+  const { layout, io } = env;
+  const { FILES } = layout;
+  io.out('のらねこ建設 M1-2 の確認　3本目：片付けだけ（判定しません）');
+  let state: M12State | null = null;
+  try {
+    state = readState(FILES.state);
+  } catch {
+    state = null;
+  }
+  io.out(`== ${stageLabel('3-1')}（判定しません）`);
+  for (const id of J_IDS) io.out(`${id}\t未実行\t${CLEANUP_ONLY_SUMMARY}`);
+  if (state !== null) {
+    for (const id of J_IDS) {
+      if (state.items[id] === undefined) state.items[id] = { status: '未実行', summary: CLEANUP_ONLY_SUMMARY };
+    }
+    writeState(FILES.state, state);
+  } else {
+    io.out('結果ファイルがありません。控えとの照合ができないので、起動係の設定を戻す行は示しません');
+  }
+  io.out(`== ${stageLabel('3-3')}`);
+  showCleanup(layout, state, io);
+  return 1;
+}
+
+function showCleanup(layout: M12Layout, state: M12State | null, io: M12Io): void {
+  const restorable = state !== null && backupRestorable(layout, state);
+  if (!restorable) {
+    io.out(
+      '試験の後に設定が変わっています（又は控えを確かめられません）。起動係の設定を戻す行は示しません。監督が確かめて戻す',
+    );
+  }
+  io.out('片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で1行ずつ流してください）：');
+  showSudoBlock(io, cleanupItems(layout, restorable));
+}
+
 export async function runCheck(env: CheckEnv): Promise<number> {
   const { layout, io } = env;
   const { FILES } = layout;
-  parseM12Args(env.argv);
+  const { cleanupOnly } = parseCheckArgs(env.argv);
+  if (cleanupOnly) return runCleanupOnly(env);
   const state: M12State | null = readState(FILES.state);
   io.out('のらねこ建設 M1-2 の確認　3本目：確認と片付け');
   if (state === null || state.stages['2-9']?.status !== '完了' || state.workNo === null) {
@@ -220,6 +264,7 @@ export async function runCheck(env: CheckEnv): Promise<number> {
       ),
       io,
     );
+    io.err(cleanupOnlyHint('src/hubgit/verify/m12-3-check.ts'));
     return 1;
   }
   if (!existsSync(FILES.ledger)) {
@@ -263,14 +308,7 @@ export async function runCheck(env: CheckEnv): Promise<number> {
   writeState(FILES.state, state);
 
   io.out(`== ${stageLabel('3-3')}`);
-  const restorable = backupRestorable(layout, state);
-  if (!restorable) {
-    io.out(
-      '試験の後に設定が変わっています（又は控えを確かめられません）。起動係の設定を戻す行は示しません。監督が確かめて戻す',
-    );
-  }
-  io.out('片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で1行ずつ流してください）：');
-  showSudoBlock(io, cleanupItems(layout, restorable));
+  showCleanup(layout, state, io);
   return tally(ordered).fail > 0 ? 1 : 0;
 }
 

@@ -422,6 +422,28 @@ export function parseM12Args(argv: readonly string[]): { reset: boolean } {
   return { reset };
 }
 
+// 3本目（確認と片付け）の引数。--cleanup-only だけを付けられる（判定をせず、片付けの行だけを出す）
+export function parseCheckArgs(argv: readonly string[]): { cleanupOnly: boolean } {
+  let cleanupOnly = false;
+  for (const a of argv) {
+    if (a === '--cleanup-only') {
+      cleanupOnly = true;
+    } else {
+      // 入力値は出力に残さない
+      throw new Error('引数は取りません（--cleanup-only だけを付けられます）');
+    }
+  }
+  return { cleanupOnly };
+}
+
+// 片付けだけの入口で流したときの、J の各項目の要約
+export const CLEANUP_ONLY_SUMMARY = '片付けだけの入口で流した。判定していない';
+
+// 片付けだけの入口の案内（2本目が最後まで進んでいないときの止まりに添える1行）
+export function cleanupOnlyHint(scriptPath: string): string {
+  return `片付けだけなら、--cleanup-only を付けて3本目を流す（node ${scriptPath} --cleanup-only）`;
+}
+
 // 1本目（準備）の引数：--reset、--roster <値>、--vendor <段階>=<提供元>（繰り返してよい）。
 // --roster=<値> の形も受ける。値の内容の検査は parseRosterSpec が行う
 export function parsePrepareArgs(argv: readonly string[]): {
