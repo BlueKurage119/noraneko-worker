@@ -509,6 +509,8 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
       workerRuntime,
       rng,
       startPeriodicMergeCheck: false,
+      redactStrings: [orchestratorToken, passphrase],
+      log: (line) => console.error(line),
     });
 
     let stopUi: (() => Promise<void>) | null = null;
