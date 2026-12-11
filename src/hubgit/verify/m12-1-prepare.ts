@@ -3,59 +3,96 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  askEnter,
+  backupTakeLine,
   buildOrchestratorInstructions,
+  checkHubStopped,
+  confirmBackupAfterSudo,
+  consoleIo,
   decideStart,
-  emit,
   formatOutput,
+  HUB_RUNNING_NEXT,
+  HUB_RUNNING_NOTE,
   type ItemRecord,
-  M12,
-  M12_FILES,
-  M12_RESET_FILES,
+  type M12Io,
+  type M12Layout,
   type M12State,
+  m12Layout,
+  m12ModelTable,
+  oldBackupRestoreLine,
   parseM12Args,
+  planConfigBackup,
   readState,
   recordStage,
   reportStop,
   runCommand,
   StopError,
+  showSudoBlock,
   stageLabel,
   tally,
   tallyLine,
+  WORK_AREA_NOTE,
+  workAreaEraseLine,
+  workAreaViewLine,
   writeState,
+  writeTestPassphrase,
 } from './m12-common.ts';
 
-// 1本目：準備（設計書 3.5.1 の段1-1〜1-4）。sudo は実行しない。sudo の行は、表示だけして、監督が別の端末で流す。
+// 1本目：準備（設計書 3.5.1 の段1-1〜1-5）。sudo は実行しない。sudo の行は、表示だけして、監督が別の端末で流す。
 
-// 監督が別の端末で1行ずつ流す、sudo の要る行（実行するのは監督。このスクリプトは実行しない）
-export function sudoLines(): string[] {
+// ハブの領域を 0700 にする行（ハブは、既にある領域が 0700 でないと起動で止まる）
+export function hubHomeChmodLine(layout: M12Layout): string {
+  return `sudo chmod 0700 ${layout.M12.hubHome}`;
+}
+
+// 監督が別の端末で1行ずつ流す、sudo の要る行（実行するのは監督。このスクリプトは実行しない）。
+// 控えを取る行は、控えを取り直さないとき（withBackup が false）は出さない
+export function sudoLines(layout: M12Layout, withBackup = true): string[] {
+  const { M12, FILES } = layout;
   const editConfig =
     'const fs=require("node:fs");const [f,model,node,mirror,repo]=process.argv.slice(1);const c=JSON.parse(fs.readFileSync(f,"utf8"));const add=(a,v)=>{if(!a.includes(v))a.push(v);};add(c.write_file.launch_dir,"brief.json");add(c.clis.copilot.models,model);add(c.check_executables,node);delete c.repositories;if(!Array.isArray(c.mirrors))c.mirrors=[];if(!c.mirrors.some((m)=>m.mirror_path===mirror&&m.source_repo_path===repo))c.mirrors.push({mirror_path:mirror,source_repo_path:repo});fs.writeFileSync(f,JSON.stringify(c,null,2)+"\\n");';
   return [
     `sudo mkdir -p ${M12.testRepo} ${M12.hubHome} ${M12.mirrorsDir}`,
     `sudo chown "$(id -un):staff" ${M12.testRepo} ${M12.hubHome} ${M12.mirrorsDir}`,
     `sudo chmod 0755 ${M12.mirrorsDir}`,
-    `sudo cp -p ${M12.launcherConfig} ${M12.launcherConfig}.bak-m12`,
+    hubHomeChmodLine(layout),
+    ...(withBackup ? [backupTakeLine(layout)] : []),
     `sudo "$(command -v node)" -e '${editConfig}' ${M12.launcherConfig} ${M12.copilotModel} "$(node -e 'process.stdout.write(require("node:fs").realpathSync(process.execPath))')" ${M12.testMirror} ${M12.testRepo}`,
-    `sudo -H -u ${M12.workerUser} /bin/zsh -lc 'printf "%s" "$HOME"' > ${M12_FILES.workerHome}`,
+    `sudo -H -u ${M12.workerUser} /bin/zsh -lc 'printf "%s" "$HOME"' > ${FILES.workerHome}`,
   ];
 }
 
+export interface PrepareEnv {
+  layout: M12Layout;
+  argv: readonly string[];
+  io: M12Io;
+  // 段1-3 の合言葉の日付（試験が固定する）
+  now?: () => Date;
+  // --reset の前の、台帳の -wal の確かめの待ち（ミリ秒）
+  walWaitMs?: number;
+  // 段1-4 の npm run check（試験が代役を渡す）
+  runNpmCheck?: () => { code: number; out: string };
+  // 段1-3 で写す AGENTS.md の場所（既定は、いまのフォルダーの AGENTS.md）
+  agentsPath?: string;
+}
+
 interface Ctx {
+  env: PrepareEnv;
+  layout: M12Layout;
+  io: M12Io;
   state: M12State;
   items: Record<string, ItemRecord>;
 }
 
 function saveState(ctx: Ctx): void {
   // ハブの領域が（監督の sudo の後に）できるまでは、結果ファイルを書けない
-  if (existsSync(M12.hubHome)) {
-    writeState(M12_FILES.state, ctx.state);
+  if (existsSync(ctx.layout.M12.hubHome)) {
+    writeState(ctx.layout.FILES.state, ctx.state);
   }
 }
 
 function markStage(ctx: Ctx, id: string, status: '完了' | '止まった', note?: string): void {
-  if (existsSync(M12.hubHome)) {
-    recordStage(M12_FILES.state, ctx.state, id, status, note);
+  if (existsSync(ctx.layout.M12.hubHome)) {
+    recordStage(ctx.layout.FILES.state, ctx.state, id, status, note);
   } else {
     ctx.state.stages[id] = { status, at: new Date().toISOString(), ...(note !== undefined ? { note } : {}) };
   }
@@ -64,12 +101,14 @@ function markStage(ctx: Ctx, id: string, status: '完了' | '止まった', note
 function setItem(ctx: Ctx, id: string, status: ItemRecord['status'], summary: string): void {
   ctx.items[id] = { status, summary };
   ctx.state.items[id] = { status, summary };
-  emit(`${id}\t${status}\t${summary}`);
+  ctx.io.out(`${id}\t${status}\t${summary}`);
 }
 
 // 段1-1 前提の点検
 function stage11(ctx: Ctx): void {
-  emit(`== ${stageLabel('1-1')}`);
+  const { io, layout } = ctx;
+  const { M12 } = layout;
+  io.out(`== ${stageLabel('1-1')}`);
   const major = Number(process.versions.node.split('.')[0]);
   if (!(major >= 24)) {
     throw new StopError('1-1', `Node.js の版が24未満です（${process.versions.node}）`, 'Node.js 24 以上で流し直す');
@@ -78,7 +117,7 @@ function stage11(ctx: Ctx): void {
   if (git.code !== 0) {
     throw new StopError('1-1', 'git を実行できません', 'git を使える状態にして流し直す');
   }
-  emit(`Node.js ${process.versions.node}／${git.out.trim()}`);
+  io.out(`Node.js ${process.versions.node}／${git.out.trim()}`);
   if (!existsSync(M12.launcherWrapper)) {
     throw new StopError(
       '1-1',
@@ -101,7 +140,7 @@ function stage11(ctx: Ctx): void {
     if (typeof exe !== 'string' || exe.length === 0) {
       throw new StopError('1-1', `起動係の設定に ${cli} の実行ファイルがありません`, '起動係の設定を直す');
     }
-    emit(`${cli}：起動係の設定にあります`);
+    io.out(`${cli}：起動係の設定にあります`);
   }
   for (const d of ['', 'clones', 'launches', 'checks', 'mirrors']) {
     const p = path.join(M12.workRoot, d);
@@ -112,21 +151,48 @@ function stage11(ctx: Ctx): void {
         'docs/setup/launcher-setup.md 4.2 節で作業の根を用意する',
       );
     }
-    emit(`作業の根/${d}：権限 ${(statSync(p).mode & 0o777).toString(8)}`);
+    io.out(`作業の根/${d}：権限 ${(statSync(p).mode & 0o777).toString(8)}`);
   }
   setItem(ctx, 'S-01', '合格', '前提（Node.js・git・起動係・作業の根）を点検した');
 }
 
 // 段1-2 sudo の行の表示と、監督の実行の確かめ
 async function stage12(ctx: Ctx): Promise<void> {
-  emit(`== ${stageLabel('1-2')}`);
-  emit(
+  const { io, layout } = ctx;
+  const { M12, FILES } = layout;
+  io.out(`== ${stageLabel('1-2')}`);
+
+  // 控えの確かめ（読むだけ）。旧控えがあれば、sudo の行は旧控えを戻す1行だけを示して止まる
+  const plan = planConfigBackup(layout, ctx.state);
+  const backupHelp = '起動係の設定と控えを監督が確かめ、控えを戻すか消してから流し直す';
+  if (plan.action === 'old-backup') {
+    io.out('前の確認スクリプトが取った控え（旧控え）が残っています。次の1行で設定へ戻してください。');
+    showSudoBlock(io, [oldBackupRestoreLine(layout)]);
+    throw new StopError('1-2', '旧控えが残っています', '上の1行を流してから、1本目を流し直す');
+  }
+  if (plan.action === 'stop') {
+    throw new StopError('1-2', plan.reason, backupHelp);
+  }
+  if (plan.action === 'take') {
+    ctx.state.config_before_sha256 = plan.before;
+    ctx.state.config_after_sha256 = null;
+  } else {
+    io.out('控えは前の試行のものです。取り直しません');
+  }
+
+  io.out(
     '次の行を、別の端末で1行ずつ流してください（sudo の行は、このスクリプトは実行しません）。zsh と bash の両方で通ります。',
   );
-  for (const line of sudoLines()) {
-    emit(`  ${line}`);
+  showSudoBlock(io, sudoLines(layout, plan.action === 'take'));
+  await io.askEnter('別の端末で、上の行を上から順に1行ずつ実行する');
+  // 控えの照合と、書換え後の値の記録は、場所・持ち主・権限の点検より先に行う（点検で止まっても、値が残るように）
+  const confirmed = confirmBackupAfterSudo(layout, ctx.state);
+  if (!confirmed.ok) {
+    throw new StopError('1-2', confirmed.reason, backupHelp);
   }
-  await askEnter('別の端末で、上の行を上から順に1行ずつ実行する');
+  ctx.state.config_after_sha256 = confirmed.after;
+  // 結果ファイルは、ハブの領域ができていれば書く（なければ、後の点検で止まる）
+  saveState(ctx);
   const uid = process.getuid?.();
   for (const d of [M12.testRepo, M12.hubHome, M12.mirrorsDir]) {
     if (!existsSync(d)) {
@@ -139,6 +205,14 @@ async function stage12(ctx: Ctx): Promise<void> {
         '上の chown の行を流してから、もう一度1本目を流す',
       );
     }
+  }
+  const hubMode = statSync(M12.hubHome).mode & 0o777;
+  if (hubMode !== 0o700) {
+    throw new StopError(
+      '1-2',
+      `${M12.hubHome} の権限が 0700 ではありません（${hubMode.toString(8)}）`,
+      `次の行を流してから、もう一度1本目を流す：${hubHomeChmodLine(layout)}`,
+    );
   }
   let cfg: {
     write_file?: { launch_dir?: string[] };
@@ -158,13 +232,13 @@ async function stage12(ctx: Ctx): Promise<void> {
     throw new StopError(
       '1-2',
       `起動係の設定が足りません（写し=${String(mirrorOk)}、brief.json=${String(briefOk)}、モデル=${String(modelOk)}）`,
-      '上の起動係の設定を直す行（5本目）を流し直す',
+      '上の起動係の設定を直す行を流し直す',
     );
   }
-  if (!existsSync(M12_FILES.workerHome)) {
+  if (!existsSync(FILES.workerHome)) {
     throw new StopError('1-2', '受注者のホームの控えがありません', '上の最後の行（受注者のホームを控える行）を流す');
   }
-  const workerHome = readFileSync(M12_FILES.workerHome, 'utf8').trim();
+  const workerHome = readFileSync(FILES.workerHome, 'utf8').trim();
   if (!path.isAbsolute(workerHome) || workerHome === os.homedir()) {
     throw new StopError(
       '1-2',
@@ -172,7 +246,7 @@ async function stage12(ctx: Ctx): Promise<void> {
       '上の最後の行を流し直す',
     );
   }
-  setItem(ctx, 'S-02', '合格', 'sudo の行の結果（場所の持ち主・起動係の設定・受注者のホーム）を点検した');
+  setItem(ctx, 'S-02', '合格', 'sudo の行の結果（場所の持ち主・権限・起動係の設定と控え・受注者のホーム）を点検した');
 }
 
 function nodeReal(): string {
@@ -190,7 +264,9 @@ function whichGit(): string {
 
 // 段1-3 試験用のリポジトリ・ハブの領域と設定の作成
 function stage13(ctx: Ctx): void {
-  emit(`== ${stageLabel('1-3')}`);
+  const { io, layout } = ctx;
+  const { M12, FILES } = layout;
+  io.out(`== ${stageLabel('1-3')}`);
   const supervisor = os.userInfo().username;
   if (existsSync(path.join(M12.testRepo, '.git'))) {
     throw new StopError('1-3', '試験用のリポジトリが既にあります', '--reset を付けて、1本目を流し直す');
@@ -205,7 +281,7 @@ function stage13(ctx: Ctx): void {
     if (r.code !== 0)
       throw new StopError('1-3', `git ${a[0]} に失敗しました`, '試験用のリポジトリの場所の権限を点検する');
   }
-  const agents = path.resolve('AGENTS.md');
+  const agents = ctx.env.agentsPath ?? path.resolve('AGENTS.md');
   if (!existsSync(agents)) {
     throw new StopError('1-3', 'リポジトリの根に AGENTS.md がありません', 'リポジトリの根で流す');
   }
@@ -220,7 +296,7 @@ function stage13(ctx: Ctx): void {
   }
   runCommand('chmod', ['-R', 'go-rwx', M12.testRepo]);
 
-  const workerHome = readFileSync(M12_FILES.workerHome, 'utf8').trim();
+  const workerHome = readFileSync(FILES.workerHome, 'utf8').trim();
   const node = nodeReal();
   const git = whichGit();
   const config = {
@@ -230,11 +306,7 @@ function stage13(ctx: Ctx): void {
     worker_user: M12.workerUser,
     launch_timeout_ms: M12.launchTimeoutMs,
     return_limit: 3,
-    model_table: [
-      { cli: 'codex', model: 'default', model_vendor: 'openai' },
-      { cli: 'agy', model: 'default', model_vendor: 'google' },
-      { cli: 'copilot', model: M12.copilotModel, model_vendor: 'anthropic' },
-    ],
+    model_table: m12ModelTable(),
     projects: [
       {
         name: M12.projectName,
@@ -263,8 +335,8 @@ function stage13(ctx: Ctx): void {
       agy_skip_permissions: true,
     },
   };
-  writeFileSync(M12_FILES.config, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
-  chmodSync(M12_FILES.config, 0o600);
+  writeFileSync(FILES.config, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(FILES.config, 0o600);
   const mcp = {
     mcpServers: {
       hub: {
@@ -275,24 +347,27 @@ function stage13(ctx: Ctx): void {
       },
     },
   };
-  writeFileSync(M12_FILES.orchestratorMcp, `${JSON.stringify(mcp)}\n`, { mode: 0o600 });
-  chmodSync(M12_FILES.orchestratorMcp, 0o600);
-  writeFileSync(M12_FILES.instructions, buildOrchestratorInstructions(), { mode: 0o600 });
+  writeFileSync(FILES.orchestratorMcp, `${JSON.stringify(mcp)}\n`, { mode: 0o600 });
+  chmodSync(FILES.orchestratorMcp, 0o600);
+  writeFileSync(FILES.instructions, buildOrchestratorInstructions(M12), { mode: 0o600 });
+  // 試験用の合言葉（試験のためにわざと弱くした固定の値。ハブが起動のときに読む。設計書 2.5）
+  writeTestPassphrase(layout, ctx.env.now?.() ?? new Date());
   setItem(
     ctx,
     'S-03',
     '合格',
-    '試験用のリポジトリ・ハブの設定・統括の接続設定・指示文を作った（認証の中身は書き出していない）',
+    '試験用のリポジトリ・ハブの設定・統括の接続設定・指示文・試験用の合言葉を作った（認証の中身は書き出していない）',
   );
 }
 
 // 段1-4 単体の確かめ
 function stage14(ctx: Ctx): void {
-  emit(`== ${stageLabel('1-4')}`);
-  const r = runCommand('npm', ['run', 'check']);
+  const { io } = ctx;
+  io.out(`== ${stageLabel('1-4')}`);
+  const r = (ctx.env.runNpmCheck ?? (() => runCommand('npm', ['run', 'check'])))();
   ctx.state.prepareExitCode = r.code;
   const tail = r.out.trim().split('\n').slice(-6).join('\n');
-  emit(tail);
+  io.out(tail);
   if (r.code !== 0) {
     setItem(ctx, 'S-04', '不合格', `npm run check の終了コード ${r.code}`);
     throw new StopError(
@@ -304,9 +379,32 @@ function stage14(ctx: Ctx): void {
   setItem(ctx, 'S-04', '合格', 'npm run check の終了コード 0');
 }
 
+// 段1-5 共有の作業領域の点検（設計書 2.1.3）。残りは、スクリプトは読めない（受注者だけが読める）ので、監督が見て答える
+async function stage15(ctx: Ctx): Promise<void> {
+  const { io, layout } = ctx;
+  io.out(`== ${stageLabel('1-5')}`);
+  io.out('共有の作業領域に、前の試行や普段のハブの残りがないかを確かめます。次の1行を、別の端末で流してください。');
+  showSudoBlock(io, [workAreaViewLine(layout)]);
+  await io.askEnter('別の端末で上の1行を流す');
+  const remains = await io.askYesNo('上の行で、名前が1つでも表示されましたか');
+  if (!remains) {
+    setItem(ctx, 'S-05', '合格', '共有の作業領域に残りがない（監督の申告）');
+    return;
+  }
+  io.out('残りがあります。中身を確かめてから、次の行で全部を消してください。');
+  showSudoBlock(io, [WORK_AREA_NOTE, workAreaEraseLine(layout)]);
+  setItem(ctx, 'S-05', '不合格', '共有の作業領域に残りがある（監督の申告）');
+  throw new StopError(
+    '1-5',
+    '共有の作業領域に残りがあります',
+    '中身を確かめ、全部を消す行を流してから、1本目を --reset を付けてもう一度流す（node src/hubgit/verify/m12-1-prepare.ts --reset）',
+  );
+}
+
 // --reset：このスクリプトが作った、試験用の領域の中の、sudo の要らないものを消す
-function resetArtifacts(): void {
-  for (const f of M12_RESET_FILES) {
+function resetArtifacts(layout: M12Layout, io: M12Io): void {
+  const { M12 } = layout;
+  for (const f of layout.resetFiles) {
     if (existsSync(f)) rmSync(f, { force: true });
   }
   if (existsSync(path.join(M12.testRepo, '.git'))) {
@@ -319,24 +417,42 @@ function resetArtifacts(): void {
   if (existsSync(M12.testMirror)) {
     rmSync(M12.testMirror, { recursive: true, force: true });
   }
-  emit(
+  io.out(
     '試験用の領域の中の、このスクリプトが作ったものを消しました（sudo の要るもの――受注者のクローンなど――は、3本目の片付けの行で示します）。',
   );
 }
 
-async function main(): Promise<number> {
-  const { reset } = parseM12Args(process.argv.slice(2));
-  if (reset) {
-    resetArtifacts();
+export async function runPrepare(env: PrepareEnv): Promise<number> {
+  const { layout, io } = env;
+  const { reset } = parseM12Args(env.argv);
+  let existing: M12State | null = null;
+  try {
+    existing = readState(layout.FILES.state);
+  } catch (err) {
+    // 版が合わない結果ファイルは、--reset のときだけ捨てる
+    if (!reset) throw err;
   }
-  const decision = decideStart(readState(M12_FILES.state), { reset });
+  if (reset) {
+    // ハブが動いているかもしれないときは、何も消さずに止まる（設計書 2.1.6）
+    const stopped = await checkHubStopped(layout, env.walWaitMs !== undefined ? { walWaitMs: env.walWaitMs } : {});
+    if (!stopped.ok) {
+      io.err(`止まった段：--reset の前のハブの停止の確かめ（${HUB_RUNNING_NOTE}${stopped.reason}）`);
+      io.err(`次にすること：${HUB_RUNNING_NEXT}`);
+      return 1;
+    }
+    resetArtifacts(layout, io);
+  }
+  const now = env.now?.();
+  const decision = decideStart(existing, { reset, ...(now !== undefined ? { now } : {}) });
   if (decision.action === 'stop') {
-    for (const l of decision.lines) emit(l);
+    for (const l of decision.lines) io.out(l);
     return decision.exitCode;
   }
-  const ctx: Ctx = { state: decision.state, items: {} };
-  emit('のらねこ建設 M1-2 の確認　1本目：準備');
-  emit(
+  const ctx: Ctx = { env, layout, io, state: decision.state, items: {} };
+  // 控えとの照合の値を、初めからにした結果ファイルへ、すぐ書き戻す
+  if (reset) saveState(ctx);
+  io.out('のらねこ建設 M1-2 の確認　1本目：準備');
+  io.out(
     `流す順：node src/hubgit/verify/m12-1-prepare.ts、node src/hubgit/verify/m12-2-run.ts、node src/hubgit/verify/m12-3-check.ts`,
   );
   try {
@@ -349,24 +465,26 @@ async function main(): Promise<number> {
     markStage(ctx, '1-3', '完了');
     stage14(ctx);
     markStage(ctx, '1-4', '完了');
+    await stage15(ctx);
+    markStage(ctx, '1-5', '完了');
   } catch (err) {
     if (err instanceof StopError) {
       markStage(ctx, err.stage, '止まった', err.message);
-      reportStop(err);
-      emit(tallyLine(ctx.items));
+      reportStop(err, io);
+      io.out(tallyLine(ctx.items));
       return 1;
     }
     throw err;
   }
-  emit(tallyLine(ctx.items));
-  emit('次にすること：node src/hubgit/verify/m12-2-run.ts を流す');
+  io.out(tallyLine(ctx.items));
+  io.out('次にすること：node src/hubgit/verify/m12-2-run.ts を流す');
   return tally(ctx.items).fail > 0 ? 1 : 0;
 }
 
 const isEntrypoint = process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1];
 if (isEntrypoint) {
   try {
-    process.exitCode = await main();
+    process.exitCode = await runPrepare({ layout: m12Layout(), argv: process.argv.slice(2), io: consoleIo() });
   } catch (err) {
     process.stderr.write(`${formatOutput(err instanceof Error ? err.message : '1本目の実行に失敗しました')}\n`);
     process.exitCode = 2;
