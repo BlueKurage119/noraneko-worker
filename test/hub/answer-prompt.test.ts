@@ -99,6 +99,26 @@ describe('Issue 33 A：2つの文の照合（AC-A5）', () => {
   });
 });
 
+describe('Issue 17：回答の起動の指示文の get_board の注意（AC-A8）', () => {
+  it('AC-A8：ANSWER_TASK_INSTRUCTION と buildAnswerPrompt の両方が、work_no と project を渡さない旨を含む', () => {
+    for (const text of [buildAnswerPrompt(BRIEF), ANSWER_TASK_INSTRUCTION]) {
+      const at = text.indexOf('get_board');
+      assert.ok(at >= 0);
+      const rest = text.slice(at);
+      assert.ok(rest.includes('work_no'), 'work_no を含むこと');
+      assert.ok(rest.includes('project'), 'project を含むこと');
+      assert.ok(rest.includes('渡さないでください'), '渡さない旨を含むこと');
+    }
+  });
+
+  it('AC-A8：作業の起動の引数の文は版0.1 の時点と同じ（Issue 33 の AC-A3 が引き続き通る）', () => {
+    // 期待の全文は、上の Issue 33 AC-A3 の試験が持つ。ここでは get_board の注意が入っていないことだけを確かめる
+    for (const phase of PHASES) {
+      assert.ok(!buildWorkerPrompt(phase, 'work', BRIEF).includes('get_board'));
+    }
+  });
+});
+
 describe('Issue 33 A：起動の連携（AC-A4）', () => {
   it('回答の予約から起動すると、buildArgs に purpose=answer が渡り、依頼票の hub.purpose も answer で、実際の引数が回答の文になる', async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-i33a-'));
