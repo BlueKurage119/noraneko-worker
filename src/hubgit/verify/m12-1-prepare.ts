@@ -24,6 +24,7 @@ import {
   planConfigBackup,
   readState,
   recordStage,
+  removeResetArtifacts,
   reportStop,
   resolvePrepareRoster,
   rosterModelsToAdd,
@@ -413,9 +414,7 @@ async function stage15(ctx: Ctx): Promise<void> {
 // --reset：このスクリプトが作った、試験用の領域の中の、sudo の要らないものを消す
 function resetArtifacts(layout: M12Layout, io: M12Io): void {
   const { M12 } = layout;
-  for (const f of layout.resetFiles) {
-    if (existsSync(f)) rmSync(f, { force: true });
-  }
+  removeResetArtifacts(layout);
   if (existsSync(path.join(M12.testRepo, '.git'))) {
     runCommand('chmod', ['-R', 'u+rwX', M12.testRepo]);
     rmSync(path.join(M12.testRepo, '.git'), { recursive: true, force: true });

@@ -172,4 +172,21 @@ describe('Issue 33 B：出力の保存', () => {
       t.cleanup();
     }
   });
+
+  it('同じ名前の古いファイルが残っていても（台帳を作り直して起動 id が戻った場合）、消して作り直し、古い中身を混ぜない', () => {
+    const t = setup();
+    try {
+      mkdirSync(t.dir, { recursive: true, mode: 0o700 });
+      writeFileSync(path.join(t.dir, '7.log'), 'OLD-CONTENT\n', { mode: 0o644 });
+      const w = new LaunchOutputWriter({ dir: t.dir, launchId: 7, secrets: [], log: t.log });
+      w.write('stdout', b64('new\n'));
+      w.close();
+      const file = path.join(t.dir, '7.log');
+      assert.equal(readFileSync(file, 'utf8'), '[stdout] new\n');
+      assert.equal(statSync(file).mode & 0o777, 0o600);
+      assert.ok(t.logs.every((l) => !l.includes('失敗')));
+    } finally {
+      t.cleanup();
+    }
+  });
 });

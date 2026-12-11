@@ -7,6 +7,7 @@ import type { M12Io } from '../../src/hubgit/verify/m12-common.ts';
 import {
   buildPreamble,
   judgeOutcome,
+  type LiveCli,
   type LiveOutcome,
   outcomeLines,
   parseLiveArgs,
@@ -41,6 +42,21 @@ describe('Issue 33 AC-L1：m33-answer-live の流す前の表示', () => {
     assert.ok(text.includes('/opt') && text.includes('触りません'));
     assert.ok(text.includes('受注者ユーザー'));
     assert.ok(text.includes('認証') && text.includes('読み出しません'));
+  });
+
+  it('選んだ CLI ごとに、外す権限の引数と「監督のユーザーで、確認なしに動く」旨が出る', () => {
+    const tmp = path.join(os.tmpdir(), 'noraneko-m33-perm0001');
+    const expectations: Array<[LiveCli, string[]]> = [
+      ['claude', ['--allowedTools', 'Read', 'Edit', 'Write', 'Bash', 'mcp__hub__get_board', 'mcp__hub__post_message']],
+      ['codex', ['danger-full-access']],
+      ['copilot', ['--allow-all-tools']],
+      ['agy', ['--dangerously-skip-permissions', '付けません']],
+    ];
+    for (const [cli, words] of expectations) {
+      const text = buildPreamble({ cli, tmpDir: tmp }).join('\n');
+      assert.ok(text.includes('監督のユーザーで、確認なしに動きます'), `${cli}：確認なしの旨`);
+      for (const w of words) assert.ok(text.includes(w), `${cli}：${w}`);
+    }
   });
 
   it('Enter の前に CLI を起こさず、一時フォルダーも作らない。Enter の後に初めて動く', async () => {

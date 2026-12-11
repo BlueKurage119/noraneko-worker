@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -98,7 +108,8 @@ function load(which: Which, layout: M12Layout): M12State | null {
   return which === 'm12' ? readState(layout.FILES.state) : readState28(layout.FILES.state);
 }
 async function check(which: Which, layout: M12Layout, argv: string[], io: M12Io): Promise<number> {
-  return which === 'm12' ? await runCheck12({ layout, argv, io }) : await runCheck28({ layout, argv, io });
+  const env = { layout, argv, io, walWaitMs: 100 };
+  return which === 'm12' ? await runCheck12(env) : await runCheck28(env);
 }
 const JIDS = (which: Which) =>
   which === 'm12'
@@ -170,6 +181,39 @@ for (const which of ['m12', 'm28'] as const) {
       assert.equal(load(which, layout)?.items['J-03'], undefined);
     });
 
+    it('結果ファイルが壊れて読めないときは、「ありません」でなく「読めません」と出す', async () => {
+      const { layout } = makeArea(which);
+      writeFileSync(layout.FILES.state, '{ これは壊れている');
+      const fake = makeIo();
+      const code = await check(which, layout, ['--cleanup-only'], fake.io);
+      assert.equal(code, 1);
+      const text = fake.out.join('\n');
+      assert.ok(text.includes('結果ファイルが読めません'));
+      assert.ok(!text.includes('結果ファイルがありません'));
+      assert.ok(!fake.out.some((l) => l.startsWith('sudo mv -f ')));
+    });
+
+    it('ハブが動いているかもしれないとき（台帳の -wal が動いている）は、注意を1行出すが、止めずに片付けの行も出す', async () => {
+      const { layout } = makeArea(which);
+      const wal = `${layout.FILES.ledger}-wal`;
+      writeFileSync(wal, 'x');
+      const timer = setTimeout(() => appendFileSync(wal, 'more'), 30);
+      const fake = makeIo();
+      try {
+        const code = await check(which, layout, ['--cleanup-only'], fake.io);
+        assert.equal(code, 1);
+      } finally {
+        clearTimeout(timer);
+      }
+      assert.ok(fake.out.some((l) => l.startsWith('注意：試験用のハブが動いているかもしれません')));
+      assert.ok(fake.out.some((l) => l.startsWith('sudo rm -rf ')));
+      // 動いていなければ、注意は出ない
+      const quiet = makeArea(which);
+      const fake2 = makeIo();
+      await check(which, quiet.layout, ['--cleanup-only'], fake2.io);
+      assert.ok(!fake2.out.some((l) => l.startsWith('注意：')));
+    });
+
     it('引数は --cleanup-only だけを受け付ける', async () => {
       const { layout } = makeArea(which);
       await assert.rejects(check(which, layout, ['--reset'], makeIo().io), /引数は取りません/);
@@ -190,4 +234,45 @@ describe('Issue 33 F m28：領域の実体の確かめは --cleanup-only でも�
     assert.match(fake.err.join('\n'), /シンボリックリンク/);
     assert.ok(!fake.out.some((l) => l.startsWith('sudo ')));
   });
+});
+
+describe('Issue 33 P1：--reset は launch-output/ も消す', () => {
+  for (const which of ['m12', 'm28'] as const) {
+    it(`${which}：removeResetArtifacts と、1本目・2本目の --reset が launch-output/ を消す`, async () => {
+      const { runPrepare } =
+        which === 'm12'
+          ? await import('../../src/hubgit/verify/m12-1-prepare.ts')
+          : await import('../../src/hubgit/verify/m28-1-prepare.ts');
+      const { runRun } =
+        which === 'm12'
+          ? await import('../../src/hubgit/verify/m12-2-run.ts')
+          : await import('../../src/hubgit/verify/m28-2-run.ts');
+      for (const script of ['prepare', 'run'] as const) {
+        const { layout } = makeArea(which);
+        const dir = path.join(layout.M12.hubHome, 'launch-output');
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        writeFileSync(path.join(dir, '1.log'), 'OLD\n');
+        writeFileSync(layout.FILES.ledger, 'ledger');
+        const fake = makeIo();
+        try {
+          if (script === 'prepare') {
+            await runPrepare({
+              layout,
+              argv: ['--reset'],
+              io: fake.io,
+              now: () => new Date(2026, 11, 11),
+              walWaitMs: 10,
+              runNpmCheck: () => ({ code: 0, out: 'ok' }),
+            });
+          } else {
+            await runRun({ layout, argv: ['--reset'], io: fake.io, walWaitMs: 10 });
+          }
+        } catch {
+          // reset の後の段で Enter を待つ所まで進んで止まってよい
+        }
+        assert.ok(!existsSync(dir), `${script} の --reset が launch-output/ を消していません`);
+        assert.ok(!existsSync(layout.FILES.ledger));
+      }
+    });
+  }
 });

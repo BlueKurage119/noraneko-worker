@@ -4,9 +4,12 @@ import {
   backupRestorable,
   backupRestoreLine,
   CLEANUP_ONLY_SUMMARY,
+  checkHubStopped,
   cleanupOnlyHint,
   consoleIo,
   formatOutput,
+  HUB_RUNNING_NEXT,
+  HUB_RUNNING_NOTE,
   type ItemRecord,
   type M12Io,
   type M12Layout,
@@ -205,6 +208,8 @@ export interface CheckEnv {
   layout: M12Layout;
   argv: readonly string[];
   io: M12Io;
+  // ハブの停止の確かめで、台帳の -wal を見比べるまでの待ち（ミリ秒。試験が短くする）
+  walWaitMs?: number;
 }
 
 const J_IDS = ['J-01', 'J-02', 'J-03', 'J-04', 'J-05', 'J-06'] as const;
@@ -217,10 +222,17 @@ async function runCleanupOnly(env: CheckEnv): Promise<number> {
   const { FILES } = layout;
   io.out('のらねこ建設 M1-2 の確認　3本目：片付けだけ（判定しません）');
   let state: M12State | null = null;
+  let unreadable = false;
   try {
     state = readState(FILES.state);
   } catch {
     state = null;
+    unreadable = true;
+  }
+  // ハブが動いているかもしれないときは、注意を1行出す（止めはしない）
+  const stopped = await checkHubStopped(layout, env.walWaitMs !== undefined ? { walWaitMs: env.walWaitMs } : {});
+  if (!stopped.ok) {
+    io.out(`注意：${HUB_RUNNING_NOTE}${stopped.reason}。片付けの行を流す前に、${HUB_RUNNING_NEXT}`);
   }
   io.out(`== ${stageLabel('3-1')}（判定しません）`);
   for (const id of J_IDS) io.out(`${id}\t未実行\t${CLEANUP_ONLY_SUMMARY}`);
@@ -230,7 +242,9 @@ async function runCleanupOnly(env: CheckEnv): Promise<number> {
     }
     writeState(FILES.state, state);
   } else {
-    io.out('結果ファイルがありません。控えとの照合ができないので、起動係の設定を戻す行は示しません');
+    io.out(
+      `結果ファイルが${unreadable ? '読めません' : 'ありません'}。控えとの照合ができないので、起動係の設定を戻す行は示しません`,
+    );
   }
   io.out(`== ${stageLabel('3-3')}`);
   showCleanup(layout, state, io);

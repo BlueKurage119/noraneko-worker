@@ -103,11 +103,15 @@ export class LaunchOutputWriter {
       mkdirSync(this.opts.dir, { recursive: true, mode: 0o700 });
       // 既にあるフォルダーの権限が緩いときだけ、0700 に締める
       if ((statSync(this.opts.dir).mode & 0o077) !== 0) chmodSync(this.opts.dir, 0o700);
-      this.fd = openSync(
-        this.filePath,
-        constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0),
-        0o600,
-      );
+      const flags = constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0);
+      try {
+        this.fd = openSync(this.filePath, flags, 0o600);
+      } catch (err) {
+        // 台帳を作り直すと起動 id が戻り、前の台帳の同じ名前のファイルが残りうる。古い中身と取り違えないよう、消して作り直す
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        unlinkSync(this.filePath);
+        this.fd = openSync(this.filePath, flags, 0o600);
+      }
     } catch (err) {
       this.fail(err);
     }

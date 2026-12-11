@@ -57,6 +57,30 @@ export function plannedTmpDir(
   return path.join(base, `noraneko-m33-${rand()}`);
 }
 
+// 回答の起動で CLI に渡す、権限を外す引数と、許す道具（監督のユーザーのまま、確認なしに動く）
+const CLAUDE_ALLOWED_TOOLS = ['Read', 'Edit', 'Write', 'Bash', 'mcp__hub__get_board', 'mcp__hub__post_message'];
+const PERMISSION_NOTES: Record<LiveCli, string> = {
+  claude: `権限：--allowedTools ${CLAUDE_ALLOWED_TOOLS.join(',')} を確認なしに使います（本番の Read・Edit・Write・Bash に、ハブの道具2つを足した形。Bash は一時フォルダーの作業クローンで、監督のユーザーとして動きます）`,
+  codex:
+    '権限：--sandbox danger-full-access で、承認を求めずに動きます（監督のユーザーのまま、サンドボックスなし）。ハブの道具は承認なしで使います',
+  copilot: '権限：--allow-all-tools で、すべての道具を確認なしに使います（監督のユーザーのまま。git push だけは拒否）',
+  agy: '権限：権限の確認を外す引数（--dangerously-skip-permissions）は付けません。確認が要る操作は進まず、回答できない可能性があります',
+};
+
+// CLI に合わせた、台帳の独立性の判定のためだけの提供元（本物の CLI の提供元と、他の2枠の提供元が重ならないようにする）
+const CLI_VENDOR: Record<LiveCli, 'anthropic' | 'openai' | 'google'> = {
+  claude: 'anthropic',
+  codex: 'openai',
+  copilot: 'google',
+  agy: 'google',
+};
+function otherVendors(
+  v: 'anthropic' | 'openai' | 'google',
+): ['anthropic' | 'openai' | 'google', 'anthropic' | 'openai' | 'google'] {
+  const rest = (['anthropic', 'openai', 'google'] as const).filter((x) => x !== v);
+  return [rest[0] ?? 'openai', rest[1] ?? 'google'];
+}
+
 // 流す前の表示（Enter を待つ前に出す。ここまでは何も起こさない）
 export function buildPreamble(params: { cli: LiveCli; tmpDir: string }): string[] {
   const { cli, tmpDir } = params;
@@ -64,6 +88,8 @@ export function buildPreamble(params: { cli: LiveCli; tmpDir: string }): string[
     'のらねこ建設 Issue 33：回答の起動の指示文を、本物の CLI で1回確かめます',
     `使う CLI とモデル：${cli}（モデル ${LIVE_MODEL}。監督のユーザーの CLI の設定と認証を、CLI 自身がそのまま使います）`,
     `監督のユーザーの ${cli} の使用量を、1回の起動の分だけ消費します`,
+    '本番の受注者ユーザーではなく、監督のユーザーで、確認なしに動きます（本番より権限の外れた引数を使います）',
+    PERMISSION_NOTES[cli],
     `作る一時フォルダー：${tmpDir}（OS の一時フォルダーの下。ハブの台帳・依頼票・作業クローン・CLI の出力が入ります）`,
     `終わった後：台帳と出力の要約を表示します。一時フォルダーは残します（消す1行を表示します）。消す1行：rm -rf ${tmpDir}`,
     '/opt と受注者ユーザーには触りません。sudo は使いません',
@@ -225,9 +251,9 @@ export async function executeLive(ctx: { cli: LiveCli; tmpDir: string; io: M12Io
     launch_timeout_ms: LIVE_TIMEOUT_MS + 60_000,
     // 設計枠だけが本物の CLI で起きる。製造・検収の枠は起きないので、名前は台帳の独立性の判定のためだけにある
     model_table: [
-      { cli, model: LIVE_MODEL, model_vendor: 'anthropic' },
-      { cli: 'codex', model: 'm33-build', model_vendor: 'openai' },
-      { cli: 'agy', model: 'm33-accept', model_vendor: 'google' },
+      { cli, model: LIVE_MODEL, model_vendor: CLI_VENDOR[cli] },
+      { cli: 'codex', model: 'm33-build', model_vendor: otherVendors(CLI_VENDOR[cli])[0] },
+      { cli: 'agy', model: 'm33-accept', model_vendor: otherVendors(CLI_VENDOR[cli])[1] },
     ],
   });
   const hub = createHub({
@@ -244,9 +270,9 @@ export async function executeLive(ctx: { cli: LiveCli; tmpDir: string; io: M12Io
       buildArgs: (p) =>
         buildWorkerArgs({
           ...p,
-          // 回答の起動で使う2つの道具だけを許す
-          claudeAllowedTools: ['mcp__hub__get_board', 'mcp__hub__post_message'],
-          agySkipPermissions: true,
+          // 本番と同じ Read・Edit・Write・Bash に、ハブの道具を足す（前置きにも出す）
+          claudeAllowedTools: CLAUDE_ALLOWED_TOOLS,
+          agySkipPermissions: false,
         }),
     },
     log: (line) => io.out(line),

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -76,6 +76,15 @@ export function m12Layout(root = '', ports: M12Ports = { mcpPort: 47100, uiPort:
 }
 
 export type M12Layout = ReturnType<typeof m12Layout>;
+
+// --reset で、スクリプトが作ったものを消す（resetFiles と、ハブが残した launch-output/。名前で限る）。
+// launch-output/ を残すと、台帳を作り直した後に起動 id が1へ戻り、前回の出力と取り違える（Issue 33）
+export function removeResetArtifacts(layout: M12Layout): void {
+  for (const f of layout.resetFiles) {
+    if (existsSync(f)) rmSync(f, { force: true });
+  }
+  rmSync(path.join(layout.M12.hubHome, 'launch-output'), { recursive: true, force: true });
+}
 
 const DEFAULT_LAYOUT = m12Layout();
 export const M12 = DEFAULT_LAYOUT.M12;

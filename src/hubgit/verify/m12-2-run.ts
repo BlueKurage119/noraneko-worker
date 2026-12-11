@@ -20,6 +20,7 @@ import {
   readState,
   readTestPassphrase,
   recordStage,
+  removeResetArtifacts,
   reportStop,
   STAGE_LIMIT_MIN,
   StopError,
@@ -152,9 +153,7 @@ export async function runRun(env: RunEnv): Promise<number> {
       carry = null;
     }
     // この流しが作ったもの（台帳・ハブの認証の控え・ログ・結果ファイル）を、試験用の領域の中で、名前で限って消す
-    for (const f of layout.resetFiles) {
-      if (existsSync(f)) rmSync(f, { force: true });
-    }
+    removeResetArtifacts(layout);
     if (carry !== null && existsSync(M12.hubHome)) writeState(FILES.state, newState(undefined, carry));
     emit(
       'この流しが作ったもの（台帳・ハブの控え・ログ・結果ファイル）を消しました。1本目を --reset を付けて流し直してください（node src/hubgit/verify/m12-1-prepare.ts --reset）。',
