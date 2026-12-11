@@ -16,6 +16,7 @@ import {
   type M12State,
   m12Layout,
   openLedgerReadOnly,
+  type PortProbe,
   parseCheckArgs,
   queryAll,
   queryOne,
@@ -24,6 +25,7 @@ import {
   StopError,
   showSudoBlock,
   stageLabel,
+  stopOptions,
   tally,
   tallyLine,
   WORK_AREA_NOTE,
@@ -210,6 +212,8 @@ export interface CheckEnv {
   io: M12Io;
   // ハブの停止の確かめで、台帳の -wal を見比べるまでの待ち（ミリ秒。試験が短くする）
   walWaitMs?: number;
+  // ポートの確かめの差し替え（試験が、待受けも接続もしない形にする）
+  probe?: (port: number) => Promise<PortProbe>;
 }
 
 const J_IDS = ['J-01', 'J-02', 'J-03', 'J-04', 'J-05', 'J-06'] as const;
@@ -230,7 +234,7 @@ async function runCleanupOnly(env: CheckEnv): Promise<number> {
     unreadable = true;
   }
   // ハブが動いているかもしれないときは、注意を1行出す（止めはしない）
-  const stopped = await checkHubStopped(layout, env.walWaitMs !== undefined ? { walWaitMs: env.walWaitMs } : {});
+  const stopped = await checkHubStopped(layout, stopOptions(env));
   if (!stopped.ok) {
     io.out(`注意：${HUB_RUNNING_NOTE}${stopped.reason}。片付けの行を流す前に、${HUB_RUNNING_NEXT}`);
   }

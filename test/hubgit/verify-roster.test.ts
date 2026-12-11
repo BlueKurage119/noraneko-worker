@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -128,7 +128,7 @@ describe('Issue 33 編成の既定（AC-R1）', () => {
     assert.deepEqual(rosterModelsToAdd(), [{ cli: 'copilot', model: GEMINI }]);
     for (const which of ['m12', 'm28'] as const) {
       const layout = layoutFor(which, '/tmp/x');
-      assert.ok(editLineOf(layout).endsWith(` copilot:${GEMINI}`));
+      assert.ok(editLineOf(layout).includes(` ${GEMINI} `));
     }
     assert.ok(buildOrchestratorInstructions().split('\n').includes(OLD_STEP2));
     assert.ok(buildM28Instructions(m28Layout().M12).split('\n').includes(OLD_STEP2));
@@ -356,5 +356,33 @@ describe('Issue 33 G：書き換え後の設定から控えを取らない', () 
     writeFileSync(M12.launcherConfig, `${readFileSync(M12.launcherConfig, 'utf8')}\n`);
     st.config_after_sha256 = sha256OfFile(M12.launcherConfig);
     assert.equal(backupRestorable(layout, st), true);
+  });
+});
+
+describe('Issue 33 AC-R1：既定の編成の足す行は版0.1（main）と1字も違わない', () => {
+  it('main の sudoLines が出す行と、いまの既定の行が、m12・m28 の配置で完全に一致する', async () => {
+    const oldSrc = execFileSync('git', ['show', 'main:src/hubgit/verify/m12-1-prepare.ts'], { encoding: 'utf8' });
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'nrk-r1-main-'));
+    tempRoots.push(dir);
+    const common = path.resolve('src/hubgit/verify/m12-common.ts');
+    const file = path.join(dir, 'old-prepare.ts');
+    writeFileSync(file, oldSrc.replace("from './m12-common.ts'", `from ${JSON.stringify(common)}`));
+    const old = (await import(file)) as { sudoLines: (layout: M12Layout, withBackup?: boolean) => string[] };
+    for (const which of ['m12', 'm28'] as const) {
+      const layout = layoutFor(which, '/tmp/x');
+      for (const withBackup of [true, false]) {
+        assert.deepEqual(sudoLines(layout, withBackup), old.sudoLines(layout, withBackup));
+      }
+    }
+    // 編成を替えたときだけ、末尾に cli:model が足される
+    const parsed = parseRosterSpec(SOL_ROSTER);
+    assert.ok(parsed.ok);
+    if (parsed.ok) {
+      const changed = editLineOf(layoutFor('m12', '/tmp/x'), parsed.roster);
+      assert.notEqual(changed, editLineOf(layoutFor('m12', '/tmp/x')));
+      assert.ok(
+        changed.endsWith(` copilot:${SOL} copilot:${GEMINI}`) || changed.endsWith(` copilot:${GEMINI} copilot:${SOL}`),
+      );
+    }
   });
 });

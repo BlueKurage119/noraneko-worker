@@ -768,12 +768,22 @@ export const HUB_RUNNING_NOTE = '試験用のハブが動いているかもし�
 export const HUB_RUNNING_NEXT = '2本目の端末を Ctrl-C で止めてから、流し直す';
 
 // 両方のポートで「拒否」になり、台帳の -wal が動いていなければ ok。判定できないときも ok にしない
+export function stopOptions(env: { walWaitMs?: number; probe?: (port: number) => Promise<PortProbe> }): {
+  walWaitMs?: number;
+  probe?: (port: number) => Promise<PortProbe>;
+} {
+  return {
+    ...(env.walWaitMs !== undefined ? { walWaitMs: env.walWaitMs } : {}),
+    ...(env.probe !== undefined ? { probe: env.probe } : {}),
+  };
+}
+
 export async function checkHubStopped(
   layout: M12Layout,
-  options: { walWaitMs?: number } = {},
+  options: { walWaitMs?: number; probe?: (port: number) => Promise<PortProbe> } = {},
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   for (const port of [layout.M12.mcpPort, layout.M12.uiPort]) {
-    const r = await probePort(port);
+    const r = await (options.probe ?? probePort)(port);
     if (r === 'open') return { ok: false, reason: `ポート ${port} が待ち受けています` };
     if (r === 'unknown') return { ok: false, reason: `ポート ${port} の接続の結果を判定できませんでした` };
   }

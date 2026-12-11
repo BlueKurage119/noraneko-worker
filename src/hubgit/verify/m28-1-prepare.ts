@@ -17,6 +17,7 @@ import {
   m12ModelTable,
   missingRosterModels,
   oldBackupRestoreLine,
+  type PortProbe,
   planConfigBackup,
   removeResetArtifacts,
   resolvePrepareRoster,
@@ -24,6 +25,7 @@ import {
   runCommand,
   StopError,
   showSudoBlock,
+  stopOptions,
   tally,
   tallyLine,
   writeTestPassphrase,
@@ -55,6 +57,8 @@ export interface PrepareEnv {
   now?: () => Date;
   // --reset の前の、台帳の -wal の確かめの待ち（ミリ秒）
   walWaitMs?: number;
+  // ポートの確かめの差し替え（試験が、待受けも接続もしない形にする）
+  probe?: (port: number) => Promise<PortProbe>;
   // 段1-4 の npm run check（試験が代役を渡す）
   runNpmCheck?: () => { code: number; out: string };
   // 段1-3 で写す AGENTS.md の場所（既定は、いまのフォルダーの AGENTS.md）
@@ -445,7 +449,7 @@ export async function runPrepare(env: PrepareEnv): Promise<number> {
   }
   if (reset) {
     // ハブが動いているかもしれないときは、何も消さずに止まる
-    const stopped = await checkHubStopped(layout, env.walWaitMs !== undefined ? { walWaitMs: env.walWaitMs } : {});
+    const stopped = await checkHubStopped(layout, stopOptions(env));
     if (!stopped.ok) {
       io.err(`止まった段：--reset の前のハブの停止の確かめ（${HUB_RUNNING_NOTE}${stopped.reason}）`);
       io.err(`次にすること：${HUB_RUNNING_NEXT}`);

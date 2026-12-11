@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import { closeSync, existsSync, openSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, openSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   checkHubStopped,
@@ -14,6 +14,7 @@ import {
   newState,
   openLedgerReadOnly,
   orchestratorLaunchLine,
+  type PortProbe,
   parseM12Args,
   probePort,
   queryOne,
@@ -26,6 +27,7 @@ import {
   StopError,
   sleep,
   stageLabel,
+  stopOptions,
   waitUntil,
   writeState,
 } from './m12-common.ts';
@@ -51,6 +53,8 @@ export interface RunEnv {
   io: M12Io;
   // --reset の前の、台帳の -wal の確かめの待ち（ミリ秒）
   walWaitMs?: number;
+  // ポートの確かめの差し替え（試験が、待受けも接続もしない形にする）
+  probe?: (port: number) => Promise<PortProbe>;
 }
 
 export async function runRun(env: RunEnv): Promise<number> {
@@ -139,7 +143,7 @@ export async function runRun(env: RunEnv): Promise<number> {
 
   if (reset) {
     // ハブが動いているかもしれないときは、何も消さずに止まる（設計書 2.1.6）
-    const stopped = await checkHubStopped(layout, env.walWaitMs !== undefined ? { walWaitMs: env.walWaitMs } : {});
+    const stopped = await checkHubStopped(layout, stopOptions(env));
     if (!stopped.ok) {
       io.err(`止まった段：--reset の前のハブの停止の確かめ（${HUB_RUNNING_NOTE}${stopped.reason}）`);
       io.err(`次にすること：${HUB_RUNNING_NEXT}`);

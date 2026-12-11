@@ -30,6 +30,8 @@ import { m28Layout, newState28, readState28, writeState28 } from '../../src/hubg
 
 // Issue 33 F：片付けだけの入口（--cleanup-only。AC-F1〜AC-F4）。待受けを使わない
 
+// ポートの確かめの代役（待受けも接続もしない）
+const refused = async (): Promise<'refused'> => 'refused';
 const PORTS = { mcpPort: 47194, uiPort: 47195 };
 const SUMMARY = '片付けだけの入口で流した。判定していない';
 const tempRoots: string[] = [];
@@ -108,7 +110,7 @@ function load(which: Which, layout: M12Layout): M12State | null {
   return which === 'm12' ? readState(layout.FILES.state) : readState28(layout.FILES.state);
 }
 async function check(which: Which, layout: M12Layout, argv: string[], io: M12Io): Promise<number> {
-  const env = { layout, argv, io, walWaitMs: 100 };
+  const env = { layout, argv, io, walWaitMs: 100, probe: refused };
   return which === 'm12' ? await runCheck12(env) : await runCheck28(env);
 }
 const JIDS = (which: Which) =>
@@ -262,10 +264,11 @@ describe('Issue 33 P1：--reset は launch-output/ も消す', () => {
               io: fake.io,
               now: () => new Date(2026, 11, 11),
               walWaitMs: 10,
+              probe: refused,
               runNpmCheck: () => ({ code: 0, out: 'ok' }),
             });
           } else {
-            await runRun({ layout, argv: ['--reset'], io: fake.io, walWaitMs: 10 });
+            await runRun({ layout, argv: ['--reset'], io: fake.io, walWaitMs: 10, probe: refused });
           }
         } catch {
           // reset の後の段で Enter を待つ所まで進んで止まってよい

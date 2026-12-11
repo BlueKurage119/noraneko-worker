@@ -40,7 +40,7 @@ import {
 } from '../../src/hubgit/verify/m12-common.ts';
 import { runPrepare as runPrepare28 } from '../../src/hubgit/verify/m28-1-prepare.ts';
 import { type HubHandle, runRun } from '../../src/hubgit/verify/m28-2-run.ts';
-import { judgeItems, runCheck } from '../../src/hubgit/verify/m28-3-check.ts';
+import { judgeItems, runCheck, runStage33 } from '../../src/hubgit/verify/m28-3-check.ts';
 import {
   buildM28Instructions,
   decideStart28,
@@ -979,14 +979,21 @@ describe('Issue 28 実機の確認スクリプト m28-*（B-23）', () => {
     }
   });
 
-  it('B-23⑪（後半）: 共有の作業領域に残りがあるとき、段3-3 の出力が、一覧を取る1行 → 残りの各名前 →「片付け」の見出し、の順に並ぶ', async () => {
-    const area = await makeArea();
+  it('B-23⑪（後半）: 共有の作業領域に残りがあるとき、段3-3 の出力が、一覧を取る1行 → 残りの各名前 →「片付け」の見出し、の順に並ぶ（待受けを使わない）', async () => {
+    // 待受けを使わない：領域は固定のポートの配置を作るだけで、段3-3 の関数だけを呼ぶ
+    const root = mkdtempSync(path.join(os.tmpdir(), 'nrk-m28-e-'));
+    tempRoots.push(root);
+    const layout = m28Layout(root, { mcpPort: 47196, uiPort: 47197 });
+    const { workRoot, hubHome } = layout.M12;
+    mkdirSync(hubHome, { recursive: true, mode: 0o700 });
     // 残りの名前を2つ置く（一覧を取る1行が、sudo を外した形で流され、この名前を拾う）
-    const { workRoot } = area.layout.M12;
     mkdirSync(path.join(workRoot, 'clones', 'NRK-0000013'), { recursive: true });
     mkdirSync(path.join(workRoot, 'launches', '7'), { recursive: true });
-    const { out } = await runCheckOnFinished(area, { matching: true });
-    const iLine = out.indexOf(workListingLine(area.layout));
+    mkdirSync(path.join(workRoot, 'checks'), { recursive: true });
+    const fake = makeIo({ onEnter: (sudo) => runSudoLines(sudo) });
+    await runStage33(layout, null, fake.io);
+    const out = fake.out;
+    const iLine = out.indexOf(workListingLine(layout));
     const iHead = out.findIndex((l) => l.startsWith('片付け（sudo の行は表示するだけです'));
     const iFound = out.indexOf('共有の作業領域の残り（作業の根からの名前）：');
     const iNameA = out.indexOf('  clones/NRK-0000013');
