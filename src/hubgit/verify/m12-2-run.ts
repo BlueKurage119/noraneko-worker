@@ -1,20 +1,24 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { closeSync, existsSync, openSync, rmSync } from 'node:fs';
-import { createConnection } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import {
-  askEnter,
-  emit,
+  checkHubStopped,
+  consoleIo,
   formatOutput,
-  M12,
-  M12_FILES,
-  M12_RESET_FILES,
+  HUB_RUNNING_NEXT,
+  HUB_RUNNING_NOTE,
+  type M12Io,
+  type M12Layout,
   type M12State,
+  m12Layout,
+  newState,
   openLedgerReadOnly,
   orchestratorLaunchLine,
   parseM12Args,
+  probePort,
   queryOne,
   readState,
+  readTestPassphrase,
   recordStage,
   reportStop,
   STAGE_LIMIT_MIN,
@@ -35,102 +39,131 @@ interface TicketLite {
   accepted_commit: string | null;
 }
 
-function ledgerQuery<T>(fn: (db: ReturnType<typeof openLedgerReadOnly>) => T, fallback: T): T {
-  if (!existsSync(M12_FILES.ledger)) return fallback;
-  let db: ReturnType<typeof openLedgerReadOnly> | null = null;
-  try {
-    db = openLedgerReadOnly();
-    return fn(db);
-  } catch {
-    return fallback;
-  } finally {
-    db?.close();
-  }
-}
-
-function ticketOf(workNo: string): TicketLite | undefined {
-  return ledgerQuery(
-    (db) =>
-      queryOne<TicketLite>(db, 'SELECT id, work_no, state, accepted_commit FROM tickets WHERE work_no = ?', workNo),
-    undefined,
-  );
-}
-
-function ticketState(workNo: string): string {
-  return ticketOf(workNo)?.state ?? '（なし）';
-}
-
-async function portListening(port: number): Promise<boolean> {
-  return await new Promise<boolean>((resolve) => {
-    const s = createConnection({ host: '127.0.0.1', port });
-    s.once('connect', () => {
-      s.destroy();
-      resolve(true);
-    });
-    s.once('error', () => resolve(false));
-  });
-}
-
-async function waitPort(port: number, limitMs: number, want: boolean): Promise<boolean> {
-  const deadline = Date.now() + limitMs;
-  while (Date.now() < deadline) {
-    if ((await portListening(port)) === want) return true;
-    await sleep(300);
-  }
-  return false;
-}
-
-let hubChild: ChildProcess | null = null;
-
-function startHub(): void {
-  const logFd = openSync(M12_FILES.hubLog, 'a', 0o600);
-  const env: NodeJS.ProcessEnv = { NORANEKO_HOME_DIR: M12.hubHome };
-  for (const k of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR']) {
-    const v = process.env[k];
-    if (v !== undefined) env[k] = v;
-  }
-  hubChild = spawn(process.execPath, ['src/hub/main.ts'], { env, stdio: ['ignore', logFd, logFd] });
-  closeSync(logFd);
-}
-
-async function stopHub(): Promise<boolean> {
-  const child = hubChild;
-  if (child === null || child.exitCode !== null) {
-    return await waitPort(M12.mcpPort, 1000, false);
-  }
-  child.kill('SIGTERM');
-  const exited = await new Promise<boolean>((resolve) => {
-    const t = setTimeout(() => resolve(false), 30000);
-    child.once('exit', () => {
-      clearTimeout(t);
-      resolve(true);
-    });
-  });
-  const mcpFree = await waitPort(M12.mcpPort, 5000, false);
-  const uiFree = await waitPort(M12.uiPort, 5000, false);
-  return exited && mcpFree && uiFree;
-}
-
 function markOperator(statePath: string, state: M12State, id: string): void {
   if (!state.operatorSteps.includes(id)) state.operatorSteps.push(id);
   writeState(statePath, state);
 }
 
-async function main(): Promise<number> {
-  const { reset } = parseM12Args(process.argv.slice(2));
+export interface RunEnv {
+  layout: M12Layout;
+  argv: readonly string[];
+  io: M12Io;
+  // --reset の前の、台帳の -wal の確かめの待ち（ミリ秒）
+  walWaitMs?: number;
+}
+
+export async function runRun(env: RunEnv): Promise<number> {
+  const { layout, io } = env;
+  const { M12, FILES } = layout;
+  const { reset } = parseM12Args(env.argv);
+  const emit = io.out;
+  const askEnter = io.askEnter;
+  let hubChild: ChildProcess | null = null;
+  function ledgerQuery<T>(fn: (db: ReturnType<typeof openLedgerReadOnly>) => T, fallback: T): T {
+    if (!existsSync(FILES.ledger)) return fallback;
+    let db: ReturnType<typeof openLedgerReadOnly> | null = null;
+    try {
+      db = openLedgerReadOnly(FILES.ledger);
+      return fn(db);
+    } catch {
+      return fallback;
+    } finally {
+      db?.close();
+    }
+  }
+
+  function ticketOf(workNo: string): TicketLite | undefined {
+    return ledgerQuery(
+      (db) =>
+        queryOne<TicketLite>(db, 'SELECT id, work_no, state, accepted_commit FROM tickets WHERE work_no = ?', workNo),
+      undefined,
+    );
+  }
+
+  function ticketState(workNo: string): string {
+    return ticketOf(workNo)?.state ?? '（なし）';
+  }
+
+  async function portListening(port: number): Promise<boolean> {
+    return (await probePort(port)) === 'open';
+  }
+
+  async function waitPort(port: number, limitMs: number, want: boolean): Promise<boolean> {
+    const deadline = Date.now() + limitMs;
+    while (Date.now() < deadline) {
+      if ((await portListening(port)) === want) return true;
+      await sleep(300);
+    }
+    return false;
+  }
+
+  function startHub(): void {
+    const logFd = openSync(FILES.hubLog, 'a', 0o600);
+    const hubEnv: NodeJS.ProcessEnv = { NORANEKO_HOME_DIR: M12.hubHome };
+    for (const k of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR']) {
+      const v = process.env[k];
+      if (v !== undefined) hubEnv[k] = v;
+    }
+    hubChild = spawn(process.execPath, ['src/hub/main.ts'], { env: hubEnv, stdio: ['ignore', logFd, logFd] });
+    closeSync(logFd);
+  }
+
+  async function stopHub(): Promise<boolean> {
+    const child = hubChild;
+    if (child === null || child.exitCode !== null) {
+      return await waitPort(M12.mcpPort, 1000, false);
+    }
+    child.kill('SIGTERM');
+    const exited = await new Promise<boolean>((resolve) => {
+      const t = setTimeout(() => resolve(false), 30000);
+      child.once('exit', () => {
+        clearTimeout(t);
+        resolve(true);
+      });
+    });
+    const mcpFree = await waitPort(M12.mcpPort, 5000, false);
+    const uiFree = await waitPort(M12.uiPort, 5000, false);
+    return exited && mcpFree && uiFree;
+  }
+
+  // ハブを止められなかったときは、残っていることと、判子の画面が試験用の合言葉で開けることを示す
+  const stopOrWarn = async (): Promise<void> => {
+    const stopped = await stopHub().catch(() => false);
+    if (!stopped) {
+      io.err(
+        `試験用のハブが残っています。ポート ${M12.uiPort} の判子の画面は試験用の合言葉で開けます。2本目の端末を Ctrl-C で止めてください`,
+      );
+    }
+  };
+
   if (reset) {
+    // ハブが動いているかもしれないときは、何も消さずに止まる（設計書 2.1.6）
+    const stopped = await checkHubStopped(layout, env.walWaitMs !== undefined ? { walWaitMs: env.walWaitMs } : {});
+    if (!stopped.ok) {
+      io.err(`止まった段：--reset の前のハブの停止の確かめ（${HUB_RUNNING_NOTE}${stopped.reason}）`);
+      io.err(`次にすること：${HUB_RUNNING_NEXT}`);
+      return 1;
+    }
+    // 控えとの照合の値は、結果ファイルを初めからにしても引き継ぐ（設計書 2.3）
+    let carry: M12State | null = null;
+    try {
+      carry = readState(FILES.state);
+    } catch {
+      carry = null;
+    }
     // この流しが作ったもの（台帳・ハブの認証の控え・ログ・結果ファイル）を、試験用の領域の中で、名前で限って消す
-    for (const f of M12_RESET_FILES) {
+    for (const f of layout.resetFiles) {
       if (existsSync(f)) rmSync(f, { force: true });
     }
+    if (carry !== null && existsSync(M12.hubHome)) writeState(FILES.state, newState(undefined, carry));
     emit(
       'この流しが作ったもの（台帳・ハブの控え・ログ・結果ファイル）を消しました。1本目を --reset を付けて流し直してください（node src/hubgit/verify/m12-1-prepare.ts --reset）。',
     );
     return 0;
   }
-  const state = readState(M12_FILES.state);
-  if (state === null || state.stages['1-4']?.status !== '完了') {
-    emit('止まった段：段1-4 単体の確かめ（1本目が終わっていません）');
+  const state = readState(FILES.state);
+  if (state === null || state.stages['1-5']?.status !== '完了') {
+    emit('止まった段：段1-5 作業領域の点検（1本目が終わっていません）');
     emit('次にすること：node src/hubgit/verify/m12-1-prepare.ts を流す');
     return 1;
   }
@@ -148,7 +181,7 @@ async function main(): Promise<number> {
 
   const runStartedIso = new Date().toISOString();
   let workNo = '';
-  const finish = (id: string, note?: string) => recordStage(M12_FILES.state, state, id, '完了', note);
+  const finish = (id: string, note?: string) => recordStage(FILES.state, state, id, '完了', note);
   const onSignal = () => {
     void stopHub().finally(() => process.exit(130));
   };
@@ -171,27 +204,27 @@ async function main(): Promise<number> {
       throw new StopError(
         '2-1',
         'ハブの待受けを確かめられませんでした',
-        `ハブのログ（${M12_FILES.hubLog}）を読み、直してから、1本目を --reset 付きで流し直す`,
+        `ハブのログ（${FILES.hubLog}）を読み、直してから、1本目を --reset 付きで流し直す`,
       );
     }
-    emit('ハブが待ち受けています。統括の接続の識別子と合言葉は、ハブが次の場所に作りました（中身は表示しません）：');
-    emit(`  ${M12_FILES.orchestratorToken}`);
-    emit(`  ${M12_FILES.passphrase}`);
+    emit('ハブが待ち受けています。統括の接続の識別子は、ハブが次の場所に作りました（中身は表示しません）：');
+    emit(`  ${FILES.orchestratorToken}`);
     finish('2-1');
 
     // 段2-2 統括の起動の1行と、貼る指示文のファイルを示して止まる
     emit(`== ${stageLabel('2-2')}`);
     emit('統括のセッションを起動する1行：');
-    emit(`  ${orchestratorLaunchLine()}`);
-    emit(`統括へ最初に貼る指示文のファイル：${M12_FILES.instructions}（cat で表示して、中身をそのまま貼る）`);
+    emit(`  ${orchestratorLaunchLine(layout)}`);
+    emit(`統括へ最初に貼る指示文のファイル：${FILES.instructions}（cat で表示して、中身をそのまま貼る）`);
     emit('統括のセッションでは、道具の許可を求められたら許可してください。それ以外は、何も打ち込まないでください。');
     await askEnter('別の端末で上の1行を流して統括を起動し、/mcp で hub が接続済みであることを確かめ、指示文を貼る');
-    markOperator(M12_FILES.state, state, '2-2');
+    markOperator(FILES.state, state, '2-2');
     finish('2-2');
 
     // 段2-3 起票を検知し、作業番号を結果ファイルに保存
     emit(`== ${stageLabel('2-3')}`);
     const found = await waitUntil({
+      out: io.out,
       stage: '2-3',
       limitMin: STAGE_LIMIT_MIN['2-3'],
       check: () => {
@@ -223,6 +256,7 @@ async function main(): Promise<number> {
     // 段2-4 設計の納品
     emit(`== ${stageLabel('2-4')}`);
     const delivered = await waitUntil({
+      out: io.out,
       stage: '2-4',
       limitMin: STAGE_LIMIT_MIN['2-4'],
       check: () =>
@@ -249,6 +283,7 @@ async function main(): Promise<number> {
     // 段2-5 質問・回答の起動・回答（D2）。統括が宛先 design で質問し、回答の起動が回答を付けるのを待つ
     emit(`== ${stageLabel('2-5')}`);
     const answered = await waitUntil({
+      out: io.out,
       stage: '2-5',
       limitMin: STAGE_LIMIT_MIN['2-5'],
       check: () =>
@@ -280,6 +315,7 @@ async function main(): Promise<number> {
     // 段2-6 設計承認の判子を求めて止まる
     emit(`== ${stageLabel('2-6')}`);
     const awaiting = await waitUntil({
+      out: io.out,
       stage: '2-6',
       limitMin: STAGE_LIMIT_MIN['2-6'],
       check: () => ticketState(workNo) === 'awaiting_design_approval',
@@ -292,10 +328,14 @@ async function main(): Promise<number> {
         '統括のセッションの様子を確かめ、1本目を --reset 付きで流して（node src/hubgit/verify/m12-1-prepare.ts --reset）、1本目からやり直す',
       );
     }
-    emit(`判子の画面：http://127.0.0.1:${M12.uiPort}/（合言葉は ${M12_FILES.passphrase} の中身）`);
+    // 試験用の合言葉（1本目が固定の値で書いた。試験のためにわざと弱くした値で、秘密として扱わない。画面に出すのはここだけ）
+    emit(
+      `判子の画面：http://127.0.0.1:${M12.uiPort}/　合言葉：${readTestPassphrase(layout) ?? '（読めません。1本目をやり直してください）'}`,
+    );
     await askEnter('判子の画面で設計書を読み、設計承認の判子を押す');
-    markOperator(M12_FILES.state, state, '2-6');
+    markOperator(FILES.state, state, '2-6');
     const approved = await waitUntil({
+      out: io.out,
       stage: '2-6',
       limitMin: STAGE_LIMIT_MIN['2-6'],
       check: () => ticketState(workNo) !== 'awaiting_design_approval',
@@ -314,6 +354,7 @@ async function main(): Promise<number> {
     emit(`== ${stageLabel('2-7')}`);
     let paused = false;
     const merged = await waitUntil({
+      out: io.out,
       stage: '2-7',
       limitMin: STAGE_LIMIT_MIN['2-7'],
       check: () => {
@@ -354,12 +395,13 @@ async function main(): Promise<number> {
       `  git -C ${M12.testRepo} -c user.name="$(id -un)" -c user.email="supervisor@example.invalid" merge --no-ff -m "Merge work branch" ${t.accepted_commit}`,
     );
     await askEnter('上のマージの1行を、別の端末で流す');
-    markOperator(M12_FILES.state, state, '2-8');
+    markOperator(FILES.state, state, '2-8');
     finish('2-8');
 
     // 段2-9 完了の検知と、ハブの停止
     emit(`== ${stageLabel('2-9')}`);
     const done = await waitUntil({
+      out: io.out,
       stage: '2-9',
       limitMin: STAGE_LIMIT_MIN['2-9'],
       check: () => ticketState(workNo) === 'done',
@@ -385,12 +427,12 @@ async function main(): Promise<number> {
     return 0;
   } catch (err) {
     if (err instanceof StopError) {
-      recordStage(M12_FILES.state, state, err.stage, '止まった', err.message);
-      reportStop(err);
-      await stopHub().catch(() => false);
+      recordStage(FILES.state, state, err.stage, '止まった', err.message);
+      reportStop(err, io);
+      await stopOrWarn();
       return 1;
     }
-    await stopHub().catch(() => false);
+    await stopOrWarn();
     throw err;
   }
 }
@@ -400,7 +442,7 @@ const STAGE_ORDER_2: readonly string[] = ['2-1', '2-2', '2-3', '2-4', '2-5', '2-
 const isEntrypoint = process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1];
 if (isEntrypoint) {
   try {
-    process.exitCode = await main();
+    process.exitCode = await runRun({ layout: m12Layout(), argv: process.argv.slice(2), io: consoleIo() });
   } catch (err) {
     process.stderr.write(`${formatOutput(err instanceof Error ? err.message : '2本目の実行に失敗しました')}\n`);
     process.exitCode = 2;
