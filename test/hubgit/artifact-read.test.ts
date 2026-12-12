@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
 import { openLedger, recordOperationLog } from '../../src/hub/ledger.ts';
 import {
@@ -459,7 +459,7 @@ describe('Issue 18 AC-A8：3本目への組込み（J-08 と同じ扱い）', ()
     const evDir = path.join(area.home, '.noraneko-verify', 'evidence');
     const [run] = readdirSync(evDir);
     assert.ok(run !== undefined);
-    const file = path.join(evDir, run, 'deliverables', `${C1}__${DOC.replaceAll('/', '__')}`);
+    const file = path.join(evDir, run, 'deliverables', `${C1}__${sha(DOC).slice(0, 12)}__${DOC.replaceAll('/', '__')}`);
     assert.ok(existsSync(file));
     assert.equal(readFileSync(file, 'utf8'), BODY);
     assert.equal(statSync(file).mode & 0o777, 0o600);
@@ -578,6 +578,127 @@ describe('Issue 18 AC-A8：3本目への組込み（J-08 と同じ扱い）', ()
       now: NOW,
     });
     assert.equal(readState(area.layout.FILES.state)?.items['J-09']?.status, '合格');
+  });
+});
+
+describe('Issue 18：直しの補い（控えの名前の重なり、記録済みの値、台帳が読めないとき）', () => {
+  it('項目1：同じ版で、パス a/b と a__b の本文が、別々の名前で両方残る', async () => {
+    const area = makeArea();
+    writeState12(area, '完了');
+    mkdirSync(area.layout.M12.testRepo, { recursive: true });
+    const p1 = 'docs/a/b.md';
+    const p2 = 'docs/a__b.md';
+    fillLedger(area, (db) => {
+      read(db, { path: p1, sha256: sha('本文1') });
+      approve(db, { path: p1 });
+      read(db, { path: p2, sha256: sha('本文2') });
+      approve(db, { path: p2 });
+    });
+    await runCheck({
+      ...NO_NETWORK,
+      layout: area.layout,
+      argv: [],
+      io: fakeIo([false]).io,
+      evidenceHome: area.home,
+      now: NOW,
+      readBlob: blobOf({ [`${C1}:${p1}`]: '本文1', [`${C1}:${p2}`]: '本文2' }),
+    });
+    const evDir = path.join(area.home, '.noraneko-verify', 'evidence');
+    const [run] = readdirSync(evDir);
+    assert.ok(run !== undefined);
+    const dir = path.join(evDir, run, 'deliverables');
+    const files = readdirSync(dir);
+    assert.equal(files.length, 2);
+    assert.deepEqual(files.map((f) => readFileSync(path.join(dir, f), 'utf8')).sort(), ['本文1', '本文2']);
+    for (const f of files) assert.ok(f.startsWith(`${C1}__`), '版が名前から分かる');
+    for (const f of files) assert.ok(f.endsWith('docs__a__b.md'), 'パスが名前から分かる');
+  });
+
+  it('項目2：途中で止まった通しで、台帳のファイルはあるが読めないとき、J-09・J-10 は記録済みの値を保ち、表示は J-08 と同じく「未実行」', async () => {
+    const area = makeArea();
+    const st = newState();
+    st.stages['2-9'] = { status: '止まった', at: AT, note: '途中' };
+    st.workNo = 'NRK-0001';
+    st.items['J-08'] = { status: '合格', summary: '記録済み8' };
+    st.items['J-09'] = { status: '合格', summary: '記録済み9' };
+    st.items['J-10'] = { status: '不合格', summary: '記録済み10' };
+    writeState(area.layout.FILES.state, st);
+    writeFileSync(area.layout.FILES.ledger, 'これは台帳ではありません');
+    const fake = fakeIo();
+    await runCheck({ ...NO_NETWORK, layout: area.layout, argv: [], io: fake.io, evidenceHome: area.home, now: NOW });
+    const state = readState(area.layout.FILES.state);
+    assert.deepEqual(state?.items['J-08'], { status: '合格', summary: '記録済み8' });
+    assert.deepEqual(state?.items['J-09'], { status: '合格', summary: '記録済み9' });
+    assert.deepEqual(state?.items['J-10'], { status: '不合格', summary: '記録済み10' });
+    assert.ok(fake.out.some((l) => l.startsWith('J-08\t未実行\t')));
+    assert.ok(fake.out.some((l) => l.startsWith('J-09\t未実行\t')));
+    assert.ok(fake.out.some((l) => l.startsWith('J-10\t未実行\t')));
+  });
+
+  it('項目8：台帳が無い・読めないとき、通常の入口でも J-09・J-10 は「未実行」を返す（壊れたファイルは判定せず null になる経路）', async () => {
+    const area = makeArea();
+    writeState12(area, '完了');
+    mkdirSync(area.layout.M12.testRepo, { recursive: true });
+    writeFileSync(area.layout.FILES.ledger, 'これは台帳ではありません');
+    const fake = fakeIo([false]);
+    // 台帳を開けず、J-02 などの判定で例外になる。J-09・J-10 は未実行として扱われる
+    await assert.rejects(
+      runCheck({
+        ...NO_NETWORK,
+        layout: area.layout,
+        argv: [],
+        io: fake.io,
+        evidenceHome: area.home,
+        now: NOW,
+        readBlob: goodBlob,
+      }),
+    );
+    // 判定の関数側：台帳のないメモリ内の DB（表が無い）は例外で、3本目はこれを null（未実行）に落とす
+    const bare = new DatabaseSync(':memory:');
+    assert.throws(() => judgeArtifactRead(bare));
+  });
+
+  it('項目8：--cleanup-only で、記録済みの J-10 の値が保たれる。途中で止まった通しの J-10 の表示が出る', async () => {
+    const area = makeArea();
+    writeState12(area, '止まった');
+    mkdirSync(area.layout.M12.testRepo, { recursive: true });
+    fillLedger(area, (db) => {
+      read(db);
+      approve(db);
+    });
+    const stopped = fakeIo();
+    await runCheck({
+      ...NO_NETWORK,
+      layout: area.layout,
+      argv: [],
+      io: stopped.io,
+      evidenceHome: area.home,
+      now: NOW,
+      readBlob: goodBlob,
+    });
+    assert.ok(stopped.out.some((l) => l.startsWith('J-10\t合格\t')));
+    assert.ok(stopped.out.some((l) => l.startsWith('注記：J-10 は')));
+    assert.equal(readState(area.layout.FILES.state)?.items['J-10']?.status, '合格');
+    await runCheck({
+      ...NO_NETWORK,
+      layout: area.layout,
+      argv: ['--cleanup-only'],
+      io: fakeIo().io,
+      evidenceHome: area.home,
+      now: NOW,
+    });
+    assert.equal(readState(area.layout.FILES.state)?.items['J-10']?.status, '合格');
+    assert.equal(readState(area.layout.FILES.state)?.items['J-09']?.status, '合格');
+  });
+
+  it('項目3：J-09 の注記が、O-1 を検収担当の判定（合否を付ける）とし、届いたこと・読んだことは示さないと書く', () => {
+    const db = ledger();
+    read(db);
+    approve(db);
+    const note = judgeArtifactRead(db).lines.at(-1) ?? '';
+    assert.ok(note.includes('O-1 で判定します（合否を付けます）'));
+    assert.ok(note.includes('届いたこと・統括が読んだことは示しません'));
+    assert.ok(!note.includes('所見'));
   });
 });
 

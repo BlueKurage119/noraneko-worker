@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -401,7 +402,9 @@ function keepEvidence(
       mkdirSync(bodyDir, { recursive: true, mode: 0o700 });
       chmodSync(bodyDir, 0o700);
       for (const b of bodies) {
-        const file = path.join(bodyDir, `${b.commit}__${b.path.replaceAll('/', '__')}`);
+        // 名前の重なりを避けるため、パスの SHA-256 の先頭12桁を入れる（a/b と a__b が同じ名前にならない）
+        const pathHash = createHash('sha256').update(b.path).digest('hex').slice(0, 12);
+        const file = path.join(bodyDir, `${b.commit}__${pathHash}__${b.path.replaceAll('/', '__')}`);
         writeFileSync(file, b.bytes, { mode: 0o600 });
         chmodSync(file, 0o600);
       }
@@ -521,8 +524,11 @@ function stoppedJ07(env: CheckEnv, state: M12State | null): void {
     const j09 = judgeJ09(env);
     const j10 = judgeJ10(env, j09);
     showJ09(env.io, j09, j10);
-    if (state !== null) {
-      Object.assign(state.items, j09Items(j09, j10));
+    // 判定できなかった項目は、記録済みの値を保つ（J-08 と同じ）
+    if (state !== null && (j09 !== null || j10 !== null)) {
+      const items = j09Items(j09, j10);
+      if (j09 !== null && items['J-09'] !== undefined) state.items['J-09'] = items['J-09'];
+      if (j10 !== null && items['J-10'] !== undefined) state.items['J-10'] = items['J-10'];
       writeState(env.layout.FILES.state, state);
     }
     bodies = j10?.bodies ?? [];

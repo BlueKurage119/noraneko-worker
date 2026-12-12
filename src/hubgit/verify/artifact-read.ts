@@ -61,7 +61,7 @@ function parseDetail(detail: string | null): Record<string, unknown> {
 }
 
 export const ARTIFACT_LIMIT_NOTE =
-  '注記：J-09 は、ハブが承認依頼の前に、同じ版・同じパスの本文の全体を応答に載せて台帳に記録したことまでを示します。応答が統括に届いたこと・統括が読んだこと・要点が本文にもとづくことは、検収担当の所見（O-1）で見ます';
+  '注記：J-09 は、ハブが承認依頼の前に、同じ版・同じパスの本文の全体を応答に載せて台帳に記録したことまでを示します。応答が統括に届いたこと・統括が読んだことは示しません。承認依頼が本文にもとづくかは、検収担当が控えを読んで O-1 で判定します（合否を付けます）';
 
 // 台帳から J-09 を判定する。台帳は読むだけ。1つの読取りのトランザクションの中で取る（別々の時点の行を突き合わせない）
 export function judgeArtifactRead(db: DatabaseSync): ArtifactReadJudgement {
