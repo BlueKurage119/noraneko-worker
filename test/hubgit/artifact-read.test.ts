@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
 import { openLedger, recordOperationLog } from '../../src/hub/ledger.ts';
 import {
@@ -23,7 +23,7 @@ import {
   judgeArtifactRead,
   type ReadBlob,
 } from '../../src/hubgit/verify/artifact-read.ts';
-import { runCheck } from '../../src/hubgit/verify/m12-3-check.ts';
+import { j09Items, judgeJ09, judgeJ10, runCheck } from '../../src/hubgit/verify/m12-3-check.ts';
 import {
   type ItemRecord,
   type M12Io,
@@ -635,27 +635,69 @@ describe('Issue 18：直しの補い（控えの名前の重なり、記録済�
     assert.ok(fake.out.some((l) => l.startsWith('J-10\t未実行\t')));
   });
 
-  it('項目8：台帳が無い・読めないとき、通常の入口でも J-09・J-10 は「未実行」を返す（壊れたファイルは判定せず null になる経路）', async () => {
+  it('項目8：判定の包み（judgeJ09・judgeJ10・j09Items）は、台帳のファイルが無い・壊れているとき null を返し、J-09・J-10 の記録は「未実行」になる', () => {
+    for (const broken of [false, true]) {
+      const area = makeArea();
+      mkdirSync(area.layout.M12.testRepo, { recursive: true });
+      if (broken) writeFileSync(area.layout.FILES.ledger, 'これは台帳ではありません');
+      const env = { layout: area.layout, argv: [], io: fakeIo().io, readBlob: goodBlob };
+      const j09 = judgeJ09(env);
+      const j10 = judgeJ10(env, j09);
+      assert.equal(j09, null, broken ? '壊れた台帳' : '台帳なし');
+      assert.equal(j10, null);
+      const items = j09Items(j09, j10);
+      assert.equal(items['J-09']?.status, '未実行');
+      assert.equal(items['J-10']?.status, '未実行');
+    }
+  });
+
+  it('項目2：長いパスでも、控えの名前は255バイト以下で書け、先頭の版とハッシュは残る', async () => {
     const area = makeArea();
     writeState12(area, '完了');
     mkdirSync(area.layout.M12.testRepo, { recursive: true });
-    writeFileSync(area.layout.FILES.ledger, 'これは台帳ではありません');
-    const fake = fakeIo([false]);
-    // 台帳を開けず、J-02 などの判定で例外になる。J-09・J-10 は未実行として扱われる
-    await assert.rejects(
-      runCheck({
-        ...NO_NETWORK,
-        layout: area.layout,
-        argv: [],
-        io: fake.io,
-        evidenceHome: area.home,
-        now: NOW,
-        readBlob: goodBlob,
-      }),
-    );
-    // 判定の関数側：台帳のないメモリ内の DB（表が無い）は例外で、3本目はこれを null（未実行）に落とす
-    const bare = new DatabaseSync(':memory:');
-    assert.throws(() => judgeArtifactRead(bare));
+    const longPath = `docs/${'a'.repeat(100)}/${'b'.repeat(120)}.md`;
+    fillLedger(area, (db) => {
+      read(db, { path: longPath, sha256: sha('長い') });
+      approve(db, { path: longPath });
+    });
+    await runCheck({
+      ...NO_NETWORK,
+      layout: area.layout,
+      argv: [],
+      io: fakeIo([false]).io,
+      evidenceHome: area.home,
+      now: NOW,
+      readBlob: blobOf({ [`${C1}:${longPath}`]: '長い' }),
+    });
+    const evDir = path.join(area.home, '.noraneko-verify', 'evidence');
+    const [run] = readdirSync(evDir);
+    assert.ok(run !== undefined);
+    const dir = path.join(evDir, run, 'deliverables');
+    const [name] = readdirSync(dir);
+    assert.ok(name !== undefined);
+    assert.ok(Buffer.byteLength(name, 'utf8') <= 255);
+    assert.ok(name.startsWith(`${C1}__${sha(longPath).slice(0, 12)}__`));
+    assert.ok(!name.includes('\uFFFD'));
+    assert.equal(readFileSync(path.join(dir, name), 'utf8'), '長い');
+  });
+
+  it('項目3：途中で止まった通しで、台帳は読めるが試験用本線のフォルダーが無いとき、J-10 の「未実行」を結果ファイルにも書く（前の値を残さない）', async () => {
+    const area = makeArea();
+    const st = newState();
+    st.stages['2-9'] = { status: '止まった', at: AT, note: '途中' };
+    st.workNo = 'NRK-0001';
+    st.items['J-10'] = { status: '合格', summary: '前の値' };
+    writeState(area.layout.FILES.state, st);
+    fillLedger(area, (db) => {
+      read(db);
+      approve(db);
+    });
+    const fake = fakeIo();
+    await runCheck({ ...NO_NETWORK, layout: area.layout, argv: [], io: fake.io, evidenceHome: area.home, now: NOW });
+    const state = readState(area.layout.FILES.state);
+    assert.equal(state?.items['J-09']?.status, '合格');
+    assert.equal(state?.items['J-10']?.status, '未実行');
+    assert.ok(fake.out.some((l) => l.startsWith('J-10\t未実行\t')));
   });
 
   it('項目8：--cleanup-only で、記録済みの J-10 の値が保たれる。途中で止まった通しの J-10 の表示が出る', async () => {

@@ -296,7 +296,7 @@ function showJ08(io: M12Io, j: BriefReadJudgement | null): void {
 }
 
 // Issue 18：J-09（承認依頼の前に、道具で本文の全体を載せたこと）を台帳から判定する。台帳が無い・読めないときは null
-function judgeJ09(env: CheckEnv): ArtifactReadJudgement | null {
+export function judgeJ09(env: CheckEnv): ArtifactReadJudgement | null {
   const { layout } = env;
   if (!existsSync(layout.FILES.ledger)) return null;
   let db: Db | undefined;
@@ -311,7 +311,7 @@ function judgeJ09(env: CheckEnv): ArtifactReadJudgement | null {
 }
 
 // J-10（同じ版・同じパスを Git の口でも読めること）。J-09 が判定できない、又は試験用本線のフォルダーが無いときは null
-function judgeJ10(env: CheckEnv, j09: ArtifactReadJudgement | null): ArtifactGitJudgement | null {
+export function judgeJ10(env: CheckEnv, j09: ArtifactReadJudgement | null): ArtifactGitJudgement | null {
   const { layout } = env;
   if (j09 === null) return null;
   if (env.readBlob === undefined && !existsSync(layout.M12.testRepo)) return null;
@@ -323,7 +323,10 @@ const J10_UNREAD_SUMMARY =
   '台帳又は試験用本線を読めなかったので、同じ版・同じパスを Git の口でも読めることを判定していません';
 
 // J-09 と J-10 の記録。判定できないとき（台帳が無い・読めない、試験用本線が無い、--cleanup-only）は「未実行」
-function j09Items(j09: ArtifactReadJudgement | null, j10: ArtifactGitJudgement | null): Record<string, ItemRecord> {
+export function j09Items(
+  j09: ArtifactReadJudgement | null,
+  j10: ArtifactGitJudgement | null,
+): Record<string, ItemRecord> {
   return {
     'J-09':
       j09 === null ? { status: '未実行', summary: J09_UNREAD_SUMMARY } : { status: j09.status, summary: j09.summary },
@@ -404,7 +407,10 @@ function keepEvidence(
       for (const b of bodies) {
         // 名前の重なりを避けるため、パスの SHA-256 の先頭12桁を入れる（a/b と a__b が同じ名前にならない）
         const pathHash = createHash('sha256').update(b.path).digest('hex').slice(0, 12);
-        const file = path.join(bodyDir, `${b.commit}__${pathHash}__${b.path.replaceAll('/', '__')}`);
+        // 名前が長すぎて書けなくならないよう、パスを置き換えた部分は UTF-8 で150バイト以内に切る（文字の途中では切らない）
+        let tailName = b.path.replaceAll('/', '__');
+        while (Buffer.byteLength(tailName, 'utf8') > 150) tailName = Array.from(tailName).slice(0, -1).join('');
+        const file = path.join(bodyDir, `${b.commit}__${pathHash}__${tailName}`);
         writeFileSync(file, b.bytes, { mode: 0o600 });
         chmodSync(file, 0o600);
       }
@@ -524,11 +530,14 @@ function stoppedJ07(env: CheckEnv, state: M12State | null): void {
     const j09 = judgeJ09(env);
     const j10 = judgeJ10(env, j09);
     showJ09(env.io, j09, j10);
-    // 判定できなかった項目は、記録済みの値を保つ（J-08 と同じ）
-    if (state !== null && (j09 !== null || j10 !== null)) {
+    // 台帳を読めて判定できたときは、J-10 が試験用本線が無くて未実行でも、表示どおり記録する。
+    // 台帳が読めず判定できなかったときは、記録済みの値を保つ（J-08 と同じ）
+    if (state !== null && j09 !== null) {
       const items = j09Items(j09, j10);
-      if (j09 !== null && items['J-09'] !== undefined) state.items['J-09'] = items['J-09'];
-      if (j10 !== null && items['J-10'] !== undefined) state.items['J-10'] = items['J-10'];
+      for (const id of ['J-09', 'J-10']) {
+        const it = items[id];
+        if (it !== undefined) state.items[id] = it;
+      }
       writeState(env.layout.FILES.state, state);
     }
     bodies = j10?.bodies ?? [];
