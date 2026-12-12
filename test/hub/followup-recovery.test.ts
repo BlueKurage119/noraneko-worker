@@ -1456,6 +1456,8 @@ describe('Issue 50 レビュー2：run-checks の呼出し後に終了を確認�
   for (const c of [
     { name: 'internal の応答', code: 'internal', unconfirmed: true },
     { name: '呼出しの例外', code: 'throw', unconfirmed: true },
+    { name: '成功応答の項目数の食い違い', code: 'count', unconfirmed: true },
+    { name: '成功応答の項目の属性の食い違い', code: 'attr', unconfirmed: true },
     { name: '生成前と確認できる拒否（precondition）', code: 'precondition', unconfirmed: false },
   ] as const) {
     it(`C-13: ${c.name}では、検査行の interrupted_at ${c.unconfirmed ? 'を記録し、確認までは同じ納品の再検査と再開を止める' : 'を記録しない'}`, async () => {
@@ -1466,8 +1468,18 @@ describe('Issue 50 レビュー2：run-checks の呼出し後に終了を確認�
         await callMcpTool(connB.client, 'claim_contract', { idempotency_key: nextKey(env, 'bc_rc') });
         env.launcher.setCloneHead(buildLaunch.clonePath, COMMIT_DESIGN_1_DELIV);
         env.launcher.nextDeliveryMap.set(COMMIT_DESIGN_1_DELIV, COMMIT_BUILD_1_DELIV);
-        env.launcher.runChecks = async () => {
+        const origRunChecks = env.launcher.runChecks.bind(env.launcher);
+        env.launcher.runChecks = async (req) => {
           if (c.code === 'throw') throw new Error('接続が切れました');
+          if (c.code === 'count' || c.code === 'attr') {
+            const good = await origRunChecks(req);
+            if (!good.ok) return good;
+            const items =
+              c.code === 'count'
+                ? good.result.items.slice(1)
+                : good.result.items.map((it, i) => (i === 0 ? { ...it, required: !it.required } : it));
+            return { ok: true, result: { ...good.result, items } };
+          }
           return { ok: false, error: { code: c.code, message: '試験用' } };
         };
         await callMcpTool(connB.client, 'submit_deliverable', {

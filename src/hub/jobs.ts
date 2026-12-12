@@ -1801,6 +1801,8 @@ export class JobCoordinator {
           git_exclude: false,
         });
         if (!writeRes.ok) {
+          // 計画停止の待機に入った後の失敗は記録せず、待ちを次の運転へ持ち越す
+          if (!this.canStartNewWork()) return;
           this.recordLaunchFailure(ticket.id, launchId, `write_file_${writeRes.error.code}`, 'not_started');
           closeAbortedReservation('write_file_failed');
           return;
@@ -1840,6 +1842,7 @@ export class JobCoordinator {
             git_exclude: false,
           });
           if (!mcpWriteRes.ok) {
+            if (!this.canStartNewWork()) return;
             this.recordLaunchFailure(ticket.id, launchId, `write_file_${mcpWriteRes.error.code}`, 'not_started');
             closeAbortedReservation('write_file_failed');
             return;
@@ -1861,6 +1864,7 @@ export class JobCoordinator {
             git_exclude: true,
           });
           if (!mcpWriteRes.ok) {
+            if (!this.canStartNewWork()) return;
             this.recordLaunchFailure(ticket.id, launchId, `write_file_${mcpWriteRes.error.code}`, 'not_started');
             closeAbortedReservation('write_file_failed');
             return;

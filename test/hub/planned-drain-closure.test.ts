@@ -294,6 +294,56 @@ async function freePort(): Promise<number> {
   });
 }
 
+describe('Issue 50 持越し：brief.json の書込みの失敗', () => {
+  it('待機入りした後に brief.json の書込みの失敗が戻っても、起動の失敗を記録せず、予約を閉じず・一時停止にもしない', async () => {
+    const tmpDir = makeTempHubDir('nrk-carry-write-');
+    const git = new FakeHubGitPort();
+    const base = new FakeLauncherPort(git);
+    let release: () => void = () => undefined;
+    let entered = false;
+    const launcher: FakeLauncherPort = Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
+      async writeFile(_req: Parameters<FakeLauncherPort['writeFile']>[0]) {
+        entered = true;
+        await new Promise<void>((r) => {
+          release = r;
+        });
+        return { ok: false as const, error: { code: 'internal' as const, message: '試験用の失敗' } };
+      },
+    });
+    const hub = makeHub(tmpDir, launcher, git);
+    try {
+      const workNo = await postAndPropose(hub, 'closure_carry_write');
+      await waitUntil(() => entered);
+      hub.requestDrain();
+      const closing = hub.closeForDrain();
+      await sleep(50);
+      release();
+      await Promise.race([closing, sleep(3000)]);
+      const ro = openLedgerReadOnly(path.join(tmpDir, 'ledger.db'));
+      try {
+        const t = ro.prepare('SELECT state FROM tickets WHERE work_no = ?').get(workNo) as { state: string };
+        assert.notEqual(t.state, 'paused');
+        const res = ro.prepare('SELECT status FROM launch_reservations').all() as Array<{ status: string }>;
+        assert.deepEqual(
+          res.map((r) => r.status),
+          ['waiting'],
+        );
+        assert.equal((ro.prepare('SELECT COUNT(*) AS n FROM launches').get() as { n: number }).n, 0);
+        const run = ro.prepare('SELECT clean_exit_at FROM hub_runs ORDER BY rowid DESC LIMIT 1').get() as {
+          clean_exit_at: string | null;
+        };
+        assert.ok(run.clean_exit_at !== null);
+      } finally {
+        ro.close();
+      }
+    } finally {
+      release();
+      await hub.close().catch(() => undefined);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('Issue 50 C-07・C-08：稼働中の実シグナルと、期限後の判定', () => {
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     it(`C-07: 稼働中の担当がいる運転に実際の ${signal} を送ると、担当の投稿と冪等の再送は通り、新規の起動は止まり、担当が終わると終了コード 0 で閉じる。期限後でも、受付時に有効だった担当は納品できる`, async () => {

@@ -183,7 +183,8 @@ export async function runChecksAndSaveLogs(options: {
   }
 
   if (res.result.items.length !== req.commands.length) {
-    throw new Error('検査結果の項目数が要求と一致しません');
+    // 成功応答の不整合：検査の結果を信頼できず、終了を確認できない扱いにする（設計 2.7 の 5）
+    throw new ChecksEndUnconfirmedError('検査結果の項目数が要求と一致しません');
   }
 
   const decodedOutputs: Buffer[] = [];
@@ -196,9 +197,13 @@ export async function runChecksAndSaveLogs(options: {
       actual.name !== expected.name ||
       actual.required !== expected.required
     ) {
-      throw new Error('検査結果の項目順序または属性が要求と一致しません');
+      throw new ChecksEndUnconfirmedError('検査結果の項目順序または属性が要求と一致しません');
     }
-    decodedOutputs.push(decodeStrictBase64(actual.output_b64));
+    try {
+      decodedOutputs.push(decodeStrictBase64(actual.output_b64));
+    } catch {
+      throw new ChecksEndUnconfirmedError('検査結果の出力を復号できません');
+    }
   }
 
   const targetDir = ensurePrivateDirChain(logRootReal, ['logs', 'checks', options.work_no]);
