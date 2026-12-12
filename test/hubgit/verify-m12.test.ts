@@ -26,6 +26,7 @@ import { runRun } from '../../src/hubgit/verify/m12-2-run.ts';
 import { cleanupItems, decideD1, runCheck } from '../../src/hubgit/verify/m12-3-check.ts';
 import {
   askYesNo,
+  backupRestorable,
   buildOrchestratorInstructions,
   decideStart,
   describeProgress,
@@ -795,6 +796,7 @@ describe('Issue 45 AC-8：ハブの道具の許可（m12 の1本目）', () => {
     const stale: Array<{ name: string; tools: string[] }> = [
       { name: '4つのまま', tools: ['Read', 'Edit', 'Write', 'Bash'] },
       { name: '順が違う', tools: ['mcp__hub', 'Read', 'Edit', 'Write', 'Bash'] },
+      { name: 'カンマを含む1要素', tools: ['Read,Edit,Write,Bash,mcp__hub'] },
     ];
     for (const s of stale) {
       const area = await makeArea();
@@ -842,5 +844,44 @@ describe('Issue 45 AC-8：ハブの道具の許可（m12 の1本目）', () => {
     const { code, fake } = await fullPrepare(area, [false], rosterArgv);
     assert.equal(code, 0, fake.err.join('\n'));
     assert.deepEqual(claudeToolsOf(area.layout.M12.launcherConfig), FIVE_TOOLS);
+  });
+
+  it('AC-8⑦: 旧版の1本目が流れた後の状態から、新版で --reset と編成を替えて流すと、控えを取る行は出ず、5つになり、戻す判定が true', async () => {
+    const GEMINI_H = 'GeminiAPI/gemini-4-hydrogen';
+    const area = await makeArea();
+    const { M12, FILES } = area.layout;
+    // 旧版の1本目が済んだ状態：控え＝元の設定、いまの設定＝旧版の書換え済み（allowed_tools は4つのまま）
+    mkdirSync(M12.hubHome, { recursive: true, mode: 0o700 });
+    copyFileSync(M12.launcherConfig, M12.launcherBackup);
+    const oldEdit = sudoLines(area.layout, true).find((l) => l.includes('process.argv.slice(1)'));
+    assert.ok(oldEdit !== undefined);
+    runSudoLines([oldEdit]);
+    assert.deepEqual(claudeToolsOf(M12.launcherConfig), ['Read', 'Edit', 'Write', 'Bash']);
+    const st = newState();
+    st.config_before_sha256 = sha256OfFile(M12.launcherBackup);
+    st.config_after_sha256 = sha256OfFile(M12.launcherConfig);
+    writeState(FILES.state, st);
+    const beforeAfterHash = st.config_after_sha256;
+
+    const argv = [
+      '--reset',
+      '--roster',
+      `design=claude:default,build=copilot:${GEMINI_H},accept=codex:default`,
+      '--vendor',
+      'build=google',
+    ];
+    const { code, fake } = await fullPrepare(area, [false], argv);
+    assert.equal(code, 0, fake.err.join('\n'));
+    assert.equal(fake.out.filter(isBackupTakeLine).length, 0);
+    assert.ok(fake.out.some((l) => l.startsWith('S-02\t合格')));
+    assert.deepEqual(claudeToolsOf(M12.launcherConfig), FIVE_TOOLS);
+    const cfg = JSON.parse(readFileSync(M12.launcherConfig, 'utf8')) as { clis: { copilot: { models: string[] } } };
+    assert.ok(cfg.clis.copilot.models.includes(GEMINI_H));
+    const after = readState(FILES.state);
+    assert.equal(after?.config_before_sha256, st.config_before_sha256);
+    assert.equal(after?.config_after_sha256, sha256OfFile(M12.launcherConfig));
+    assert.notEqual(after?.config_after_sha256, beforeAfterHash);
+    assert.ok(after !== null);
+    if (after !== null) assert.equal(backupRestorable(area.layout, after), true);
   });
 });

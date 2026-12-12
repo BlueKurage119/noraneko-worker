@@ -291,8 +291,12 @@ async function stage12(ctx: Ctx): Promise<void> {
     );
   }
   const launcherTools = cfg.clis?.claude?.allowed_tools;
-  if (!Array.isArray(launcherTools) || launcherTools.join(',') !== CLAUDE_ALLOWED_TOOLS.join(',')) {
-    const shown = Array.isArray(launcherTools) ? launcherTools.join(',') : '（なし）';
+  const toolsMatch =
+    Array.isArray(launcherTools) &&
+    launcherTools.length === CLAUDE_ALLOWED_TOOLS.length &&
+    launcherTools.every((t, i) => typeof t === 'string' && t === CLAUDE_ALLOWED_TOOLS[i]);
+  if (!toolsMatch) {
+    const shown = Array.isArray(launcherTools) ? launcherTools.map(String).join(',') : '（なし）';
     throw new StopError(
       '1-2',
       `許す一覧が合いません（起動係の設定=${shown}、ハブの側=${CLAUDE_ALLOWED_TOOLS.join(',')}）`,
