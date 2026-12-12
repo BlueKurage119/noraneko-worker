@@ -464,6 +464,9 @@ export async function runRun(env: Run50Env): Promise<number> {
             '製造担当の様子を確かめ、1本目を --new-round で流して別の回にする',
           );
         }
+        io.out(
+          `段2-2：これから、このスクリプトが子ハブ（PID ${hub1.pid}）だけを強制終了します。監督が押すものはありません。担当のプロセスは止めません。Ctrl+C を押さず、そのまま待ってください`,
+        );
         killPid(hub1.pid, 'SIGKILL');
         hub1.killedAt = now().toISOString();
         save();
@@ -684,6 +687,9 @@ export async function runRun(env: Run50Env): Promise<number> {
             'hub.pid と台帳を確かめ、必要なら別の回にする（stop は送っていません）',
           );
         }
+        io.out(
+          '段2-5：これから、このスクリプトが stop を送って計画停止に入れます。監督が押すものはありません。製造担当の納品とハブの終了まで、数分かかることがあります',
+        );
         const res = await runMain(['stop', '--hub-dir', paths.hubDir]);
         ev.stopCode = res.code;
         ev.stopOutput = res.out;
@@ -705,7 +711,7 @@ export async function runRun(env: Run50Env): Promise<number> {
       }
       const proc = procs.get(hub.pid);
       io.out(
-        '担当の納品と、ハブの終了を待ちます（待機中は、新しい起動・検査を始めません）。急ぐ場合は、上の stop の出力の止め方を使ってください。',
+        '担当の納品と、ハブの終了を待ちます（待機中は、新しい起動・検査を始めません）。この確認では、上の stop の出力にある強制終了の行を流さないでください（流すと J-03 が不合格になります）。待つ間、監督が押すものはありません。',
       );
       const exited = await waitFor(
         'ハブの終了',
