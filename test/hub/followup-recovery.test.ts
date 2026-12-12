@@ -13,6 +13,7 @@ import type {
   ResumeStampInput,
   TicketDetailOutput,
 } from '../../src/contracts/ui-api.ts';
+import { hasLegacyBranchUpdateFailure } from '../../src/hub/followups.ts';
 import {
   confirmProcessEnded,
   createHub,
@@ -852,7 +853,7 @@ describe('Issue 50 C-12〜C-16：納品後処理の回復・移行・遷移停�
           (10, 1, '${COMMIT_BUILD_1_DELIV}', 'noraneko-worker', NULL, '${t0}', NULL),
           (11, 2, '${COMMIT_BUILD_1_DELIV}', 'noraneko-worker', 1, '${t0}', '${t0}');
         INSERT INTO operation_log (at, caller_kind, caller_ref, operation, target, result, reject_category, detail)
-        VALUES ('${t0}', 'hub', 'hub', 'branch_advance', 'NRK-0000101', 'rejected', 'transient', '{"reason":"old_fail"}');
+        VALUES ('${t0}', 'hub', 'hub', 'advance_work_branch', 'ticket:1', 'rejected', 'transient', '{"condition":"branch_head_mismatch","expected_commit":"${COMMIT_BUILD_1_DELIV}","observed_commit":null}');
         PRAGMA user_version = 2;
         PRAGMA foreign_keys = ON;
       `);
@@ -1512,4 +1513,61 @@ describe('Issue 50 レビュー2：run-checks の呼出し後に終了を確認�
       }
     });
   }
+});
+
+describe('Issue 50 C-14：実際の旧版の更新失敗記録（advance_work_branch / ticket:<id> / expected_commit）', () => {
+  it('C-14: 旧版が書いた形の記録は、同じチケット・同じ納品コミットだけを拒否の根拠にし、別のチケット・別のコミット・受理済みの記録は根拠にしない', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-c14-legacy-'));
+    try {
+      const env = await createRestartableEnv({ tmpDir });
+      try {
+        const t = env.clock.now();
+        const insert = env.hub.db.prepare(
+          `INSERT INTO operation_log (at, caller_kind, caller_ref, operation, target, result, reject_category, detail)
+           VALUES (?, 'hub', 'hub', ?, ?, ?, ?, ?)`,
+        );
+        // 旧版が書いた形：detail は condition・expected_commit・observed_commit だけ（delivery_id なし）
+        insert.run(
+          t,
+          'advance_work_branch',
+          'ticket:7',
+          'rejected',
+          'transient',
+          JSON.stringify({
+            condition: 'branch_head_mismatch',
+            expected_commit: COMMIT_BUILD_1_DELIV,
+            observed_commit: null,
+          }),
+        );
+        // 受理済みの記録・別の操作名は根拠にしない
+        insert.run(
+          t,
+          'advance_work_branch',
+          'ticket:8',
+          'accepted',
+          null,
+          JSON.stringify({ expected_commit: COMMIT_BUILD_1_DELIV }),
+        );
+        insert.run(
+          t,
+          'branch_advance',
+          'ticket:9',
+          'rejected',
+          'transient',
+          JSON.stringify({ expected_commit: COMMIT_BUILD_1_DELIV }),
+        );
+        const has = (ticketId: number, commit: string) =>
+          hasLegacyBranchUpdateFailure(env.hub.db, ticketId, commit as typeof COMMIT_BUILD_1_DELIV);
+        assert.equal(has(7, COMMIT_BUILD_1_DELIV), true, '同じチケット・同じ納品コミット');
+        assert.equal(has(7, COMMIT_DESIGN_1_DELIV), false, '別の納品コミットは根拠にしない');
+        assert.equal(has(70, COMMIT_BUILD_1_DELIV), false, '別のチケットは根拠にしない');
+        assert.equal(has(8, COMMIT_BUILD_1_DELIV), false, '受理済みの記録は根拠にしない');
+        assert.equal(has(9, COMMIT_BUILD_1_DELIV), false, '旧版の記録の操作名と違う物は根拠にしない');
+      } finally {
+        await closeTestEnv(env, false);
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
