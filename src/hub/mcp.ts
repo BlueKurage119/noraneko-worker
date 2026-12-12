@@ -13,6 +13,7 @@ import {
   type PostContractInput,
   type PostMessageInput,
   type ProposeRosterInput,
+  type ReadDeliverableInput,
   type RegisterInput,
   type SubmitApprovalRequestInput,
   type SubmitDeliverableInput,
@@ -33,6 +34,7 @@ import {
   handlePostContract,
   handlePostMessage,
   handleProposeRoster,
+  handleReadDeliverable,
   handleRegister,
   handleSubmitApprovalRequest,
   handleSubmitDeliverable,
@@ -296,6 +298,9 @@ export function createHubMcpServer(ctx: OperationContext, resolveCaller: () => A
         break;
       case 'wait_for_event':
         env = await handleWaitForEvent(ctx, caller, validatedInput as WaitForEventInput);
+        break;
+      case 'read_deliverable':
+        env = await handleReadDeliverable(ctx, caller, validatedInput as ReadDeliverableInput);
         break;
       default:
         throw new McpError(ErrorCode.InvalidParams, `未知のツールです: ${toolName}`);

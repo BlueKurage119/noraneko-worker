@@ -366,6 +366,10 @@ function createDefaultGitPort(
       const resolved = resolveRepoPort(req.repo_path);
       return resolved.port.readFileAt({ ...req, repo_path: resolved.repoPath });
     },
+    fileSizeAt: (req) => {
+      const resolved = resolveRepoPort(req.repo_path);
+      return resolved.port.fileSizeAt({ ...req, repo_path: resolved.repoPath });
+    },
     prepareMirror: (req) => {
       const resolved = resolveRepoPort(req.repo_path);
       return resolved.port.prepareMirror({ repo_path: resolved.repoPath });

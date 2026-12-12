@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Commit, HubConfig, IsoTime, WorkNo } from '../contracts/common.ts';
 import { type AuthorKind, postKindsByRole, type Role } from '../contracts/domain.ts';
@@ -32,6 +33,8 @@ import type {
   PostMessageInput,
   ProposeRosterHubOutput,
   ProposeRosterInput,
+  ReadDeliverableHubOutput,
+  ReadDeliverableInput,
   RegisterHubOutput,
   RegisterInput,
   SubmitApprovalRequestHubOutput,
@@ -43,7 +46,13 @@ import type {
   WaitForEventHubOutput,
   WaitForEventInput,
 } from '../contracts/mcp-tools.ts';
-import { type BriefPayload, WAIT_FOR_EVENT_MAX_EVENTS } from '../contracts/mcp-tools.ts';
+import {
+  type BriefPayload,
+  READ_DELIVERABLE_MAX_READ_BYTES,
+  READ_DELIVERABLE_MAX_RETURN_BYTES,
+  READ_DELIVERABLE_NOTICE,
+  WAIT_FOR_EVENT_MAX_EVENTS,
+} from '../contracts/mcp-tools.ts';
 import type { HubGitPort, LauncherPort } from '../contracts/ports.ts';
 import type { RejectCategory } from '../contracts/rejection.ts';
 import { type AuthenticatedCaller, evaluateLaunchValidity, type LaunchCaller } from './auth.ts';
@@ -2562,6 +2571,140 @@ export function handleGetBoard(
     });
     return env;
   });
+}
+
+// 返す上限で、文字の途中にならない位置で切る（UTF-8 の継続バイトの手前まで戻る）
+function truncateUtf8(buf: Buffer, maxBytes: number): Buffer {
+  if (buf.length <= maxBytes) return buf;
+  let end = maxBytes;
+  while (end > 0 && ((buf[end] ?? 0) & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end);
+}
+
+// 13. read_deliverable（Issue 18。統括が、受理された納品の版のファイルの本文を読む）
+export async function handleReadDeliverable(
+  ctx: OperationContext,
+  caller: AuthenticatedCaller,
+  input: ReadDeliverableInput,
+): Promise<Envelope<ReadDeliverableHubOutput>> {
+  let successDetail: Record<string, unknown> | null = null;
+
+  const run = async (): Promise<Envelope<ReadDeliverableHubOutput>> => {
+    if (!verifyWorkNo(input.work_no)) {
+      return makeRejectedEnvelope('invalid_input', 'invalid_work_no', '作業番号の検査数字が正しくありません');
+    }
+    if (!RelPath.safeParse(input.path).success) {
+      return makeRejectedEnvelope('invalid_input', 'invalid_path', 'パスが不正です');
+    }
+    const rawTicket = ctx.db.prepare('SELECT * FROM tickets WHERE work_no = ?').get(input.work_no);
+    if (rawTicket === undefined) {
+      return makeRejectedEnvelope('precondition', 'ticket_not_found', `チケット ${input.work_no} が見つかりません`);
+    }
+    const ticket = TicketRow.parse(rawTicket);
+
+    // 受理された版かを照合する（複数あれば id が最大の行）
+    const rawDelivery = ctx.db
+      .prepare(
+        "SELECT * FROM deliveries WHERE ticket_id = ? AND kind = 'deliverable' AND delivery_commit = ? ORDER BY id DESC LIMIT 1",
+      )
+      .get(ticket.id, input.commit);
+    if (rawDelivery === undefined) {
+      const latest = ctx.db
+        .prepare(
+          "SELECT delivery_commit FROM deliveries WHERE ticket_id = ? AND kind = 'deliverable' AND phase = 'design' ORDER BY id DESC LIMIT 1",
+        )
+        .get(ticket.id) as { delivery_commit: Commit | null } | undefined;
+      return makeRejectedEnvelope(
+        'target_mismatch',
+        'commit_not_accepted_delivery',
+        'このチケットで受理された納品の版ではありません',
+        {
+          current_target: {
+            kind: 'commit',
+            field: 'latest_design_delivery',
+            value: latest?.delivery_commit ?? null,
+          },
+        },
+      );
+    }
+    const delivery = DeliveryRow.parse(rawDelivery);
+    const project = ProjectRow.parse(ctx.db.prepare('SELECT * FROM projects WHERE id = ?').get(ticket.project_id));
+
+    // 読む前に大きさを確かめる
+    let size: number | null;
+    try {
+      size = await ctx.git.fileSizeAt({ repo_path: project.repo_path, commit: input.commit, path: input.path });
+    } catch {
+      return makeRejectedEnvelope('precondition', 'not_readable', 'このファイルは読み取れません');
+    }
+    if (size === null) {
+      return makeRejectedEnvelope('precondition', 'path_not_found', 'その版にパスがありません');
+    }
+    if (size > READ_DELIVERABLE_MAX_READ_BYTES) {
+      return makeRejectedEnvelope(
+        'precondition',
+        'too_large',
+        `読込みの上限（${READ_DELIVERABLE_MAX_READ_BYTES} バイト）を超えています`,
+      );
+    }
+
+    let text: string | null;
+    try {
+      text = await ctx.git.readFileAt({ repo_path: project.repo_path, commit: input.commit, path: input.path });
+    } catch {
+      return makeRejectedEnvelope('precondition', 'not_readable', 'このファイルは読み取れません');
+    }
+    if (text === null) {
+      return makeRejectedEnvelope('precondition', 'path_not_found', 'その版にパスがありません');
+    }
+
+    const full = Buffer.from(text, 'utf8');
+    const returned = truncateUtf8(full, READ_DELIVERABLE_MAX_RETURN_BYTES);
+    const truncated = returned.length < full.length;
+    const sha256 = createHash('sha256').update(full).digest('hex');
+    const hub: ReadDeliverableHubOutput = {
+      work_no: input.work_no,
+      commit: input.commit,
+      phase: delivery.phase,
+      delivery_id: delivery.id,
+      bytes: full.length,
+      returned_bytes: returned.length,
+      truncated,
+      sha256,
+      external_index: 0,
+      notice: READ_DELIVERABLE_NOTICE,
+    };
+    successDetail = {
+      commit: input.commit,
+      path: input.path,
+      delivery_id: delivery.id,
+      phase: delivery.phase,
+      bytes: hub.bytes,
+      returned_bytes: hub.returned_bytes,
+      truncated,
+      sha256,
+    };
+    return makeUnchangedEnvelope(hub, [
+      {
+        author_kind: 'assignee',
+        source: `deliverable:${delivery.id}:${input.commit}:${input.path}`,
+        untrusted_text: returned.toString('utf8'),
+      },
+    ]);
+  };
+
+  const env = await run();
+  recordOperationLog(ctx.db, {
+    at: ctx.now(),
+    callerKind: caller.callerKind,
+    callerRef: caller.callerRef,
+    operation: 'read_deliverable',
+    target: input.work_no,
+    result: env.outcome,
+    rejectCategory: env.outcome === 'rejected' ? env.rejection.category : null,
+    detail: env.outcome === 'rejected' ? { condition: env.rejection.condition } : successDetail,
+  });
+  return env;
 }
 
 // 10. submit_approval_request（PR-206）

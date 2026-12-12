@@ -123,6 +123,8 @@ export class FakeHubGitPort implements HubGitPort {
   readonly calls: PortCallRecord[] = [];
   readonly branches = new Map<string, Commit>();
   readonly files = new Map<string, string>();
+  // fileSizeAt の大きさの上書き（8 MiB の上限の試験用。キーは files と同じ `<commit>:<path>`）
+  readonly fileSizeOverrides = new Map<string, number>();
   readonly fetchedRefs = new Map<string, { commit: Commit; parents: Commit[]; trailer: string | null }>();
   readonly mirrorRefs = new Map<string, Commit>();
   failNextFetchCount = 0;
@@ -249,6 +251,15 @@ export class FakeHubGitPort implements HubGitPort {
   async readFileAt(req: { repo_path: string; commit: Commit; path: string }): Promise<string | null> {
     this.calls.push({ port: 'git', op: 'readFileAt', commit: req.commit, detail: { path: req.path } });
     return this.files.get(`${req.commit}:${req.path}`) ?? null;
+  }
+
+  async fileSizeAt(req: { repo_path: string; commit: Commit; path: string }): Promise<number | null> {
+    this.calls.push({ port: 'git', op: 'fileSizeAt', commit: req.commit, detail: { path: req.path } });
+    const key = `${req.commit}:${req.path}`;
+    const override = this.fileSizeOverrides.get(key);
+    if (override !== undefined) return override;
+    const body = this.files.get(key);
+    return body === undefined ? null : Buffer.byteLength(body, 'utf8');
   }
 
   async prepareMirror(req: { repo_path: string }): Promise<{ created: boolean }> {

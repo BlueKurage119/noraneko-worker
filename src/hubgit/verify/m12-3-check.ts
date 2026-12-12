@@ -1,6 +1,17 @@
-import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  type ArtifactGitBody,
+  type ArtifactGitJudgement,
+  type ArtifactReadJudgement,
+  gitCatFileReader,
+  judgeArtifactGit,
+  judgeArtifactRead,
+  type ReadBlob,
+} from './artifact-read.ts';
 import { type BriefReadJudgement, judgeBriefRead, judgeBriefReadAll } from './brief-read.ts';
 import { type FirstCallJudgement, judgeFirstCall, launchOutputMaterials, materialLines } from './first-call.ts';
 import {
@@ -228,6 +239,8 @@ export interface CheckEnv {
   evidenceHome?: string;
   // 控えの名前の日時（試験が固定する）
   now?: () => Date;
+  // J-10 の Git の読取りの差し替え（試験用。省略時は、試験用本線で git cat-file blob を実行する）
+  readBlob?: ReadBlob;
 }
 
 const J_IDS = ['J-01', 'J-02', 'J-03', 'J-04', 'J-05', 'J-06'] as const;
@@ -282,6 +295,52 @@ function showJ08(io: M12Io, j: BriefReadJudgement | null): void {
   for (const l of judgeBriefReadAll(j).lines) io.out(l);
 }
 
+// Issue 18：J-09（承認依頼の前に、道具で本文の全体を載せたこと）を台帳から判定する。台帳が無い・読めないときは null
+export function judgeJ09(env: CheckEnv): ArtifactReadJudgement | null {
+  const { layout } = env;
+  if (!existsSync(layout.FILES.ledger)) return null;
+  let db: Db | undefined;
+  try {
+    db = openLedgerReadOnly(layout.FILES.ledger);
+    return judgeArtifactRead(db);
+  } catch {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
+// J-10（同じ版・同じパスを Git の口でも読めること）。J-09 が判定できない、又は試験用本線のフォルダーが無いときは null
+export function judgeJ10(env: CheckEnv, j09: ArtifactReadJudgement | null): ArtifactGitJudgement | null {
+  const { layout } = env;
+  if (j09 === null) return null;
+  if (env.readBlob === undefined && !existsSync(layout.M12.testRepo)) return null;
+  return judgeArtifactGit(j09, env.readBlob ?? gitCatFileReader(layout.M12.testRepo));
+}
+
+const J09_UNREAD_SUMMARY = '台帳を読めなかったので、承認依頼の前に道具で読んだことを判定していません';
+const J10_UNREAD_SUMMARY =
+  '台帳又は試験用本線を読めなかったので、同じ版・同じパスを Git の口でも読めることを判定していません';
+
+// J-09 と J-10 の記録。判定できないとき（台帳が無い・読めない、試験用本線が無い、--cleanup-only）は「未実行」
+export function j09Items(
+  j09: ArtifactReadJudgement | null,
+  j10: ArtifactGitJudgement | null,
+): Record<string, ItemRecord> {
+  return {
+    'J-09':
+      j09 === null ? { status: '未実行', summary: J09_UNREAD_SUMMARY } : { status: j09.status, summary: j09.summary },
+    'J-10':
+      j10 === null ? { status: '未実行', summary: J10_UNREAD_SUMMARY } : { status: j10.status, summary: j10.summary },
+  };
+}
+
+function showJ09(io: M12Io, j09: ArtifactReadJudgement | null, j10: ArtifactGitJudgement | null): void {
+  for (const [id, it] of Object.entries(j09Items(j09, j10))) io.out(`${id}\t${it.status}\t${it.summary}`);
+  if (j09 !== null) for (const l of j09.lines) io.out(l);
+  if (j10 !== null) for (const l of j10.lines) io.out(l);
+}
+
 function j07Item(j: FirstCallJudgement): ItemRecord {
   return { status: j.status, summary: j.summary };
 }
@@ -297,7 +356,12 @@ function showJ07(io: M12Io, j: FirstCallJudgement | null): void {
 
 // 証拠の控え（設計書 4.5.4）。結果ファイルに J-07a と J-07b の材料を書き足し、結果ファイル・台帳・launch-output/・hub.log を控えの場所へ写す。
 // 片付けの行を出す前に呼ぶ。控えを写せなかったときは、その旨を出して進む（判定は変えない）
-function keepEvidence(env: CheckEnv, state: M12State | null, j07a: FirstCallJudgement | null): void {
+function keepEvidence(
+  env: CheckEnv,
+  state: M12State | null,
+  j07a: FirstCallJudgement | null,
+  bodies: readonly ArtifactGitBody[] = [],
+): void {
   const { layout, io } = env;
   // 控えのホームが渡されていないとき（試験）は、控えを写さない。入口は、実行時のホームを渡す
   const home = env.evidenceHome;
@@ -335,6 +399,23 @@ function keepEvidence(env: CheckEnv, state: M12State | null, j07a: FirstCallJudg
         );
       },
     });
+    // J-10 で読んだ設計書の本文（版とパスが分かる名前）。検収担当が O-1 で、承認依頼の記述と突き合わせる（設計書 6.3）
+    if (bodies.length > 0) {
+      const bodyDir = path.join(dir, 'deliverables');
+      mkdirSync(bodyDir, { recursive: true, mode: 0o700 });
+      chmodSync(bodyDir, 0o700);
+      for (const b of bodies) {
+        // 名前の重なりを避けるため、パスの SHA-256 の先頭12桁を入れる（a/b と a__b が同じ名前にならない）
+        const pathHash = createHash('sha256').update(b.path).digest('hex').slice(0, 12);
+        // 名前が長すぎて書けなくならないよう、パスを置き換えた部分は UTF-8 で150バイト以内に切る（文字の途中では切らない）
+        let tailName = b.path.replaceAll('/', '__');
+        while (Buffer.byteLength(tailName, 'utf8') > 150) tailName = Array.from(tailName).slice(0, -1).join('');
+        const file = path.join(bodyDir, `${b.commit}__${pathHash}__${tailName}`);
+        writeFileSync(file, b.bytes, { mode: 0o600 });
+        chmodSync(file, 0o600);
+      }
+      io.out(`J-10 で読んだ設計書の本文：${bodies.length} 件を、控えの deliverables/ に写しました`);
+    }
     io.out(
       `証拠の控え：${homeRelative(dir, home)}（所有者だけが読めます。片付けの行では消えません。要らなくなったら監督が手で消します）`,
     );
@@ -401,6 +482,12 @@ async function runCleanupOnly(env: CheckEnv): Promise<number> {
     io.out(`${id}\t${it.status}\t${it.summary}`);
     if (state !== null && state.items[id] === undefined) state.items[id] = it;
   }
+  // J-09・J-10 も判定しない（未実行）
+  const j09 = j09Items(null, null);
+  for (const [id, it] of Object.entries(j09)) {
+    io.out(`${id}\t${it.status}\t${it.summary}`);
+    if (state !== null && state.items[id] === undefined) state.items[id] = it;
+  }
   if (state !== null) writeState(FILES.state, state);
   io.out(`== ${stageLabel('3-3')}`);
   showCleanup(layout, state, io);
@@ -437,7 +524,25 @@ function stoppedJ07(env: CheckEnv, state: M12State | null): void {
       writeState(env.layout.FILES.state, state);
     }
   }
-  keepEvidence(env, state, j07a);
+  // J-09・J-10 も、台帳を読めれば、途中で止まった通しでも同じ定義で判定する
+  let bodies: readonly ArtifactGitBody[] = [];
+  if (existsSync(env.layout.FILES.ledger)) {
+    const j09 = judgeJ09(env);
+    const j10 = judgeJ10(env, j09);
+    showJ09(env.io, j09, j10);
+    // 台帳を読めて判定できたときは、J-10 が試験用本線が無くて未実行でも、表示どおり記録する。
+    // 台帳が読めず判定できなかったときは、記録済みの値を保つ（J-08 と同じ）
+    if (state !== null && j09 !== null) {
+      const items = j09Items(j09, j10);
+      for (const id of ['J-09', 'J-10']) {
+        const it = items[id];
+        if (it !== undefined) state.items[id] = it;
+      }
+      writeState(env.layout.FILES.state, state);
+    }
+    bodies = j10?.bodies ?? [];
+  }
+  keepEvidence(env, state, j07a, bodies);
 }
 
 export async function runCheck(env: CheckEnv): Promise<number> {
@@ -514,6 +619,8 @@ export async function runCheck(env: CheckEnv): Promise<number> {
   }
   const j07a = judgeJ07a(env, state, true);
   const j08 = judgeJ08(env, state);
+  const j09 = judgeJ09(env);
+  const j10 = judgeJ10(env, j09);
   const typed = await io.askYesNo(
     '統括へ最初の指示文を貼った後、統括のセッションに何か打ち込みましたか（道具の許可の操作は除く）',
   );
@@ -527,7 +634,8 @@ export async function runCheck(env: CheckEnv): Promise<number> {
   const ordered: Record<string, ItemRecord> = {};
   if (j07a !== null) items['J-07'] = j07Item(j07a);
   Object.assign(items, j08Items(j08));
-  for (const id of ['J-01', 'J-02', 'J-03', 'J-04', 'J-05', 'J-06', 'J-07', 'J-08', 'J-08x']) {
+  Object.assign(items, j09Items(j09, j10));
+  for (const id of ['J-01', 'J-02', 'J-03', 'J-04', 'J-05', 'J-06', 'J-07', 'J-08', 'J-08x', 'J-09', 'J-10']) {
     const it = items[id];
     if (it !== undefined) ordered[id] = it;
   }
@@ -538,6 +646,8 @@ export async function runCheck(env: CheckEnv): Promise<number> {
   else io.out('J-07\t未検証\t台帳を読めなかったので、最初の呼出しを判定していません');
   if (j08 !== null) for (const l of j08.lines) io.out(l);
   for (const l of judgeBriefReadAll(j08).lines) io.out(l);
+  if (j09 !== null) for (const l of j09.lines) io.out(l);
+  if (j10 !== null) for (const l of j10.lines) io.out(l);
 
   io.out(`== ${stageLabel('3-2')}`);
   const d1 = decideD1(ordered);
@@ -546,7 +656,7 @@ export async function runCheck(env: CheckEnv): Promise<number> {
   state.items = { ...state.items, ...ordered };
   state.finished = true;
   writeState(FILES.state, state);
-  keepEvidence(env, state, j07a);
+  keepEvidence(env, state, j07a, j10?.bodies ?? []);
 
   io.out(`== ${stageLabel('3-3')}`);
   showCleanup(layout, state, io);
