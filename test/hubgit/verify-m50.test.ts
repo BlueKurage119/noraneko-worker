@@ -68,7 +68,7 @@ function makeArea(): Area {
   writeFileSync(M12.launcherWrapper, '#!/bin/sh\n');
   const config = {
     clis: {
-      claude: { executable: '/bin/true', models: [] },
+      claude: { executable: '/bin/true', models: [], allowed_tools: ['Read', 'Edit', 'Write', 'Bash'] },
       codex: { executable: '/bin/true', models: [] },
       copilot: { executable: '/bin/true', models: [] },
       agy: { executable: '/bin/true' },
@@ -192,6 +192,10 @@ describe('Issue 50 C-18：実機スクリプト m50-1・m50-2・m50-3', () => {
     // 担当の claude がハブの道具を使えるよう、許す一覧に mcp__hub がある（#45 の m12 と同じ扱い）
     const written = JSON.parse(readFileSync(area.layout.FILES.config, 'utf8'));
     assert.ok(written.worker_runtime.claude_allowed_tools.includes('mcp__hub'));
+    // 起動係の設定（4要素から移行済み）と、ハブの設定の一覧が、順序込みで等しい（起動係は固定引数を順序込みで照合する）
+    const launcherCfg = JSON.parse(readFileSync(area.layout.M12.launcherConfig, 'utf8'));
+    assert.deepEqual(launcherCfg.clis.claude.allowed_tools, ['Read', 'Edit', 'Write', 'Bash', 'mcp__hub']);
+    assert.deepEqual(launcherCfg.clis.claude.allowed_tools, written.worker_runtime.claude_allowed_tools);
     assert.match(readFileSync(area.layout.FILES.instructions, 'utf8'), new RegExp(M50_CHILD_MARKER));
     assert.match(readFileSync(area.layout.FILES.instructions, 'utf8'), /少なくとも 90 秒/);
     // 実行用コピーは、ソースだけで、台帳・設定・認証情報を含まない
@@ -300,6 +304,25 @@ describe('Issue 50 C-18：実機スクリプト m50-1・m50-2・m50-3', () => {
         await runPrepare({ ...baseOptions(area, { probe: async () => 'unknown' as const }), io: fake2.io }),
         1,
       );
+    }
+    // 起動係の claude の許す一覧が、ハブの側と食い違う：mcp__hub が無い・順序が違う・一覧が無いと、1-2 は不合格で止まる
+    for (const [name, tools] of [
+      ['mcp__hub が無い', ['Read', 'Edit', 'Write', 'Bash']],
+      ['順序が違う', ['mcp__hub', 'Read', 'Edit', 'Write', 'Bash']],
+      ['一覧が無い', undefined],
+    ] as const) {
+      const area = makeArea();
+      const sup = supervisorForPrepare(area);
+      const fake = makeIo((prompt, since) => {
+        sup(prompt, since);
+        // 監督の行を流した後で、起動係の設定が食い違った状態にする
+        const cfg = JSON.parse(readFileSync(area.layout.M12.launcherConfig, 'utf8'));
+        if (tools === undefined) delete cfg.clis.claude.allowed_tools;
+        else cfg.clis.claude.allowed_tools = [...tools];
+        writeFileSync(area.layout.M12.launcherConfig, JSON.stringify(cfg));
+      });
+      assert.equal(await runPrepare({ ...baseOptions(area), io: fake.io }), 1, name);
+      assert.match(fake.out.join('\n'), /1-2\t不合格\t.*許す一覧が合いません/, name);
     }
     // 途中停止：sudo の行を流さずに Enter を押すと、1-2 は不合格で止まる。流し直して続けられる
     {

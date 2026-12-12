@@ -12,7 +12,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { hubHomeChmodLine, sudoLines } from './m12-1-prepare.ts';
+import { CLAUDE_ALLOWED_TOOLS, hubHomeChmodLine, sudoLines } from './m12-1-prepare.ts';
 import {
   backupRestoreLine,
   confirmBackupAfterSudo,
@@ -272,7 +272,7 @@ async function stage12(ctx: Ctx): Promise<void> {
     io.out('控えは前の試行のものです。取り直しません');
   }
 
-  const lines = [...sudoLines(layout, plan.action === 'take', M50_ROSTER), ...runnerDirSudoLines(paths)];
+  const lines = [...sudoLines(layout, plan.action === 'take', M50_ROSTER, true), ...runnerDirSudoLines(paths)];
   const bad = runnerDirSudoLines(paths).flatMap((l) => shellLineProblems(l).map((p) => `${p}：${l}`));
   if (bad.length > 0) throw new StopError('1-2', `生成した行に問題があります（${bad.join('。')}）`, 'スクリプトを直す');
   io.out(
@@ -304,7 +304,7 @@ async function stage12(ctx: Ctx): Promise<void> {
 
   let cfg: {
     write_file?: { launch_dir?: string[] };
-    clis?: Record<string, { models?: string[] }>;
+    clis?: Record<string, { models?: string[]; allowed_tools?: string[] }>;
     mirrors?: Array<{ mirror_path: string; source_repo_path: string }>;
   };
   try {
@@ -321,6 +321,20 @@ async function stage12(ctx: Ctx): Promise<void> {
       '1-2',
       `起動係の設定が足りません（写し=${String(mirrorOk)}、brief.json=${String(briefOk)}、モデル=${String(modelOk)}）`,
       '上の起動係の設定を直す行を流し直す',
+    );
+  }
+  // 起動係は、担当の claude の許す一覧を固定の引数として順序込みで照合する。ハブの設定の一覧と同じでないと起動が拒否される
+  const launcherTools = cfg.clis?.claude?.allowed_tools;
+  const toolsMatch =
+    Array.isArray(launcherTools) &&
+    launcherTools.length === CLAUDE_ALLOWED_TOOLS.length &&
+    launcherTools.every((t, i) => typeof t === 'string' && t === CLAUDE_ALLOWED_TOOLS[i]);
+  if (!toolsMatch) {
+    const shown = Array.isArray(launcherTools) ? launcherTools.map(String).join(',') : '（なし）';
+    throw new StopError(
+      '1-2',
+      `許す一覧が合いません（起動係の設定=${shown}、ハブの側=${CLAUDE_ALLOWED_TOOLS.join(',')}）`,
+      '上の起動係の設定を直す行を流し直す。それでも合わなければ、起動係の設定の claude の allowed_tools を監督が確かめる',
     );
   }
   if (!existsSync(FILES.workerHome))
@@ -412,7 +426,7 @@ async function stage12(ctx: Ctx): Promise<void> {
         new Set([path.dirname(node), path.dirname(git), '/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin']),
       ),
       // 担当の claude は、許す一覧に mcp__hub が無いとハブの道具を使えない（#45 の m12 と同じ扱い）。
-      claude_allowed_tools: ['Read', 'Edit', 'Write', 'Bash', 'mcp__hub'],
+      claude_allowed_tools: [...CLAUDE_ALLOWED_TOOLS],
       agy_skip_permissions: true,
     },
   };
