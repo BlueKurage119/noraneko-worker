@@ -32,7 +32,7 @@ const fs = require('node:fs');
   const args = process.argv.slice(2);
   const prompt = args[args.indexOf('-p') + 1];
   const cfg = JSON.parse(fs.readFileSync(args[args.indexOf('--mcp-config') + 1], 'utf8'));
-  const briefPath = prompt.split(' ')[0];
+  const briefPath = prompt.split(/\\s+/).find((w) => w.endsWith('brief.json'));
   const brief = JSON.parse(fs.readFileSync(briefPath, 'utf8'));
   const { Client } = await import(${JSON.stringify(clientUrl)});
   const { StreamableHTTPClientTransport } = await import(${JSON.stringify(transportUrl)});

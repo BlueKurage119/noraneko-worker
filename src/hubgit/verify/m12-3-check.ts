@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { type BriefReadJudgement, judgeBriefRead, judgeBriefReadAll } from './brief-read.ts';
 import { type FirstCallJudgement, judgeFirstCall, launchOutputMaterials, materialLines } from './first-call.ts';
 import {
   backupRestorable,
@@ -247,6 +248,40 @@ function judgeJ07a(env: CheckEnv, state: M12State | null, completed: boolean): F
   }
 }
 
+// Issue 40：J-08（依頼票を応答に載せたこと）を台帳から判定する。台帳が無い・読めないときは null
+function judgeJ08(env: CheckEnv, state: M12State | null): BriefReadJudgement | null {
+  const { layout } = env;
+  if (!existsSync(layout.FILES.ledger)) return null;
+  const clis = [...new Set(Object.values(rosterOf(state)).map((s) => s.cli))];
+  let db: Db | undefined;
+  try {
+    db = openLedgerReadOnly(layout.FILES.ledger);
+    return judgeBriefRead(db, clis);
+  } catch {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
+const J08_UNREAD_SUMMARY = '台帳を読めなかったので、依頼票を載せたことを判定していません';
+
+// J-08 と J-08x の記録。台帳を読めないとき、J-08 は「未実行」。J-08x は常に「未検証」（合格を出す道は無い）
+function j08Items(j: BriefReadJudgement | null): Record<string, ItemRecord> {
+  const all = judgeBriefReadAll(j);
+  return {
+    'J-08': j === null ? { status: '未実行', summary: J08_UNREAD_SUMMARY } : { status: j.status, summary: j.summary },
+    'J-08x': { status: all.status, summary: all.summary },
+  };
+}
+
+function showJ08(io: M12Io, j: BriefReadJudgement | null): void {
+  const items = j08Items(j);
+  for (const [id, it] of Object.entries(items)) io.out(`${id}\t${it.status}\t${it.summary}`);
+  if (j !== null) for (const l of j.lines) io.out(l);
+  for (const l of judgeBriefReadAll(j).lines) io.out(l);
+}
+
 function j07Item(j: FirstCallJudgement): ItemRecord {
   return { status: j.status, summary: j.summary };
 }
@@ -360,6 +395,13 @@ async function runCleanupOnly(env: CheckEnv): Promise<number> {
     }
     keepEvidence(env, state, j07a);
   }
+  // J-08 は判定しない（未実行）。J-08x は常に未検証
+  const j08 = j08Items(null);
+  for (const [id, it] of Object.entries(j08)) {
+    io.out(`${id}\t${it.status}\t${it.summary}`);
+    if (state !== null && state.items[id] === undefined) state.items[id] = it;
+  }
+  if (state !== null) writeState(FILES.state, state);
   io.out(`== ${stageLabel('3-3')}`);
   showCleanup(layout, state, io);
   return 1;
@@ -383,6 +425,15 @@ function stoppedJ07(env: CheckEnv, state: M12State | null): void {
     showJ07(env.io, j07a);
     if (state !== null && j07a !== null) {
       state.items['J-07'] = j07Item(j07a);
+      writeState(env.layout.FILES.state, state);
+    }
+  }
+  // J-08 は、台帳を読めれば、途中で止まった通しでも同じ定義で判定する
+  if (existsSync(env.layout.FILES.ledger)) {
+    const j08 = judgeJ08(env, state);
+    showJ08(env.io, j08);
+    if (state !== null && j08 !== null) {
+      Object.assign(state.items, j08Items(j08));
       writeState(env.layout.FILES.state, state);
     }
   }
@@ -462,6 +513,7 @@ export async function runCheck(env: CheckEnv): Promise<number> {
     db.close();
   }
   const j07a = judgeJ07a(env, state, true);
+  const j08 = judgeJ08(env, state);
   const typed = await io.askYesNo(
     '統括へ最初の指示文を貼った後、統括のセッションに何か打ち込みましたか（道具の許可の操作は除く）',
   );
@@ -474,7 +526,8 @@ export async function runCheck(env: CheckEnv): Promise<number> {
   };
   const ordered: Record<string, ItemRecord> = {};
   if (j07a !== null) items['J-07'] = j07Item(j07a);
-  for (const id of ['J-01', 'J-02', 'J-03', 'J-04', 'J-05', 'J-06', 'J-07']) {
+  Object.assign(items, j08Items(j08));
+  for (const id of ['J-01', 'J-02', 'J-03', 'J-04', 'J-05', 'J-06', 'J-07', 'J-08', 'J-08x']) {
     const it = items[id];
     if (it !== undefined) ordered[id] = it;
   }
@@ -483,6 +536,8 @@ export async function runCheck(env: CheckEnv): Promise<number> {
   }
   if (j07a !== null) for (const l of j07a.lines) io.out(l);
   else io.out('J-07\t未検証\t台帳を読めなかったので、最初の呼出しを判定していません');
+  if (j08 !== null) for (const l of j08.lines) io.out(l);
+  for (const l of judgeBriefReadAll(j08).lines) io.out(l);
 
   io.out(`== ${stageLabel('3-2')}`);
   const d1 = decideD1(ordered);

@@ -43,11 +43,12 @@ import type {
   WaitForEventHubOutput,
   WaitForEventInput,
 } from '../contracts/mcp-tools.ts';
-import { WAIT_FOR_EVENT_MAX_EVENTS } from '../contracts/mcp-tools.ts';
+import { type BriefPayload, WAIT_FOR_EVENT_MAX_EVENTS } from '../contracts/mcp-tools.ts';
 import type { HubGitPort, LauncherPort } from '../contracts/ports.ts';
 import type { RejectCategory } from '../contracts/rejection.ts';
 import { type AuthenticatedCaller, evaluateLaunchValidity, type LaunchCaller } from './auth.ts';
 import { projectBoardThreadOrQueue, projectBoardTickets } from './board.ts';
+import { attachBriefToEnvelope, briefDetail } from './brief.ts';
 import { appendApprovalRecord, ChainCorruptionError, computeIdempotencyDigest } from './chain.ts';
 import type { HubEvents } from './events.ts';
 import { type FreezeInfo, isTicketFrozen } from './freeze.ts';
@@ -284,6 +285,18 @@ function recordAsyncPreReject<T>(
   return { kind: 'done', env };
 }
 
+// accepted / unchanged の応答に依頼票を付け、operation_log の detail に足す印を返す（付ける対象でなければ何もしない）
+function withBriefAttached<T>(
+  env: Envelope<T>,
+  briefContent: (() => string | undefined) | undefined,
+): { env: Envelope<T>; detail: Record<string, unknown> | null } {
+  if (briefContent === undefined || (env.outcome !== 'accepted' && env.outcome !== 'unchanged')) {
+    return { env, detail: null };
+  }
+  const attached = attachBriefToEnvelope(env as Envelope<{ brief?: BriefPayload | undefined }>, briefContent());
+  return { env: attached.env as Envelope<T>, detail: briefDetail(attached.result) };
+}
+
 // トランザクション内で冪等キーを確保し、コールバックを実行・保存する（外部処理を伴わない操作用）
 function executeIdempotentSync<T>(
   ctx: OperationContext,
@@ -293,6 +306,8 @@ function executeIdempotentSync<T>(
   rawInputWithoutKey: unknown,
   targetForLog: string | null,
   fn: () => Envelope<T>,
+  // 依頼票を付ける（Issue 40）。付けるのは冪等の記録の外側で、記録（response_json）には入れない
+  briefContent?: () => string | undefined,
 ): Envelope<T> {
   const digest = computeIdempotencyDigest(operation, rawInputWithoutKey);
   const now = ctx.now();
@@ -342,6 +357,7 @@ function executeIdempotentSync<T>(
 
       if (idem.kind === 'cached') {
         const parsed = JSON.parse(idem.responseJson) as Envelope<T>;
+        const withBrief = withBriefAttached(parsed, briefContent);
         recordOperationLog(ctx.db, {
           at: now,
           callerKind: caller.callerKind,
@@ -350,9 +366,9 @@ function executeIdempotentSync<T>(
           target: targetForLog,
           result: parsed.outcome === 'rejected' ? 'rejected' : parsed.outcome,
           rejectCategory: parsed.outcome === 'rejected' ? parsed.rejection.category : null,
-          detail: { cached: true },
+          detail: { cached: true, ...withBrief.detail },
         });
-        return parsed;
+        return withBrief.env;
       }
 
       const env = fn();
@@ -375,6 +391,7 @@ function executeIdempotentSync<T>(
         });
       }
 
+      const withBrief = withBriefAttached(env, briefContent);
       recordOperationLog(ctx.db, {
         at: now,
         callerKind: caller.callerKind,
@@ -383,10 +400,10 @@ function executeIdempotentSync<T>(
         target: targetForLog,
         result: env.outcome,
         rejectCategory: env.outcome === 'rejected' ? env.rejection.category : null,
-        detail: env.outcome === 'rejected' ? { condition: env.rejection.condition } : null,
+        detail: env.outcome === 'rejected' ? { condition: env.rejection.condition } : withBrief.detail,
       });
 
-      return env;
+      return withBrief.env;
     });
   } catch (err) {
     if (err instanceof ChainCorruptionError) {
@@ -910,99 +927,110 @@ export function handleClaimContract(
     return answerOnlyRejection('claim_contract');
   }
   const { idempotency_key: idemKey, ...rest } = input;
-  return executeIdempotentSync(ctx, caller, 'claim_contract', idemKey, rest, `launch:${caller.launch.id}`, () => {
-    const ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
-    const frozen = checkTicketAcceptable(ctx, ticket);
-    if (frozen !== null) return frozen;
+  return executeIdempotentSync(
+    ctx,
+    caller,
+    'claim_contract',
+    idemKey,
+    rest,
+    `launch:${caller.launch.id}`,
+    () => {
+      const ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
+      const frozen = checkTicketAcceptable(ctx, ticket);
+      if (frozen !== null) return frozen;
 
-    const latestRoster = getLatestRosterWithSlots(ctx.db, ticket.id);
-    if (latestRoster === null || latestRoster.roster.id !== caller.roster.id) {
-      return makeRejectedEnvelope('precondition', 'roster_not_latest', '最新編成の枠ではありません');
-    }
-    if (caller.slot.phase !== 'design' && !isRosterApprovalValid(ctx.db, latestRoster.roster)) {
-      return makeRejectedEnvelope('precondition', 'roster_not_approved', '編成が監督により承認されていません');
-    }
+      const latestRoster = getLatestRosterWithSlots(ctx.db, ticket.id);
+      if (latestRoster === null || latestRoster.roster.id !== caller.roster.id) {
+        return makeRejectedEnvelope('precondition', 'roster_not_latest', '最新編成の枠ではありません');
+      }
+      if (caller.slot.phase !== 'design' && !isRosterApprovalValid(ctx.db, latestRoster.roster)) {
+        return makeRejectedEnvelope('precondition', 'roster_not_approved', '編成が監督により承認されていません');
+      }
 
-    const rawClone = ctx.db
-      .prepare('SELECT * FROM clones WHERE slot_id = ? AND discarded_at IS NULL')
-      .get(caller.slot.id);
-    if (rawClone === undefined) {
-      return makeRejectedEnvelope('precondition', 'clone_not_ready', '作業クローンが準備されていません');
-    }
-    const clone = CloneRow.parse(rawClone);
+      const rawClone = ctx.db
+        .prepare('SELECT * FROM clones WHERE slot_id = ? AND discarded_at IS NULL')
+        .get(caller.slot.id);
+      if (rawClone === undefined) {
+        return makeRejectedEnvelope('precondition', 'clone_not_ready', '作業クローンが準備されていません');
+      }
+      const clone = CloneRow.parse(rawClone);
 
-    const assignee = AssigneeRow.parse(ctx.db.prepare('SELECT * FROM assignees WHERE id = ?').get(caller.assignee.id));
+      const assignee = AssigneeRow.parse(
+        ctx.db.prepare('SELECT * FROM assignees WHERE id = ?').get(caller.assignee.id),
+      );
 
-    // 同じ枠に既に別の有効担当がいるか確認
-    const otherClaimed = ctx.db
-      .prepare('SELECT id FROM assignees WHERE slot_id = ? AND claimed_at IS NOT NULL AND id != ? LIMIT 1')
-      .get(caller.slot.id, assignee.id);
-    if (otherClaimed !== undefined) {
-      return makeRejectedEnvelope('independence', 'slot_already_claimed', 'この枠は既に他の担当が受注しています');
-    }
+      // 同じ枠に既に別の有効担当がいるか確認
+      const otherClaimed = ctx.db
+        .prepare('SELECT id FROM assignees WHERE slot_id = ? AND claimed_at IS NOT NULL AND id != ? LIMIT 1')
+        .get(caller.slot.id, assignee.id);
+      if (otherClaimed !== undefined) {
+        return makeRejectedEnvelope('independence', 'slot_already_claimed', 'この枠は既に他の担当が受注しています');
+      }
 
-    // 相ごとの状態確認
-    const phase = caller.slot.phase;
-    if (phase === 'design') {
-      const valid = ticket.state === 'opened' || (ticket.state === 'designing' && assignee.claimed_at !== null);
-      if (!valid) {
-        return makeRejectedEnvelope('state_mismatch', 'state_not_claimable', '設計を受注できる状態ではありません', {
-          current_state: ticket.state,
+      // 相ごとの状態確認
+      const phase = caller.slot.phase;
+      if (phase === 'design') {
+        const valid = ticket.state === 'opened' || (ticket.state === 'designing' && assignee.claimed_at !== null);
+        if (!valid) {
+          return makeRejectedEnvelope('state_mismatch', 'state_not_claimable', '設計を受注できる状態ではありません', {
+            current_state: ticket.state,
+          });
+        }
+      } else if (phase === 'build') {
+        if (ticket.state !== 'building') {
+          return makeRejectedEnvelope('state_mismatch', 'state_not_building', '製造を受注できる状態ではありません', {
+            current_state: ticket.state,
+          });
+        }
+      } else if (phase === 'accept') {
+        if (ticket.state !== 'accepting') {
+          return makeRejectedEnvelope('state_mismatch', 'state_not_accepting', '検収を受注できる状態ではありません', {
+            current_state: ticket.state,
+          });
+        }
+      }
+
+      if (assignee.claimed_at !== null) {
+        return makeUnchangedEnvelope<ClaimContractHubOutput>({
+          clone_path: clone.path,
+          work_branch: ticket.work_branch,
+          base_branch: ticket.base_branch,
+          state: ticket.state,
+          transition_no: null,
         });
       }
-    } else if (phase === 'build') {
-      if (ticket.state !== 'building') {
-        return makeRejectedEnvelope('state_mismatch', 'state_not_building', '製造を受注できる状態ではありません', {
-          current_state: ticket.state,
-        });
-      }
-    } else if (phase === 'accept') {
-      if (ticket.state !== 'accepting') {
-        return makeRejectedEnvelope('state_mismatch', 'state_not_accepting', '検収を受注できる状態ではありません', {
-          current_state: ticket.state,
-        });
-      }
-    }
 
-    if (assignee.claimed_at !== null) {
-      return makeUnchangedEnvelope<ClaimContractHubOutput>({
+      const now = ctx.now();
+      ctx.db
+        .prepare('UPDATE assignees SET claimed_at = ?, claimed_launch_id = ? WHERE id = ?')
+        .run(now, caller.launch.id, assignee.id);
+
+      const transitionNo = phase === 'design' && ticket.state === 'opened' ? 2 : 29;
+      const toState = transitionNo === 2 ? 'designing' : ticket.state;
+
+      applyTransition(ctx.db, {
+        ticketId: ticket.id,
+        transitionNo,
+        operation: 'claim_contract',
+        actor: 'slot_assignee',
+        toState,
+        actorKind: 'assignee',
+        actorRef: String(assignee.id),
+        evidenceKind: null,
+        evidenceRef: null,
+        at: now,
+      });
+
+      return makeAcceptedEnvelope<ClaimContractHubOutput>({
         clone_path: clone.path,
         work_branch: ticket.work_branch,
         base_branch: ticket.base_branch,
-        state: ticket.state,
-        transition_no: null,
+        state: toState,
+        transition_no: transitionNo,
       });
-    }
-
-    const now = ctx.now();
-    ctx.db
-      .prepare('UPDATE assignees SET claimed_at = ?, claimed_launch_id = ? WHERE id = ?')
-      .run(now, caller.launch.id, assignee.id);
-
-    const transitionNo = phase === 'design' && ticket.state === 'opened' ? 2 : 29;
-    const toState = transitionNo === 2 ? 'designing' : ticket.state;
-
-    applyTransition(ctx.db, {
-      ticketId: ticket.id,
-      transitionNo,
-      operation: 'claim_contract',
-      actor: 'slot_assignee',
-      toState,
-      actorKind: 'assignee',
-      actorRef: String(assignee.id),
-      evidenceKind: null,
-      evidenceRef: null,
-      at: now,
-    });
-
-    return makeAcceptedEnvelope<ClaimContractHubOutput>({
-      clone_path: clone.path,
-      work_branch: ticket.work_branch,
-      base_branch: ticket.base_branch,
-      state: toState,
-      transition_no: transitionNo,
-    });
-  });
+    },
+    () => ctx.jobs.getBrief(caller.launch.id),
+  );
 }
 
 // 5. submit_deliverable（PR-204）
@@ -2470,6 +2498,7 @@ export function handleGetBoard(
   return withImmediateTransaction(ctx.db, () => {
     let env: Envelope<GetBoardHubOutput>;
     let target: string | null = null;
+    let briefLog: Record<string, unknown> | null = null;
 
     if (caller.kind === 'orchestrator') {
       const orchInput = input as GetBoardOrchestratorInput;
@@ -2510,6 +2539,15 @@ export function handleGetBoard(
         ...(assInput.scope === 'my_queue' ? { filterRole: caller.role as Role } : {}),
       });
       env = makeUnchangedEnvelope(proj.hub, proj.external);
+      // 回答の起動の scope=thread だけに、依頼票を付ける（Issue 40）
+      if (caller.kind === 'launch' && caller.launch.purpose === 'answer' && assInput.scope === 'thread') {
+        const attached = attachBriefToEnvelope(
+          env as Envelope<{ brief?: BriefPayload | undefined }>,
+          ctx.jobs.getBrief(caller.launch.id),
+        );
+        env = attached.env as Envelope<GetBoardHubOutput>;
+        briefLog = briefDetail(attached.result);
+      }
     }
 
     recordOperationLog(ctx.db, {
@@ -2520,7 +2558,7 @@ export function handleGetBoard(
       target,
       result: env.outcome,
       rejectCategory: env.outcome === 'rejected' ? env.rejection.category : null,
-      detail: null,
+      detail: briefLog,
     });
     return env;
   });

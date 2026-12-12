@@ -569,3 +569,83 @@ describe('Issue 17 AC-A10：J-07 の組立てと控え', () => {
     assert.ok(!existsSync(path.join(area.home, '.noraneko-verify')));
   });
 });
+
+// ---- Issue 40：3本目の J-08・J-08x の組立て ----
+
+describe('Issue 40：3本目の J-08・J-08x', () => {
+  function addBriefLog(db: DatabaseSync, launchId: number, operation: string, detail: Record<string, unknown> | null) {
+    recordOperationLog(db, {
+      at: '2026-12-11T00:00:00.000Z',
+      callerKind: 'launch',
+      callerRef: String(launchId),
+      operation,
+      target: `launch:${launchId}`,
+      result: 'accepted',
+      rejectCategory: null,
+      detail,
+    });
+  }
+
+  it('完走した通し：載せそこねがあれば J-08 は不合格、無ければ不合格にならない。J-08x は常に未検証', async () => {
+    for (const missed of [false, true]) {
+      const area = makeArea();
+      writeFinishedState(area, '完了');
+      writeLedger(area, (db) => {
+        coveredLedger(db);
+        addBriefLog(db, 1, 'claim_contract', missed ? { brief_omitted: 'not_found' } : { brief_attached: 100 });
+        addBriefLog(db, 2, 'get_board', { brief_attached: 100 });
+        addBriefLog(db, 3, 'claim_contract', { brief_attached: 100 });
+      });
+      const fake = fakeIo([false]);
+      await runCheck({ ...NO_NETWORK, layout: area.layout, argv: [], io: fake.io, evidenceHome: area.home, now: NOW });
+      const state = readState(area.layout.FILES.state);
+      assert.ok(state !== null);
+      // 載せそこねが無ければ、不合格にならない（充てた CLI の覆いの欠けがあれば未検証）
+      if (missed) assert.equal(state.items['J-08']?.status, '不合格');
+      else assert.notEqual(state.items['J-08']?.status, '不合格');
+      assert.equal(state.items['J-08x']?.status, '未検証');
+      assert.ok(fake.out.some((l) => l.startsWith('J-08\t')));
+      assert.ok(fake.out.some((l) => l.startsWith('J-08x\t未検証\t')));
+    }
+  });
+
+  it('途中で止まった通しでも、台帳を読めれば J-08 を判定する。--cleanup-only では J-08 は未実行、J-08x は未検証', async () => {
+    const stopped = makeArea();
+    writeFinishedState(stopped, '止まった');
+    writeLedger(stopped, (db) => {
+      coveredLedger(db);
+      addBriefLog(db, 1, 'claim_contract', { brief_omitted: 'not_found' });
+    });
+    const fake1 = fakeIo();
+    await runCheck({
+      ...NO_NETWORK,
+      layout: stopped.layout,
+      argv: [],
+      io: fake1.io,
+      evidenceHome: stopped.home,
+      now: NOW,
+    });
+    const s1 = readState(stopped.layout.FILES.state);
+    assert.equal(s1?.items['J-08']?.status, '不合格');
+    assert.equal(s1?.items['J-08x']?.status, '未検証');
+
+    const only = makeArea();
+    writeFinishedState(only, '完了');
+    writeLedger(only, (db) => {
+      coveredLedger(db);
+      addBriefLog(db, 1, 'claim_contract', { brief_attached: 100 });
+    });
+    const fake2 = fakeIo();
+    await runCheck({
+      ...NO_NETWORK,
+      layout: only.layout,
+      argv: ['--cleanup-only'],
+      io: fake2.io,
+      evidenceHome: only.home,
+      now: NOW,
+    });
+    const s2 = readState(only.layout.FILES.state);
+    assert.equal(s2?.items['J-08']?.status, '未実行');
+    assert.equal(s2?.items['J-08x']?.status, '未検証');
+  });
+});
