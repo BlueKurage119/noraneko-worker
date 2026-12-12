@@ -1147,6 +1147,180 @@ describe('Issue 50 C-03〜C-06：台帳起点の予約・競合・排他', () =>
   });
 });
 
+describe('Issue 50 C-03：確定の境界（準備完了後・起動行確定前、起動行確定後・呼出し前）', () => {
+  const slots = [
+    { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+    { phase: 'build', cli: 'codex', model: 'gpt-5' },
+    { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+  ];
+
+  // 準備（クローン作成・AGENTS.md 検証・launch_prepare の記録）が済み、brief.json の書込みで止まったまま中断した状態を作る
+  async function stopAfterPrepare(
+    env: TestHubEnv,
+    suffix: string,
+  ): Promise<{ workNo: WorkNo; preparedId: number; release: () => void }> {
+    let entered = false;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    env.launcher.writeFile = async () => {
+      entered = true;
+      await gate;
+      return { ok: false as const, error: { code: 'internal' as const, message: '試験の後始末' } };
+    };
+    const post = await callMcpTool<{ work_no: WorkNo }>(env.orch.client, 'post_contract', {
+      idempotency_key: nextKey(env, `post_${suffix}`),
+      project: 'demo',
+      requirement: `要件 ${suffix}`,
+      acceptance: ['条件'],
+    });
+    if (post.outcome !== 'accepted') throw new Error('post');
+    await callMcpTool(env.orch.client, 'propose_roster', {
+      idempotency_key: nextKey(env, `roster_${suffix}`),
+      work_no: post.hub.work_no,
+      slots,
+    });
+    await waitUntil(() => entered);
+    const prep = env.hub.db.prepare("SELECT target FROM operation_log WHERE operation = 'launch_prepare'").get() as {
+      target: string;
+    };
+    return { workNo: post.hub.work_no, preparedId: Number(prep.target.slice('launch:'.length)), release };
+  }
+
+  it('C-03: 準備完了後・起動行確定前の中断：起動行はまだ無く、予約は待ちのまま。次の運転で、同じ場所が空なら1回だけ新しい起動番号で起動する', async () => {
+    const env = await createRestartableEnv();
+    let release: () => void = () => undefined;
+    try {
+      const prepared = await stopAfterPrepare(env, 'c03_pre_ok');
+      const { workNo, preparedId } = prepared;
+      release = prepared.release;
+      assert.equal((env.hub.db.prepare('SELECT COUNT(*) AS n FROM launches').get() as { n: number }).n, 0);
+      const resBefore = env.hub.db.prepare('SELECT status, launch_id FROM launch_reservations').get() as {
+        status: string;
+        launch_id: number | null;
+      };
+      assert.equal(resBefore.status, 'waiting');
+      assert.equal(resBefore.launch_id, null);
+
+      const r = reopenHubRaw(env);
+      try {
+        await r.hub.jobs.drainJobs();
+        assert.equal(r.launcher.launched.length, 1, '1回だけ起動する');
+        assert.ok((r.launcher.launched[0]?.launchId ?? 0) > preparedId, '準備記録の番号を再利用しない');
+        const res = r.hub.db.prepare('SELECT status, launch_id FROM launch_reservations').get() as {
+          status: string;
+          launch_id: number;
+        };
+        assert.equal(res.status, 'launched');
+        assert.equal(res.launch_id, r.launcher.launched[0]?.launchId);
+        assert.equal((r.hub.db.prepare('SELECT COUNT(*) AS n FROM launches').get() as { n: number }).n, 1);
+        assert.notEqual(
+          (r.hub.db.prepare('SELECT state FROM tickets WHERE work_no = ?').get(workNo) as { state: string }).state,
+          'paused',
+        );
+      } finally {
+        for (const l of r.launcher.launched) l.resolveExit?.({ type: 'exit', code: null, signal: 'SIGKILL' });
+        await r.hub.close();
+      }
+    } finally {
+      release();
+      await closeTestEnv(env);
+    }
+  });
+
+  it('C-03: 準備完了後・起動行確定前の中断で、同じ場所に準備物が残っていれば、起動せず一時停止（cli_failure）し、起動行を作らない', async () => {
+    const env = await createRestartableEnv();
+    let release: () => void = () => undefined;
+    try {
+      const prepared = await stopAfterPrepare(env, 'c03_pre_occ');
+      const { workNo } = prepared;
+      release = prepared.release;
+      const next = new FakeLauncherPort(env.git);
+      next.strictClonePaths = true;
+      for (const c of env.launcher.clones.keys()) next.occupiedClonePaths.add(c);
+      const r = reopenHubRaw(env, { launcher: next });
+      try {
+        await r.hub.jobs.drainJobs();
+        assert.equal(next.launched.length, 0);
+        assert.equal((r.hub.db.prepare('SELECT COUNT(*) AS n FROM launches').get() as { n: number }).n, 0);
+        const t = r.hub.db.prepare('SELECT state, pause_reasons_json FROM tickets WHERE work_no = ?').get(workNo) as {
+          state: string;
+          pause_reasons_json: string;
+        };
+        assert.equal(t.state, 'paused');
+        assert.deepEqual(JSON.parse(t.pause_reasons_json), ['cli_failure']);
+      } finally {
+        await r.hub.close();
+      }
+    } finally {
+      release();
+      await closeTestEnv(env);
+    }
+  });
+
+  it('C-03: 起動行確定後・起動係の started の前の中断：予約は launched のまま再送せず、起動行は hub_restart で終了未確認になり、チケットは一時停止する', async () => {
+    const env = await createRestartableEnv();
+    let releaseLaunch: () => void = () => undefined;
+    try {
+      // 起動係が started を返す前に止まる（pgid・開始時刻は台帳に無い）
+      let called = 0;
+      const launchGate = new Promise<void>((r) => {
+        releaseLaunch = r;
+      });
+      env.launcher.launchCli = async () => {
+        called += 1;
+        await launchGate;
+        return { ok: true as const, result: { exit: { type: 'exit' as const, code: 0, signal: null } } };
+      };
+      const post = await callMcpTool<{ work_no: WorkNo }>(env.orch.client, 'post_contract', {
+        idempotency_key: nextKey(env, 'post_c03_post'),
+        project: 'demo',
+        requirement: '要件 c03_post',
+        acceptance: ['条件'],
+      });
+      if (post.outcome !== 'accepted') throw new Error('post');
+      const workNo = post.hub.work_no;
+      await callMcpTool(env.orch.client, 'propose_roster', {
+        idempotency_key: nextKey(env, 'roster_c03_post'),
+        work_no: workNo,
+        slots,
+      });
+      await waitUntil(() => called === 1);
+      const launch = env.hub.db.prepare('SELECT id, pgid, ended_at FROM launches').get() as {
+        id: number;
+        pgid: number | null;
+        ended_at: string | null;
+      };
+      assert.equal(launch.pgid, null);
+      assert.equal(launch.ended_at, null);
+
+      const r = reopenHubRaw(env);
+      try {
+        await r.hub.jobs.drainJobs();
+        assert.equal(r.launcher.launched.length, 0, '同じ予約を送り直さない');
+        const res = r.hub.db.prepare('SELECT status, launch_id FROM launch_reservations').get() as {
+          status: string;
+          launch_id: number;
+        };
+        assert.equal(res.status, 'launched');
+        assert.equal(res.launch_id, launch.id);
+        const unc = r.hub.db
+          .prepare('SELECT reason FROM launch_end_unconfirmed WHERE launch_id = ?')
+          .get(launch.id) as { reason: string };
+        assert.equal(unc.reason, 'hub_restart');
+        const t = r.hub.db.prepare('SELECT state FROM tickets WHERE work_no = ?').get(workNo) as { state: string };
+        assert.equal(t.state, 'paused');
+      } finally {
+        await r.hub.close();
+      }
+    } finally {
+      releaseLaunch();
+      await closeTestEnv(env);
+    }
+  });
+});
+
 describe('Issue 50 C-09・C-11：終了確認の解決・周期走査と、台帳版3移行', () => {
   it('C-09: 同一チケット 2起動の終了未確認、停止中・運転中の確認、重複・拒否条件、周期1秒走査の自動拾い', async () => {
     const env = await createRestartableEnv({ startTimers: true });
