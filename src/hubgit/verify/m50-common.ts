@@ -693,7 +693,7 @@ export function shellLineProblems(line: string): string[] {
 export function runnerDirSudoLines(paths: M50Paths): string[] {
   return [
     `sudo mkdir -p ${paths.runnerDir}`,
-    `sudo chown "\${USER}:staff" ${paths.runnerDir}`,
+    `sudo chown "$(id -un):staff" ${paths.runnerDir}`,
     `sudo chmod 0755 ${paths.runnerDir}`,
   ];
 }
