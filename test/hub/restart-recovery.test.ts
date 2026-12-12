@@ -392,13 +392,18 @@ describe('Issue 50 C-01〜C-02：起動時の照合と再開・凍結撤去', ()
         for (const w of [wA, wB, wC, wD]) {
           const n = r1.hub.db
             .prepare(
-              `SELECT to_json FROM posts
+              `SELECT to_json, summary FROM posts
                WHERE ticket_id = (SELECT id FROM tickets WHERE work_no = ?)
                  AND kind = 'notice' AND summary LIKE '%照合対象がある%'`,
             )
-            .get(w) as { to_json: string } | undefined;
+            .get(w) as { to_json: string; summary: string } | undefined;
           assert.ok(n !== undefined, `${w}: 通知が必要`);
           assert.deepEqual(JSON.parse(n.to_json), ['orchestrator', 'supervisor']);
+          // 本文：作業番号・停止前の状態・対象の枠と起動番号。元から一時停止中でも、停止前の状態に paused を出さない
+          assert.ok(n.summary.includes(w), n.summary);
+          assert.match(n.summary, /停止前の状態：[^（]+（[a-z_]+）/, n.summary);
+          assert.doesNotMatch(n.summary, /停止前の状態：[^（]+（paused）/, `${w}: ${n.summary}`);
+          assert.match(n.summary, /枠 #\d+.*起動 #\d+/, n.summary);
         }
 
         // 旧 in_progress が rejected (not_accepting) になり、確定済み accepted 数は変わらない

@@ -295,7 +295,8 @@ export function createHub(options: CreateHubOptions): HubInstance {
         const rawTicket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId);
         if (rawTicket === undefined) continue;
         const ticket = TicketRow.parse(rawTicket);
-        const prevState = ticket.state;
+        // 既に一時停止中なら、停止前の状態（paused_from_state）を載せる。no 通知の「停止前の状態」に paused を出さない
+        const prevState = ticket.state === 'paused' ? (ticket.paused_from_state ?? ticket.state) : ticket.state;
 
         if (ticket.state !== 'done' && ticket.state !== 'cancelled') {
           if (ticket.state !== 'paused') {
