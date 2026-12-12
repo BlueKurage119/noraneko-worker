@@ -1981,14 +1981,32 @@ describe('Issue 28 B-19〜B-21: ハブの再起動の後（Issue 50 の凍結撤
         assert.notEqual(l.ended_at, null);
         assert.equal(l.end_reason, 'killed');
         assert.equal(l.revoke_reason, 'killed');
+        // 明示停止の失敗はその場で閉じて記録済み。再起動の前後で、この起動の boot_close_launch は増えない
+        const bootCloseOfLaunch = (e: Env) =>
+          (
+            e.hub.db
+              .prepare("SELECT COUNT(*) AS n FROM operation_log WHERE operation = 'boot_close_launch' AND target = ?")
+              .get(`launch:${build.launchId}`) as { n: number }
+          ).n;
+        const unconfirmedOfLaunch = (e: Env) =>
+          e.hub.db
+            .prepare('SELECT reason, detected_at, remaining_count FROM launch_end_unconfirmed WHERE launch_id = ?')
+            .all(build.launchId);
+        assert.equal(bootCloseOfLaunch(env1), 0);
+        const unconfirmedBefore = unconfirmedOfLaunch(env1);
+        assert.equal(unconfirmedBefore.length, 1);
 
         // 終了未確認のまま再起動しても、launch_end_unconfirmed が残り、再開は slot_end_unconfirmed で拒否される
         env2 = await restart(env1, 1);
         assert.equal(conditionOf(await resume(env2, workNo)), 'slot_end_unconfirmed');
+        assert.equal(bootCloseOfLaunch(env2), 0, '1回目の再起動で boot_close_launch が増えない');
+        assert.deepEqual(unconfirmedOfLaunch(env2), unconfirmedBefore, '停止失敗の記録が維持される');
         await closeEnv(env2, false);
         env2 = null;
 
         env3 = await restart(env1, 2);
+        assert.equal(bootCloseOfLaunch(env3), 0, '2回目の再起動でも増えない');
+        assert.deepEqual(unconfirmedOfLaunch(env3), unconfirmedBefore);
         const cachedBefore = cachedOpLogCount(env3);
         assert.equal(conditionOf(await resume(env3, workNo)), 'slot_end_unconfirmed');
         // 控えの応答ではなく、新しい判定で拒否されている（冪等キーが env2 と重なっていない）
