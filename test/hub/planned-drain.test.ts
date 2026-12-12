@@ -1,15 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createNetServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,14 +12,12 @@ import {
   createHub,
   type HubInstance,
   hashToken,
-  inspectOsProcess,
   openLedgerReadOnly,
   runStatusCommand,
   runStopCommand,
   startMain,
 } from '../../src/hub/index.ts';
 import {
-  COMMIT_BASE,
   COMMIT_BUILD_1,
   COMMIT_BUILD_1_DELIV,
   COMMIT_DESIGN_1,
@@ -164,7 +153,7 @@ describe('Issue 50 C-07〜C-08：計画停止・受付分離・期限保留・�
       // 実 git 最小リポジトリ + ダミー起動係を用意して実プロセスを起動する
       const repoDir = path.join(tmpDir, 'repo');
       const workRoot = path.join(tmpDir, 'work');
-      const mirrorPath = path.join(workRoot, 'mirrors', 'demo.git');
+      const _mirrorPath = path.join(workRoot, 'mirrors', 'demo.git');
       mkdirSync(repoDir, { mode: 0o700 });
       mkdirSync(path.join(workRoot, 'mirrors'), { recursive: true, mode: 0o755 });
       const { execFileSync } = await import('node:child_process');

@@ -18,14 +18,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { startMain } from '../../src/hub/index.ts';
 import { startStampUi } from '../../src/ui/index.ts';
-import {
-  createTestWorkerRuntime,
-  FakeClock,
-  FakeHubGitPort,
-  FakeLauncherPort,
-  makeTestConfig,
-  testUidDeps,
-} from './fakes.ts';
+import { createTestWorkerRuntime, FakeHubGitPort, FakeLauncherPort, makeTestConfig, testUidDeps } from './fakes.ts';
 
 // 止めるときに、つながったままの接続が残っていても、決まった時間内に終わること（Issue 16 の実機の通しで、
 // ハブの終了が遅れて、2本目が「ハブの停止を確かめられませんでした」で止まった件）。
