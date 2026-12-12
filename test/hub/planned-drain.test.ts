@@ -15,6 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import type { WorkNo } from '../../src/contracts/common.ts';
+import type { PauseStampInput } from '../../src/contracts/ui-api.ts';
 import {
   authenticateBearerToken,
   createHub,
@@ -41,6 +42,7 @@ import {
   FakeLauncherPort,
   type LaunchedWorkerRecord,
   makeTestConfig,
+  testUidDeps,
 } from './fakes.ts';
 
 // Issue 50 4.1：C-07・C-08 の受け入れ試験
@@ -74,6 +76,13 @@ async function waitUntil(cond: () => boolean, timeoutMs = 8000): Promise<void> {
     await new Promise((r) => setTimeout(r, 15));
   }
   throw new Error('待機条件が時間内に満たされませんでした');
+}
+
+// 試験ランナーの環境を子に引き継がない
+function childEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  return env;
 }
 
 function makeTempHubDir(prefix: string): string {
@@ -122,6 +131,7 @@ async function openRosterToDesign(
     if (post.outcome !== 'accepted') throw new Error('post failed');
     const workNo = post.hub.work_no;
 
+    const launchedBefore = launcher.launched.length;
     const roster = await callMcpTool(orch.client, 'propose_roster', {
       idempotency_key: `roster_${suffix}`,
       work_no: workNo,
@@ -132,7 +142,8 @@ async function openRosterToDesign(
       ],
     });
     assert.equal(roster.outcome, 'accepted');
-    await hub.jobs.drainJobs();
+    // 検査の保留などで drainJobs が戻らない場面があるため、起動が増えるまで待つ
+    await waitUntil(() => launcher.launched.length > launchedBefore);
     const designLaunch = launcher.launched.at(-1);
     assert.ok(designLaunch !== undefined);
     return { workNo, designLaunch };
@@ -155,7 +166,7 @@ describe('Issue 50 C-07〜C-08：計画停止・受付分離・期限保留・�
       const workRoot = path.join(tmpDir, 'work');
       const mirrorPath = path.join(workRoot, 'mirrors', 'demo.git');
       mkdirSync(repoDir, { mode: 0o700 });
-      mkdirSync(path.join(workRoot, 'mirrors'), { mode: 0o755 });
+      mkdirSync(path.join(workRoot, 'mirrors'), { recursive: true, mode: 0o755 });
       const { execFileSync } = await import('node:child_process');
       const gitPath = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
       execFileSync(gitPath, ['init', '-b', 'main', repoDir]);
@@ -175,36 +186,21 @@ describe('Issue 50 C-07〜C-08：計画停止・受付分離・期限保留・�
       // サブプロセス内で startMain + SIGINT/SIGTERM 計画停止ハンドラを実行する
       writeFileSync(
         runnerScript,
-        `import { startMain } from ${JSON.stringify(path.resolve('src/hub/main.ts'))};
-import { FakeHubGitPort, FakeLauncherPort, createTestWorkerRuntime } from ${JSON.stringify(path.resolve('test/hub/fakes.ts'))};
+        `import { serveUntilDrained } from ${JSON.stringify(path.resolve('src/hub/main.ts'))};
+import { FakeHubGitPort, FakeLauncherPort, createTestWorkerRuntime, testUidDeps } from ${JSON.stringify(path.resolve('test/hub/fakes.ts'))};
 const git = new FakeHubGitPort();
 const launcher = new FakeLauncherPort(git);
-let drainReq = false;
-let drainStarted = false;
-let handle = null;
-const trigger = () => {
-  drainReq = true;
-  if (!handle) return;
-  const res = handle.requestDrain();
-  if (res.summary) console.log(res.summary);
-  if (!drainStarted) {
-    drainStarted = true;
-    handle.closeForDrain().then(() => { process.exitCode = 0; });
-  }
-};
-process.on('SIGINT', trigger);
-process.on('SIGTERM', trigger);
-handle = await startMain({
+process.exitCode = await serveUntilDrained({
   hubDir: ${JSON.stringify(tmpDir)},
-  git,
-  launcher,
-  workerRuntime: createTestWorkerRuntime(${JSON.stringify(tmpDir)}),
-  startUi: async () => async () => {},
-  startPeriodicMergeCheck: false,
-  shouldAbortStart: () => drainReq,
+  startOptions: {
+    git,
+    launcher,
+    uidDeps: testUidDeps,
+    workerRuntime: createTestWorkerRuntime(${JSON.stringify(tmpDir)}),
+    startUi: async () => async () => {},
+    startPeriodicMergeCheck: false,
+  },
 });
-console.log('READY:' + process.pid);
-if (drainReq) trigger();
 `,
         { mode: 0o600 },
       );
@@ -213,6 +209,11 @@ if (drainReq) trigger();
       let stderr = '';
       const child = spawn(process.execPath, [runnerScript], {
         stdio: ['ignore', 'pipe', 'pipe'],
+        env: childEnv(),
+      });
+      // 停止の応答を待つ間に子が終わっても取りこぼさないよう、起動直後から待つ
+      const exited = new Promise<number | null>((resolve) => {
+        child.once('exit', (code) => resolve(code));
       });
       child.stdout.on('data', (d) => {
         stdout += String(d);
@@ -222,13 +223,13 @@ if (drainReq) trigger();
       });
 
       try {
-        await waitUntil(() => stdout.includes('READY:'));
-        assert.equal(existsSync(path.join(tmpDir, 'hub.pid')), true);
+        await waitUntil(() => existsSync(path.join(tmpDir, 'hub.pid')), 20000);
 
         if (signal === 'stop') {
           const stopOut: string[] = [];
           const stopErr: string[] = [];
           const code = await runStopCommand(tmpDir, {
+            uidDeps: testUidDeps,
             out: (l) => stopOut.push(l),
             err: (l) => stopErr.push(l),
           });
@@ -243,10 +244,11 @@ if (drainReq) trigger();
           child.kill(signal);
         }
 
-        const exitCode = await new Promise<number | null>((resolve) => {
-          child.once('exit', (code) => resolve(code));
-        });
-        assert.equal(exitCode, 0, `stderr=${stderr}`);
+        const exitCode = await Promise.race([
+          exited,
+          new Promise<number>((resolve) => setTimeout(() => resolve(-999), 20000).unref()),
+        ]);
+        assert.equal(exitCode, 0, `signal=${signal} stdout=${stdout} stderr=${stderr}`);
         assert.ok(stdout.includes('待機中の担当：なし'), stdout);
         assert.ok(stdout.includes('急ぐときの止め方'), stdout);
         assert.ok(stdout.includes('起動中の担当や検査のプロセスは残りうります'), stdout);
@@ -479,11 +481,16 @@ if (drainReq) trigger();
         assert.equal(stampApprove.rejection.condition, 'hub_not_accepting');
       }
 
+      const rowA = hub.db.prepare('SELECT state, last_transition_seq FROM tickets WHERE work_no = ?').get(wA) as {
+        state: PauseStampInput['shown_target']['state'];
+        last_transition_seq: number;
+      };
+      const pauseTargetA = { state: rowA.state, last_transition_seq: rowA.last_transition_seq };
       const stampPause = await hub.stamps.submitPause(
         {
           idempotency_key: 'c07_pause_reject',
           work_no: wA,
-          shown_target: { state: 'designing', last_transition_seq: 1 },
+          shown_target: pauseTargetA,
           reason: 'stop test',
         },
         SESS,
@@ -497,7 +504,8 @@ if (drainReq) trigger();
       const orchPostMsg = await callMcpTool(orch.client, 'post_message', {
         idempotency_key: 'c07_orch_msg_reject',
         work_no: wA,
-        kind: 'comment',
+        kind: 'order',
+        to: ['design'],
         summary: '待機中投稿',
       });
       assert.equal(orchPostMsg.outcome, 'rejected');
@@ -529,11 +537,11 @@ if (drainReq) trigger();
 
       const msgRes = await callMcpTool(dAConn.client, 'post_message', {
         idempotency_key: 'c07_a_msg',
-        kind: 'comment',
+        kind: 'question',
         to: ['orchestrator'],
         summary: '待機中の担当投稿',
       });
-      assert.equal(msgRes.outcome, 'accepted');
+      assert.equal(msgRes.outcome, 'accepted', JSON.stringify(msgRes));
 
       const boardRes = await callMcpTool(dAConn.client, 'get_board', { scope: 'thread' });
       assert.equal(boardRes.outcome, 'unchanged');
@@ -562,7 +570,9 @@ if (drainReq) trigger();
       const dbCheck = openLedgerReadOnly(dbPath);
       try {
         const resD = dbCheck
-          .prepare("SELECT status FROM launch_reservations WHERE ticket_id = (SELECT id FROM tickets WHERE work_no = ?)")
+          .prepare(
+            'SELECT status FROM launch_reservations WHERE ticket_id = (SELECT id FROM tickets WHERE work_no = ?)',
+          )
           .get(wD) as { status: string };
         assert.equal(resD.status, 'waiting');
       } finally {
@@ -586,8 +596,10 @@ if (drainReq) trigger();
     const baseLauncher = new FakeLauncherPort(git);
     let releaseChecksGate: () => void = () => undefined;
     let holdNextCheck = false;
+    let runChecksEntered = false;
     const launcher: FakeLauncherPort = Object.assign(Object.create(Object.getPrototypeOf(baseLauncher)), baseLauncher, {
       async runChecks(req: Parameters<FakeLauncherPort['runChecks']>[0]) {
+        runChecksEntered = true;
         if (holdNextCheck) {
           holdNextCheck = false;
           await new Promise<void>((r) => {
@@ -605,6 +617,7 @@ if (drainReq) trigger();
       hubLogs.push(String(msg ?? ''));
     };
     const handle = await startMain({
+      uidDeps: testUidDeps,
       hubDir: tmpDir,
       git,
       launcher,
@@ -653,7 +666,11 @@ if (drainReq) trigger();
           decision: 'approve',
           idempotency_key: 'c08_1_da',
           work_no: w1,
-          shown_target: { design_commit: COMMIT_DESIGN_1_DELIV, roster_version: 1, approval_request_id: req1.hub.request_id },
+          shown_target: {
+            design_commit: COMMIT_DESIGN_1_DELIV,
+            roster_version: 1,
+            approval_request_id: req1.hub.request_id,
+          },
           answers: [],
           post_build_review: false,
           approval_scope: 'until_merge_declaration',
@@ -676,7 +693,7 @@ if (drainReq) trigger();
       assert.equal(b1Deliv.outcome, 'accepted');
       await b1.close();
       l1B.resolveExit?.({ type: 'exit', code: 0, signal: null });
-      await waitUntil(() => launcher.calls.some((c) => c.op === 'runChecks'));
+      await waitUntil(() => runChecksEntered);
 
       // 2) チケット2: 待機前に有効で期限前だった設計担当（期限後に認証・納品が通ること）
       const { workNo: w2, designLaunch: l2D } = await openRosterToDesign(handle.hub, baseLauncher, 'c08_2');
@@ -690,7 +707,9 @@ if (drainReq) trigger();
         .run(l3D_expired.launchId);
       const { designLaunch: l4D_revoked } = await openRosterToDesign(handle.hub, baseLauncher, 'c08_4_rev');
       handle.hub.db
-        .prepare("UPDATE launches SET revoked_at = '2026-12-12T01:00:00.000Z', revoke_reason = 'delivered' WHERE id = ?")
+        .prepare(
+          "UPDATE launches SET revoked_at = '2026-12-12T01:00:00.000Z', revoke_reason = 'delivered' WHERE id = ?",
+        )
         .run(l4D_revoked.launchId);
 
       // 4) 前の運転の未確認行（DB に直接模擬）と、今の運転で終了未確認になる起動（l5D）を用意
@@ -701,6 +720,7 @@ if (drainReq) trigger();
       const stopErr: string[] = [];
       let drainClosingPromise: Promise<void> | null = null;
       const stopCode = await runStopCommand(tmpDir, {
+        uidDeps: testUidDeps,
         out: (l) => stopOut.push(l),
         err: (l) => stopErr.push(l),
         sendSignal: () => {
@@ -716,6 +736,7 @@ if (drainReq) trigger();
       // 2回目の stop は SIGTERM を再送せず、同じ受付時一覧を返す
       let resent = false;
       const stop2Code = await runStopCommand(tmpDir, {
+        uidDeps: testUidDeps,
         out: () => undefined,
         err: () => undefined,
         sendSignal: () => {
@@ -779,7 +800,7 @@ if (drainReq) trigger();
       l2D.resolveExit?.({ type: 'exit', code: 0, signal: null });
 
       // l5D は停止失敗で今の運転で終了未確認（remaining）になるが、確認を待たずに先に進める
-      baseLauncher.killRemainingCount = 2;
+      launcher.killRemaining = 2;
       await handle.hub.jobs.killLaunch(l5D_unconf.launchId, 'killed');
       l5D_unconf.resolveExit?.({ type: 'exit', code: null, signal: 'SIGKILL' });
       l3D_expired.resolveExit?.({ type: 'exit', code: 0, signal: null });
@@ -789,6 +810,7 @@ if (drainReq) trigger();
       await new Promise((r) => setTimeout(r, 80));
       const statusOut: string[] = [];
       const statusCode = await runStatusCommand(tmpDir, {
+        uidDeps: testUidDeps,
         out: (l) => statusOut.push(l),
         err: () => undefined,
       });
@@ -804,7 +826,10 @@ if (drainReq) trigger();
       await drainClosingPromise;
 
       // 一覧変化のログが出ていること
-      assert.ok(hubLogs.some((l) => l.includes('計画停止の待機状況:')), JSON.stringify(hubLogs));
+      assert.ok(
+        hubLogs.some((l) => l.includes('計画停止の待機状況:')),
+        JSON.stringify(hubLogs),
+      );
 
       // 台帳に clean_exit_at が入り、未着手の予約・後処理と終了未確認が残っていること
       const dbAfter = openLedgerReadOnly(path.join(tmpDir, 'ledger.db'));
@@ -814,7 +839,9 @@ if (drainReq) trigger();
         };
         assert.ok(runRow.clean_exit_at !== null);
 
-        const unconf = dbAfter.prepare('SELECT launch_id FROM launch_end_unconfirmed').all() as Array<{ launch_id: number }>;
+        const unconf = dbAfter.prepare('SELECT launch_id FROM launch_end_unconfirmed').all() as Array<{
+          launch_id: number;
+        }>;
         assert.ok(unconf.some((u) => u.launch_id === l5D_unconf.launchId));
 
         // w1 の検収枠予約が waiting で残っている
@@ -834,10 +861,10 @@ if (drainReq) trigger();
       setupHubDirFiles(tmpDir, mcpPort2, uiPort2);
       const git2 = new FakeHubGitPort();
       git2.branches.set(`noraneko/${w1}`, COMMIT_BUILD_1_DELIV);
-      git2.branches.set(`noraneko/${w2}`, COMMIT_BASE);
       git2.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# D2');
       const launcher2 = new FakeLauncherPort(git2);
       const handle2 = await startMain({
+        uidDeps: testUidDeps,
         hubDir: tmpDir,
         git: git2,
         launcher: launcher2,
@@ -847,6 +874,8 @@ if (drainReq) trigger();
         createHub: (opts) => createHub({ ...opts, now: clock.now }),
       });
       try {
+        // 周期走査は止めてあるので、起動時の走査を1回だけ要求する
+        handle2.hub.jobs.notifyPeriodicScan();
         await handle2.hub.jobs.drainJobs();
         const w1AcceptLaunches = handle2.hub.db
           .prepare(

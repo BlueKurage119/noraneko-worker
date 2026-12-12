@@ -33,6 +33,7 @@ import {
   FakeHubGitPort,
   FakeLauncherPort,
   makeTestConfig,
+  testUidDeps,
 } from './fakes.ts';
 
 const LAUNCHER_MAIN_TS = path.resolve('src/launcher/main.ts');
@@ -177,7 +178,12 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       );
       chmodSync(configPath, 0o600);
       await assert.rejects(
-        () => startMain({ env: { ...process.env, NORANEKO_HOME_DIR: hubHome }, startPeriodicMergeCheck: false }),
+        () =>
+          startMain({
+            uidDeps: testUidDeps,
+            env: { ...process.env, NORANEKO_HOME_DIR: hubHome },
+            startPeriodicMergeCheck: false,
+          }),
         /worker_runtime が必須/,
       );
 
@@ -203,6 +209,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
         chmodSync(configPath, 0o600);
         await assert.rejects(() =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: hubHome },
             startUi: async () => async () => undefined,
             startPeriodicMergeCheck: false,
@@ -246,6 +253,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       await assert.rejects(
         () =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: hubHome },
             startUi: async () => async () => undefined,
             startPeriodicMergeCheck: false,
@@ -308,6 +316,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       chmodSync(configPath, 0o600);
 
       const handle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: hubHome },
         launcher: fakeLauncher,
         startUi: async () => async () => undefined,
@@ -449,6 +458,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
 
       const observedLauncherPortOpts: Array<{ executable: string; fixedArgs: readonly string[] }> = [];
       const defaultHandle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: hubHomeDefault },
         createLauncherPort: (opts) => {
           observedLauncherPortOpts.push(opts);
@@ -1132,6 +1142,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       chmodSync(passphrasePath, 0o600);
 
       const handle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
         launcher,
         git,
@@ -1210,6 +1221,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       try {
         await assert.rejects(() =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
             launcher,
             git,
@@ -1241,6 +1253,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       chmodSync(configPath, 0o600);
 
       const handle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
         launcher,
         git,
@@ -1733,6 +1746,7 @@ if (phase === 'design') {
       chmodSync(configPath, 0o600);
 
       const handle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: hubHome },
         launcher: realLauncherPort,
         startPeriodicMergeCheck: false,
@@ -2007,6 +2021,7 @@ if (phase === 'design') {
       chmodSync(configPath, 0o600);
 
       const handle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
         launcher,
         git,
@@ -2327,6 +2342,7 @@ describe('Issue 5 通しの1回目を受けた修正（A-11〜A-13）', () => {
       });
       chmodSync(configPath, 0o600);
       const handle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
         launcher,
         git,

@@ -729,9 +729,26 @@ async function runDirectCli(argv: readonly string[]): Promise<void> {
     return;
   }
 
+  process.exitCode = await serveUntilDrained({ hubDir: cmd.hubDir });
+}
+
+export interface ServeOptions {
+  hubDir: string | null;
+  // 試験用：startMain に渡す追加の設定（代用の Git・起動係など）
+  startOptions?: StartMainOptions;
+}
+
+// serve の本体。SIGINT・SIGTERM を継続して受け、同じ計画停止の処理に渡す（2.5 の 1）。
+// 計画停止が済んで閉鎖したら終了コード（成功で 0）を返す。起動に失敗したら 1
+export async function serveUntilDrained(options: ServeOptions): Promise<0 | 1> {
   let handle: MainHandle | null = null;
   let drainRequested = false;
   let drainStarted = false;
+  let exitCode: 0 | 1 = 0;
+  let finish: (() => void) | null = null;
+  const finished = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
 
   const triggerDrain = () => {
     drainRequested = true;
@@ -746,16 +763,12 @@ async function runDirectCli(argv: readonly string[]): Promise<void> {
       drainStarted = true;
       void handle
         .closeForDrain()
-        .then(() => {
-          process.exitCode = 0;
-        })
         .catch((err) => {
           console.error('終了処理に失敗しました:', err instanceof Error ? err.message : String(err));
-          process.exitCode = 1;
+          exitCode = 1;
         })
         .finally(() => {
-          process.off('SIGINT', onSignal);
-          process.off('SIGTERM', onSignal);
+          finish?.();
         });
     }
   };
@@ -763,26 +776,27 @@ async function runDirectCli(argv: readonly string[]): Promise<void> {
   const onSignal = () => {
     triggerDrain();
   };
-
-  // 両シグナルを継続して受け、同じ停止処理に渡す（2.5 の 1）
   process.on('SIGINT', onSignal);
   process.on('SIGTERM', onSignal);
 
   try {
-    const h = await startMain({
-      hubDir: cmd.hubDir,
+    handle = await startMain({
+      ...(options.startOptions ?? {}),
+      hubDir: options.hubDir,
       shouldAbortStart: () => drainRequested,
     });
-    handle = h;
     if (drainRequested) {
       triggerDrain();
     }
+    await finished;
   } catch (err) {
+    console.error('ハブの起動に失敗しました:', err instanceof Error ? err.message : String(err));
+    exitCode = 1;
+  } finally {
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
-    console.error('ハブの起動に失敗しました:', err instanceof Error ? err.message : String(err));
-    process.exitCode = 1;
   }
+  return exitCode;
 }
 
 if (isDirectExecution()) {

@@ -40,6 +40,7 @@ import type {
 } from '../../src/contracts/ports.ts';
 import type { HubInstance } from '../../src/hub/hub.ts';
 import { authenticateBearerToken, hashToken, type WorkerRuntime } from '../../src/hub/index.ts';
+import type { UidLookupDeps } from '../../src/hub/security.ts';
 
 export const COMMIT_BASE: Commit = '1111111111111111111111111111111111111111';
 export const COMMIT_DESIGN_1: Commit = '2222222222222222222222222222222222222222';
@@ -633,3 +634,8 @@ export async function callMcpTool<T>(
   const res = await client.request({ method: 'tools/call', params: { name, arguments: args } }, CallToolResultSchema);
   return res.structuredContent as Envelope<T>;
 }
+
+// 受注者ユーザーが無い機械でも startMain の UID 検査が通るようにする代用。実行者とは別の UID を返す
+export const testUidDeps: UidLookupDeps = {
+  resolveUserUid: () => (process.getuid?.() ?? 0) + 1,
+};

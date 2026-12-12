@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { connect, createServer, type Socket } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +18,14 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { startMain } from '../../src/hub/index.ts';
 import { startStampUi } from '../../src/ui/index.ts';
-import { createTestWorkerRuntime, FakeClock, FakeHubGitPort, FakeLauncherPort, makeTestConfig } from './fakes.ts';
+import {
+  createTestWorkerRuntime,
+  FakeClock,
+  FakeHubGitPort,
+  FakeLauncherPort,
+  makeTestConfig,
+  testUidDeps,
+} from './fakes.ts';
 
 // 止めるときに、つながったままの接続が残っていても、決まった時間内に終わること（Issue 16 の実機の通しで、
 // ハブの終了が遅れて、2本目が「ハブの停止を確かめられませんでした」で止まった件）。
@@ -68,6 +84,7 @@ describe('止めるときに、つながったままの接続を切ってから�
     writeFileSync(configPath, JSON.stringify(makeTestConfig({ mcp_port: mcpPort, ui_port: uiPort })), { mode: 0o600 });
     chmodSync(configPath, 0o600);
     const handle = await startMain({
+      uidDeps: testUidDeps,
       env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
       launcher: new FakeLauncherPort(git),
       git,

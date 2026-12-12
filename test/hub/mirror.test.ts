@@ -19,6 +19,7 @@ import {
   FakeLauncherPort,
   makeTestConfig,
   type PortCallRecord,
+  testUidDeps,
 } from './fakes.ts';
 
 function allocateFreePort(): Promise<number> {
@@ -135,6 +136,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
       git.mirrorRefs.set('refs/heads/other', COMMIT_BASE); // 形違い -> deleteMirrorRef で消える
 
       const handle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: hubHome },
         git,
         launcher,
@@ -636,7 +638,11 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
       writeFileSync(path.join(hubHome1, 'hub-config.json'), JSON.stringify(cfgNoWr), { mode: 0o600 });
       chmodSync(path.join(hubHome1, 'hub-config.json'), 0o600);
       await assert.rejects(() =>
-        startMain({ env: { ...process.env, NORANEKO_HOME_DIR: hubHome1 }, startPeriodicMergeCheck: false }),
+        startMain({
+          uidDeps: testUidDeps,
+          env: { ...process.env, NORANEKO_HOME_DIR: hubHome1 },
+          startPeriodicMergeCheck: false,
+        }),
       );
 
       // 3. verifyAccess 不合格・prepareMirror 失敗・照合消去失敗で MCP 待受けを始めず台帳を閉じる
@@ -662,6 +668,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         let closedCalled = false;
         await assert.rejects(() =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: home },
             git,
             launcher,
@@ -722,6 +729,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         const git = new FakeHubGitPort();
         await assert.rejects(() =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: home },
             git,
             launcher: new FakeLauncherPort(git),
@@ -785,6 +793,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         await assert.rejects(
           () =>
             startMain({
+              uidDeps: testUidDeps,
               env: { ...process.env, NORANEKO_HOME_DIR: home },
               launcher: new FakeLauncherPort(new FakeHubGitPort()),
               workerRuntime: createTestWorkerRuntime(tmpRoot),
@@ -937,6 +946,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         await assert.rejects(
           () =>
             startMain({
+              uidDeps: testUidDeps,
               env: { ...process.env, NORANEKO_HOME_DIR: home },
               git,
               launcher,
@@ -1047,6 +1057,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         await assert.rejects(
           () =>
             startMain({
+              uidDeps: testUidDeps,
               env: { ...process.env, NORANEKO_HOME_DIR: home },
               git,
               launcher: new FakeLauncherPort(git),
@@ -1068,6 +1079,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         await assert.rejects(
           () =>
             startMain({
+              uidDeps: testUidDeps,
               env: { ...process.env, NORANEKO_HOME_DIR: home },
               launcher: new FakeLauncherPort(new FakeHubGitPort()),
               workerRuntime: createTestWorkerRuntime(tmpRoot),
@@ -1087,6 +1099,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         const { home } = await prepareHome();
         const git = new FakeHubGitPort();
         const handle = await startMain({
+          uidDeps: testUidDeps,
           env: { ...process.env, NORANEKO_HOME_DIR: home },
           git,
           launcher: new FakeLauncherPort(git),

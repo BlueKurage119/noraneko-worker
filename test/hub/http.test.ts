@@ -1,5 +1,15 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import os from 'node:os';
@@ -23,6 +33,7 @@ import {
   FakeHubGitPort,
   FakeLauncherPort,
   makeTestConfig,
+  testUidDeps,
 } from './fakes.ts';
 
 async function allocateFreePort(): Promise<number> {
@@ -64,6 +75,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
     let acceptingWhenUiStopped: boolean | null = null;
     let mcpStartedBeforeUi = false;
     const handle = await startMain({
+      uidDeps: testUidDeps,
       env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
       launcher,
       git,
@@ -248,6 +260,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       await assert.rejects(
         () =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
             launcher: fakeLauncher,
             git: fakeGit,
@@ -269,6 +282,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       await assert.rejects(
         () =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
             launcher: fakeLauncher,
             git: fakeGit,
@@ -286,6 +300,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       await assert.rejects(
         () =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
             launcher: fakeLauncher,
             git: fakeGit,
@@ -306,6 +321,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       chmodSync(configPath, 0o600);
 
       const handle1 = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
         launcher,
         git,
@@ -356,6 +372,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       chmodSync(configPath, 0o600);
 
       const handle2 = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
         launcher: new FakeLauncherPort(git),
         git,
@@ -427,6 +444,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       await assert.rejects(
         () =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
             launcher: new FakeLauncherPort(git),
             git,
@@ -454,6 +472,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       await assert.rejects(
         () =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
             launcher: new FakeLauncherPort(fakeGit),
             git: fakeGit,
