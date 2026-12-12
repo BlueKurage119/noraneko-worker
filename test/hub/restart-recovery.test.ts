@@ -1464,3 +1464,54 @@ describe('Issue 50 C-09・C-11：終了確認の解決・周期走査と、台�
     }
   });
 });
+
+describe('Issue 50 C-10：起動係の生成自体の失敗', () => {
+  it('C-10: 起動係を生成できなかった（not_started）起動は launch_failed で閉じ、cli_failure で一時停止し、終了未確認を作らない', async () => {
+    const env = await createRestartableEnv();
+    try {
+      // ポートの口が not_started を返す（起動係の生成前の失敗。launcher-port の spawn 失敗と同じ形）
+      env.launcher.launchCli = async () => ({
+        ok: false,
+        error: { code: 'internal', message: '起動係の実行に失敗しました' },
+        stop_outcome: { status: 'not_started' },
+      });
+      const post = await callMcpTool<{ work_no: WorkNo }>(env.orch.client, 'post_contract', {
+        idempotency_key: nextKey(env, 'post_c10_spawn'),
+        project: 'demo',
+        requirement: '要件 c10_spawn',
+        acceptance: ['条件'],
+      });
+      if (post.outcome !== 'accepted') throw new Error('post failed');
+      const workNo = post.hub.work_no;
+      await callMcpTool(env.orch.client, 'propose_roster', {
+        idempotency_key: nextKey(env, 'roster_c10_spawn'),
+        work_no: workNo,
+        slots: [
+          { phase: 'design', cli: 'claude', model: 'claude-sonnet' },
+          { phase: 'build', cli: 'codex', model: 'gpt-5' },
+          { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
+        ],
+      });
+      await env.hub.jobs.drainJobs();
+      const launch = env.hub.db
+        .prepare(
+          'SELECT l.end_reason, l.revoke_reason FROM launches l JOIN tickets t ON t.id = l.ticket_id WHERE t.work_no = ?',
+        )
+        .get(workNo) as { end_reason: string; revoke_reason: string };
+      assert.equal(launch.end_reason, 'launch_failed');
+      assert.equal(launch.revoke_reason, 'exited');
+      assert.equal(
+        (env.hub.db.prepare('SELECT COUNT(*) AS n FROM launch_end_unconfirmed').get() as { n: number }).n,
+        0,
+      );
+      const t = env.hub.db.prepare('SELECT state, pause_reasons_json FROM tickets WHERE work_no = ?').get(workNo) as {
+        state: string;
+        pause_reasons_json: string;
+      };
+      assert.equal(t.state, 'paused');
+      assert.deepEqual(JSON.parse(t.pause_reasons_json), ['cli_failure']);
+    } finally {
+      await closeTestEnv(env);
+    }
+  });
+});

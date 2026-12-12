@@ -342,9 +342,20 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
         };
 
         child.on('error', () => {
-          if (!settled && !aborting) {
-            abortWithInternal('起動係の実行に失敗しました', 'spawn_error');
+          if (settled || aborting) return;
+          // 起動係の生成自体に失敗した（プロセスが作られていない）。担当は生成されていないので not_started（設計 2.3）
+          if (child.pid === undefined) {
+            settled = true;
+            child.stdout?.destroy();
+            child.stdin?.destroy();
+            resolve({
+              ok: false,
+              error: { code: 'internal', message: '起動係の実行に失敗しました' },
+              stop_outcome: { status: 'not_started' },
+            });
+            return;
           }
+          abortWithInternal('起動係の実行に失敗しました', 'spawn_error');
         });
 
         child.stdout?.on('data', (chunk: Buffer) => {

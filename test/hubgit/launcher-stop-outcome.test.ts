@@ -236,6 +236,21 @@ describe('Issue 50 C-10：NDJSON の口と停止結果の記録', () => {
     }
   });
 
+  it('C-10: 起動係の生成自体に失敗した（実行ファイルがない）場合は not_started になり、unknown にしない', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-c10-spawn-'));
+    try {
+      const port = createLauncherPort({ executable: path.join(tmpDir, 'no-such-launcher'), fixedArgs: [] });
+      const res = await port.launchCli(makeCliReq(path.join(tmpDir, 'clone-1'), 1), () => {});
+      assert.equal(res.ok, false);
+      if (!res.ok) {
+        assert.equal(res.stop_outcome.status, 'not_started');
+        assert.equal(res.error.code, 'internal');
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('C-10: started 前の生成前エラーは not_started（未確認なし）、internal・壊れた行・異常終了は unknown になる', async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-c10-pre-'));
     try {
