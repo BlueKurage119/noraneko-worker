@@ -242,9 +242,19 @@ describe('Issue 50 C-18：実機スクリプト m50-1・m50-2・m50-3', () => {
     assert.match(fake3.out.join('\n'), /--new-round/);
     const fake4 = makeIo(supervisorForPrepare(area));
     const code4 = await runPrepare({ ...baseOptions(area, { argv: ['--new-round'] }), io: fake4.io });
-    // 試験用のリポジトリは前の回の物。黙って消さずに止まる
-    assert.equal(code4, 1);
-    assert.match(fake4.err.join('\n'), /試験用のリポジトリが既にあります/);
+    // 試験用のリポジトリと写しは回ごとに別の場所。前の回の物を残したまま、次の回の準備が成功する
+    assert.equal(code4, 0, `${fake4.out.join('\n')}\n${fake4.err.join('\n')}`);
+    const repo1 = area.layoutFor(1).M12.testRepo;
+    const repo2 = area.layoutFor(2).M12.testRepo;
+    assert.notEqual(repo1, repo2);
+    assert.notEqual(area.layoutFor(1).M12.testMirror, area.layoutFor(2).M12.testMirror);
+    assert.ok(existsSync(path.join(repo1, '.git')), '前の回の試験用リポジトリは残る');
+    assert.ok(existsSync(path.join(repo2, '.git')), '次の回の試験用リポジトリができる');
+    assert.equal(
+      JSON.parse(readFileSync(area.layoutFor(2).FILES.config, 'utf8')).projects[0].repo_path,
+      repo2,
+      '次の回のハブの設定は、次の回のリポジトリを指す',
+    );
     const kept = readdirSync(path.dirname(area.layout.FILES.state)).filter((n) =>
       /^verify-m50-state\.r1\.json$/.test(n),
     );
@@ -257,6 +267,37 @@ describe('Issue 50 C-18：実機スクリプト m50-1・m50-2・m50-3', () => {
     assert.equal(readState50(area.layout.FILES.state)?.round, 2);
     // 第二の回の領域は別の名前（回ごとに分ける）
     assert.notEqual(m50Paths(area.layoutFor(2), 2).hubDir, paths.hubDir);
+  });
+
+  it('C-18: 同じ回の流し直しでは、作成済みの試験用リポジトリを照合して続け、照合できない物では止まる', async () => {
+    const area = makeArea();
+    const failing = makeIo(supervisorForPrepare(area));
+    // 初期コミットの後、実行用コピーの作成で失敗する
+    assert.equal(await runPrepare({ ...baseOptions(area, { listRuntimeDeps: () => null }), io: failing.io }), 1);
+    const repo = area.layout.M12.testRepo;
+    assert.ok(existsSync(path.join(repo, '.git')));
+    const head = spawnSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
+    assert.match(head, /^[0-9a-f]{40}$/);
+
+    const again = makeIo(supervisorForPrepare(area));
+    assert.equal(await runPrepare({ ...baseOptions(area), io: again.io }), 0, again.err.join('\n'));
+    assert.match(again.out.join('\n'), /作成済みの物を照合/);
+    assert.equal(spawnSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(), head);
+    assert.equal(
+      spawnSync('git', ['-C', repo, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).stdout.trim(),
+      '1',
+      '初期コミットを重ねない',
+    );
+
+    // 照合できない物（初期コミットの件名が違う）では、黙って使わず止まる
+    const area2 = makeArea();
+    const bad = makeIo(supervisorForPrepare(area2));
+    assert.equal(await runPrepare({ ...baseOptions(area2, { listRuntimeDeps: () => null }), io: bad.io }), 1);
+    const repo2 = area2.layout.M12.testRepo;
+    spawnSync('git', ['-C', repo2, 'commit', '--amend', '-m', '別の件名'], { encoding: 'utf8' });
+    const retry = makeIo(supervisorForPrepare(area2));
+    assert.equal(await runPrepare({ ...baseOptions(area2), io: retry.io }), 1);
+    assert.match(retry.err.join('\n') + retry.out.join('\n'), /この回の物と照合できません/);
   });
 
   it('C-18: 既設の起動係がない・既存の領域がある・途中停止では、判定を成功扱いにせず、何も消さない', async () => {

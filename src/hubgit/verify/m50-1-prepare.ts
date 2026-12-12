@@ -363,38 +363,56 @@ async function stage12(ctx: Ctx): Promise<void> {
   chmodSync(paths.hubDir, 0o700);
   ensureDir(paths.negativeDir, 0o700);
 
-  // 試験用のリポジトリ
+  // 試験用のリポジトリ（回ごとに別の場所）。同じ回の流し直しでは、作成済みの物を照合して続ける。
+  // 結果ファイルのない回に既にある物は、誰のものか分からないので止まる
   const supervisor = os.userInfo().username;
-  if (existsSync(path.join(M12.testRepo, '.git'))) {
-    throw new StopError(
-      '1-2',
-      '試験用のリポジトリが既にあります',
-      '前の回の物です。中身を確かめ、監督が移すか消してから流し直す（このスクリプトは消さない）',
-    );
+  const repoGit = path.join(M12.testRepo, '.git');
+  const repoExisted = existsSync(repoGit);
+  if (repoExisted) {
+    const first = runCommand('git', ['-C', M12.testRepo, 'log', '--format=%s', '-1']);
+    const readme = path.join(M12.testRepo, 'README.md');
+    const ours =
+      !ctx.fresh &&
+      first.code === 0 &&
+      first.out.trim() === '初期コミット' &&
+      existsSync(readme) &&
+      readFileSync(readme, 'utf8').startsWith(README_FIRST_LINE);
+    if (!ours) {
+      throw new StopError(
+        '1-2',
+        '試験用のリポジトリが既にあり、この回の物と照合できません',
+        '中身を確かめ、監督が移すか消してから流し直す（このスクリプトは消さない）',
+      );
+    }
+    io.out('試験用のリポジトリは、この回で作成済みの物を照合しました。続きから流します');
   }
-  for (const a of [
-    ['init', '-b', 'main'],
-    ['config', 'user.name', supervisor],
-    ['config', 'user.email', 'supervisor@example.invalid'],
-  ]) {
-    if (runCommand('git', ['-C', M12.testRepo, ...a]).code !== 0)
-      throw new StopError('1-2', `git ${a[0]} に失敗しました`, '試験用のリポジトリの場所の権限を点検する');
+  if (!repoExisted) {
+    for (const a of [
+      ['init', '-b', 'main'],
+      ['config', 'user.name', supervisor],
+      ['config', 'user.email', 'supervisor@example.invalid'],
+    ]) {
+      if (runCommand('git', ['-C', M12.testRepo, ...a]).code !== 0)
+        throw new StopError('1-2', `git ${a[0]} に失敗しました`, '試験用のリポジトリの場所の権限を点検する');
+    }
   }
   const agents = env.agentsPath ?? path.resolve('AGENTS.md');
   if (!existsSync(agents))
     throw new StopError('1-2', 'リポジトリの根に AGENTS.md がありません', 'リポジトリの根で流す');
-  writeFileSync(path.join(M12.testRepo, 'AGENTS.md'), readFileSync(agents));
-  writeFileSync(
-    path.join(M12.testRepo, 'package.json'),
-    `${JSON.stringify({ name: 'm50-sample', private: true, type: 'module' })}\n`,
-  );
-  writeFileSync(path.join(M12.testRepo, 'README.md'), `${README_FIRST_LINE}\n`);
-  for (const a of [
-    ['add', 'AGENTS.md', 'package.json', 'README.md'],
-    ['commit', '-m', '初期コミット'],
-  ]) {
-    if (runCommand('git', ['-C', M12.testRepo, ...a]).code !== 0)
-      throw new StopError('1-2', `git ${a[0]} に失敗しました`, '試験用のリポジトリを点検する');
+  if (!repoExisted) {
+    writeFileSync(path.join(M12.testRepo, 'AGENTS.md'), readFileSync(agents));
+    writeFileSync(
+      path.join(M12.testRepo, 'package.json'),
+      `${JSON.stringify({ name: 'm50-sample', private: true, type: 'module' })}\n`,
+    );
+    writeFileSync(path.join(M12.testRepo, 'README.md'), `${README_FIRST_LINE}\n`);
+    for (const a of [
+      ['add', 'AGENTS.md', 'package.json', 'README.md'],
+      ['commit', '-m', '初期コミット'],
+    ]) {
+      if (runCommand('git', ['-C', M12.testRepo, ...a]).code !== 0)
+        throw new StopError('1-2', `git ${a[0]} に失敗しました`, '試験用のリポジトリを点検する');
+    }
   }
   runCommand('chmod', ['-R', 'go-rwx', M12.testRepo]);
 

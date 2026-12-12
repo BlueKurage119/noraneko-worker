@@ -45,8 +45,9 @@ export function m50Layout(root = '', ports: M12Ports = M50_PORTS, round = 1): M1
   const hubDir = `${hubHome}/r${round}`;
   const M12L = {
     ...base.M12,
-    testRepo: `${opt}/noraneko-test-repo-m50`,
-    testMirror: `${base.M12.workRoot}/mirrors/noraneko-test-repo-m50.git`,
+    // 試験用のリポジトリと本線の写しも、回ごとに分ける（前の回の物を残したまま、次の回の準備を進められる）
+    testRepo: `${opt}/noraneko-test-repo-m50-r${round}`,
+    testMirror: `${base.M12.workRoot}/mirrors/noraneko-test-repo-m50-r${round}.git`,
     hubHome,
     projectName: 'm50-demo',
   };
