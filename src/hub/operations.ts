@@ -60,8 +60,14 @@ import { projectBoardThreadOrQueue, projectBoardTickets } from './board.ts';
 import { attachBriefToEnvelope, briefDetail } from './brief.ts';
 import { appendApprovalRecord, ChainCorruptionError, computeIdempotencyDigest } from './chain.ts';
 import type { HubEvents } from './events.ts';
-import { type FreezeInfo, isTicketFrozen } from './freeze.ts';
-import type { JobCoordinator, LaunchReservation } from './jobs.ts';
+import {
+  enqueueLaunchReservation,
+  getDeliveryFollowupState,
+  hasLegacyBranchUpdateFailure,
+  hasValidCheckRunForDelivery,
+  recordDeliveryFollowupWaiting,
+} from './followups.ts';
+import type { JobCoordinator } from './jobs.ts';
 import {
   beginIdempotency,
   finishIdempotency,
@@ -88,7 +94,6 @@ export interface OperationContext {
   launcher: LauncherPort;
   jobs: JobCoordinator;
   events: HubEvents;
-  freeze: FreezeInfo;
   isAccepting: () => boolean;
   onChainCorruption: (err: ChainCorruptionError) => void;
 }
@@ -423,16 +428,14 @@ function executeIdempotentSync<T>(
   }
 }
 
-function checkTicketAcceptable(ctx: OperationContext, ticket: TicketRow): Envelope<never> | null {
-  if (!ctx.isAccepting()) {
+// 受付状態の判定を 1 箇所へ集約する（段階2の計画停止で運転状態ごとに分ける土台）
+function isHubAcceptingWork(ctx: OperationContext): boolean {
+  return ctx.isAccepting();
+}
+
+function checkTicketAcceptable(ctx: OperationContext): Envelope<never> | null {
+  if (!isHubAcceptingWork(ctx)) {
     return makeRejectedEnvelope('not_accepting', 'hub_not_accepting', 'ハブは現在受付を停止しています');
-  }
-  if (isTicketFrozen(ctx.db, ticket, ctx.freeze)) {
-    return makeRejectedEnvelope(
-      'not_accepting',
-      'existing_ticket_frozen',
-      '再起動前から存在する未完了チケットへの新規変更は受け付けません',
-    );
   }
   return null;
 }
@@ -446,7 +449,7 @@ export function handleRegister(
   const now = ctx.now();
   return withImmediateTransaction(ctx.db, () => {
     const ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
-    if (!ctx.isAccepting()) {
+    if (!isHubAcceptingWork(ctx)) {
       const env = makeRejectedEnvelope<RegisterHubOutput>(
         'not_accepting',
         'hub_not_accepting',
@@ -532,7 +535,7 @@ export async function handlePostContract(
       return idem;
     }
 
-    if (!ctx.isAccepting()) {
+    if (!isHubAcceptingWork(ctx)) {
       return recordAsyncPreReject<PostContractHubOutput>(
         ctx,
         caller,
@@ -638,7 +641,7 @@ export async function handlePostContract(
   const commitAt = ctx.now();
   try {
     return withImmediateTransaction(ctx.db, () => {
-      if (!ctx.isAccepting()) {
+      if (!isHubAcceptingWork(ctx)) {
         const rej = makeRejectedEnvelope<PostContractHubOutput>(
           'not_accepting',
           'hub_not_accepting',
@@ -764,7 +767,7 @@ export function handleProposeRoster(
   input: ProposeRosterInput,
 ): Envelope<ProposeRosterHubOutput> {
   const { idempotency_key: idemKey, ...rest } = input;
-  let launchToSchedule: Parameters<JobCoordinator['scheduleLaunch']>[0] | null = null;
+  let scheduledLaunch = false;
   const env = executeIdempotentSync<ProposeRosterHubOutput>(
     ctx,
     caller,
@@ -781,8 +784,8 @@ export function handleProposeRoster(
         return makeRejectedEnvelope('precondition', 'ticket_not_found', `チケット ${input.work_no} が見つかりません`);
       }
       const ticket = TicketRow.parse(rawTicket);
-      const frozen = checkTicketAcceptable(ctx, ticket);
-      if (frozen !== null) return frozen;
+      const notAccepting = checkTicketAcceptable(ctx);
+      if (notAccepting !== null) return notAccepting;
 
       if (ticket.state !== 'opened') {
         return makeRejectedEnvelope(
@@ -900,15 +903,15 @@ export function handleProposeRoster(
       }
 
       if (independence.ok && designSlotId > 0) {
-        launchToSchedule = {
+        scheduledLaunch = enqueueLaunchReservation(ctx.db, {
           ticketId: ticket.id,
-          workNo: ticket.work_no,
+          slotId: designSlotId,
           phase: 'design',
           rosterVersion: nextVersion,
-          slotId: designSlotId,
           expectedMaxGen: 0,
           triggerSeq: ticket.last_transition_seq,
-        };
+          at: now,
+        });
       }
 
       return makeAcceptedEnvelope<ProposeRosterHubOutput>({
@@ -920,8 +923,8 @@ export function handleProposeRoster(
     },
   );
 
-  if (env.outcome === 'accepted' && launchToSchedule !== null) {
-    ctx.jobs.scheduleLaunch(launchToSchedule);
+  if (env.outcome === 'accepted' && scheduledLaunch) {
+    ctx.jobs.notifyLaunchScanner();
   }
   return env;
 }
@@ -945,8 +948,8 @@ export function handleClaimContract(
     `launch:${caller.launch.id}`,
     () => {
       const ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
-      const frozen = checkTicketAcceptable(ctx, ticket);
-      if (frozen !== null) return frozen;
+      const notAccepting = checkTicketAcceptable(ctx);
+      if (notAccepting !== null) return notAccepting;
 
       const latestRoster = getLatestRosterWithSlots(ctx.db, ticket.id);
       if (latestRoster === null || latestRoster.roster.id !== caller.roster.id) {
@@ -1088,14 +1091,14 @@ export async function handleSubmitDeliverable(
       );
 
     const ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
-    const frozen = checkTicketAcceptable(ctx, ticket);
-    if (frozen !== null) {
+    const notAccepting = checkTicketAcceptable(ctx);
+    if (notAccepting !== null) {
       finishIdempotency(ctx.db, {
         callerKind: caller.callerKind,
         callerRef: caller.callerRef,
         idemKey,
         status: 'retryable',
-        responseJson: JSON.stringify(frozen),
+        responseJson: JSON.stringify(notAccepting),
         now,
       });
       recordOperationLog(ctx.db, {
@@ -1106,9 +1109,9 @@ export async function handleSubmitDeliverable(
         target: ticket.work_no,
         result: 'rejected',
         rejectCategory: 'not_accepting',
-        detail: { condition: frozen.outcome === 'rejected' ? frozen.rejection.condition : 'not_accepting' },
+        detail: { condition: notAccepting.outcome === 'rejected' ? notAccepting.rejection.condition : 'not_accepting' },
       });
-      return { kind: 'done' as const, env: frozen };
+      return { kind: 'done' as const, env: notAccepting };
     }
 
     if (input.report.summary.trim().length === 0) {
@@ -1158,7 +1161,6 @@ export async function handleSubmitDeliverable(
 
     const clone = CloneRow.parse(ctx.db.prepare('SELECT * FROM clones WHERE id = ?').get(caller.launch.clone_id));
     const project = ProjectRow.parse(ctx.db.prepare('SELECT * FROM projects WHERE id = ?').get(ticket.project_id));
-    const cfgProject = ctx.config.projects.find((p) => p.name === project.name);
 
     return {
       kind: 'proceed' as const,
@@ -1166,7 +1168,6 @@ export async function handleSubmitDeliverable(
       assignee,
       clone,
       project,
-      cfgProject,
     };
   });
 
@@ -1174,7 +1175,7 @@ export async function handleSubmitDeliverable(
     return resolveAsyncPreResult(ctx, caller, 'submit_deliverable', null, pre);
   }
 
-  const { ticket, assignee, clone, project, cfgProject } = pre;
+  const { ticket, assignee, clone, project } = pre;
   const phase = caller.slot.phase as 'design' | 'build';
   const finishExternalReject = (
     category: RejectCategory,
@@ -1381,14 +1382,14 @@ export async function handleSubmitDeliverable(
       };
 
       const currentTicket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id));
-      const txFrozen = checkTicketAcceptable(ctx, currentTicket);
-      if (txFrozen !== null) {
+      const txNotAccepting = checkTicketAcceptable(ctx);
+      if (txNotAccepting !== null) {
         finishIdempotency(ctx.db, {
           callerKind: caller.callerKind,
           callerRef: caller.callerRef,
           idemKey,
           status: 'retryable',
-          responseJson: JSON.stringify(txFrozen),
+          responseJson: JSON.stringify(txNotAccepting),
           now: commitAt,
         });
         recordOperationLog(ctx.db, {
@@ -1399,9 +1400,11 @@ export async function handleSubmitDeliverable(
           target: currentTicket.work_no,
           result: 'rejected',
           rejectCategory: 'not_accepting',
-          detail: { condition: txFrozen.outcome === 'rejected' ? txFrozen.rejection.condition : 'not_accepting' },
+          detail: {
+            condition: txNotAccepting.outcome === 'rejected' ? txNotAccepting.rejection.condition : 'not_accepting',
+          },
         });
-        return txFrozen;
+        return txNotAccepting;
       }
 
       const currentLaunch = LaunchRow.parse(
@@ -1498,8 +1501,9 @@ export async function handleSubmitDeliverable(
 
       let resultState: TicketRow['state'] = currentTicket.state;
       let transitionNo: 8 | null = null;
+      let followupTriggerSeq = currentTicket.last_transition_seq;
       if (phase === 'build') {
-        applyTransition(ctx.db, {
+        const tr8 = applyTransition(ctx.db, {
           ticketId: ticket.id,
           transitionNo: 8,
           operation: 'submit_deliverable',
@@ -1511,9 +1515,22 @@ export async function handleSubmitDeliverable(
           evidenceRef: String(deliveryId),
           at: commitAt,
         });
+        followupTriggerSeq = tr8.seq;
         resultState = 'accepting';
         transitionNo = 8;
       }
+
+      // 2.7 納品後処理の開始を同じ確定で操作記録へ残す
+      recordDeliveryFollowupWaiting(ctx.db, {
+        deliveryId,
+        ticketId: ticket.id,
+        phase,
+        workBranch: ticket.work_branch,
+        deliveryCommit,
+        expectedOld,
+        triggerSeq: followupTriggerSeq,
+        at: commitAt,
+      });
 
       const okEnv = makeAcceptedEnvelope<SubmitDeliverableHubOutput>({
         delivery_commit: deliveryCommit,
@@ -1548,16 +1565,7 @@ export async function handleSubmitDeliverable(
     if (env.outcome === 'accepted') {
       ctx.jobs.releaseDeliveryIdReservation(caller.callerKind, caller.callerRef, idemKey);
       ctx.jobs.scheduleKillLaunch(caller.launch.id, 'delivered');
-      ctx.jobs.scheduleAdvanceWorkBranch({
-        ticketId: ticket.id,
-        workBranch: ticket.work_branch,
-        repoPath: project.repo_path,
-        newCommit: deliveryCommit,
-        expectedOld,
-        ...(phase === 'build' && cfgProject !== undefined
-          ? { triggerChecksProject: cfgProject, workNo: ticket.work_no }
-          : {}),
-      });
+      ctx.jobs.notifyDeliveryFollowupScanner();
     }
 
     return env;
@@ -1621,14 +1629,14 @@ export async function handleSubmitVerdict(
       );
 
     const ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
-    const frozen = checkTicketAcceptable(ctx, ticket);
-    if (frozen !== null) {
+    const notAccepting = checkTicketAcceptable(ctx);
+    if (notAccepting !== null) {
       finishIdempotency(ctx.db, {
         callerKind: caller.callerKind,
         callerRef: caller.callerRef,
         idemKey,
         status: 'retryable',
-        responseJson: JSON.stringify(frozen),
+        responseJson: JSON.stringify(notAccepting),
         now,
       });
       recordOperationLog(ctx.db, {
@@ -1639,9 +1647,9 @@ export async function handleSubmitVerdict(
         target: ticket.work_no,
         result: 'rejected',
         rejectCategory: 'not_accepting',
-        detail: { condition: frozen.outcome === 'rejected' ? frozen.rejection.condition : 'not_accepting' },
+        detail: { condition: notAccepting.outcome === 'rejected' ? notAccepting.rejection.condition : 'not_accepting' },
       });
-      return { kind: 'done' as const, env: frozen };
+      return { kind: 'done' as const, env: notAccepting };
     }
 
     const assignee = AssigneeRow.parse(ctx.db.prepare('SELECT * FROM assignees WHERE id = ?').get(caller.assignee.id));
@@ -1689,13 +1697,16 @@ export async function handleSubmitVerdict(
       return finishReject('precondition', 'already_verdicted', 'この製造納品版に対する判定は既に記録されています');
     }
 
-    // 検査終了確認
-    const finishedCheck = ctx.db
-      .prepare(
-        'SELECT id FROM check_runs WHERE ticket_id = ? AND target_commit = ? AND ended_at IS NOT NULL AND all_required_ok IS NOT NULL ORDER BY id DESC LIMIT 1',
-      )
-      .get(ticket.id, targetCommit);
-    if (finishedCheck === undefined) {
+    // 検査終了確認（2.7 の 8：新版は delivery_id 一致、旧版は delivery_id IS NULL の終了行）
+    const buildFollowup = getDeliveryFollowupState(ctx.db, latestBuild.id);
+    const isNewBuildDeliv = buildFollowup !== null;
+    if (
+      ctx.jobs.isBranchUpdatePending(ticket.id) ||
+      ctx.jobs.isBranchUpdateFailed(ticket.id) ||
+      (buildFollowup !== null &&
+        (buildFollowup.latestStatus === 'waiting' || buildFollowup.latestStatus === 'failed')) ||
+      !hasValidCheckRunForDelivery(ctx.db, ticket.id, latestBuild.id, targetCommit, isNewBuildDeliv)
+    ) {
       return finishReject('precondition', 'checks_not_finished', '対象版の検査が終了していません');
     }
 
@@ -1832,14 +1843,14 @@ export async function handleSubmitVerdict(
       };
 
       const currentTicket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id));
-      const txFrozen = checkTicketAcceptable(ctx, currentTicket);
-      if (txFrozen !== null) {
+      const txNotAccepting = checkTicketAcceptable(ctx);
+      if (txNotAccepting !== null) {
         finishIdempotency(ctx.db, {
           callerKind: caller.callerKind,
           callerRef: caller.callerRef,
           idemKey,
           status: 'retryable',
-          responseJson: JSON.stringify(txFrozen),
+          responseJson: JSON.stringify(txNotAccepting),
           now: commitAt,
         });
         recordOperationLog(ctx.db, {
@@ -1850,9 +1861,11 @@ export async function handleSubmitVerdict(
           target: currentTicket.work_no,
           result: 'rejected',
           rejectCategory: 'not_accepting',
-          detail: { condition: txFrozen.outcome === 'rejected' ? txFrozen.rejection.condition : 'not_accepting' },
+          detail: {
+            condition: txNotAccepting.outcome === 'rejected' ? txNotAccepting.rejection.condition : 'not_accepting',
+          },
         });
-        return txFrozen;
+        return txNotAccepting;
       }
 
       const currentLaunch = LaunchRow.parse(
@@ -1925,12 +1938,15 @@ export async function handleSubmitVerdict(
         return finishTxReject('precondition', 'already_verdicted', 'この製造納品版に対する判定は既に記録されています');
       }
 
-      const txFinishedCheck = ctx.db
-        .prepare(
-          'SELECT id FROM check_runs WHERE ticket_id = ? AND target_commit = ? AND ended_at IS NOT NULL AND all_required_ok IS NOT NULL ORDER BY id DESC LIMIT 1',
-        )
-        .get(currentTicket.id, targetCommit);
-      if (txFinishedCheck === undefined) {
+      const txBuildFollowup = getDeliveryFollowupState(ctx.db, currentLatestBuild.id);
+      const isTxNewBuildDeliv = txBuildFollowup !== null;
+      if (
+        ctx.jobs.isBranchUpdatePending(currentTicket.id) ||
+        ctx.jobs.isBranchUpdateFailed(currentTicket.id) ||
+        (txBuildFollowup !== null &&
+          (txBuildFollowup.latestStatus === 'waiting' || txBuildFollowup.latestStatus === 'failed')) ||
+        !hasValidCheckRunForDelivery(ctx.db, currentTicket.id, currentLatestBuild.id, targetCommit, isTxNewBuildDeliv)
+      ) {
         return finishTxReject('precondition', 'checks_not_finished', '対象版の検査が終了していません');
       }
 
@@ -2100,7 +2116,7 @@ export function handleDecideReturn(
   input: DecideReturnInput,
 ): Envelope<DecideReturnHubOutput> {
   const { idempotency_key: idemKey, ...rest } = input;
-  let launchToSchedule: Parameters<JobCoordinator['scheduleLaunch']>[0] | null = null;
+  let scheduledLaunch = false;
   const env = executeIdempotentSync<DecideReturnHubOutput>(
     ctx,
     caller,
@@ -2117,8 +2133,8 @@ export function handleDecideReturn(
         return makeRejectedEnvelope('precondition', 'ticket_not_found', `チケット ${input.work_no} が見つかりません`);
       }
       const ticket = TicketRow.parse(rawTicket);
-      const frozen = checkTicketAcceptable(ctx, ticket);
-      if (frozen !== null) return frozen;
+      const notAccepting = checkTicketAcceptable(ctx);
+      if (notAccepting !== null) return notAccepting;
 
       if (ticket.state !== 'accepting') {
         return makeRejectedEnvelope('state_mismatch', 'state_not_accepting', '戻り先決定は検収中でのみ行えます', {
@@ -2214,15 +2230,15 @@ export function handleDecideReturn(
           const maxGenRow = ctx.db
             .prepare('SELECT COALESCE(MAX(generation), 0) AS max_gen FROM launches WHERE slot_id = ?')
             .get(slot.id) as { max_gen: number };
-          launchToSchedule = {
+          scheduledLaunch = enqueueLaunchReservation(ctx.db, {
             ticketId: ticket.id,
-            workNo: ticket.work_no,
+            slotId: slot.id,
             phase: targetPhase,
             rosterVersion: latestRoster.roster.version,
-            slotId: slot.id,
             expectedMaxGen: maxGenRow.max_gen,
             triggerSeq: tr.seq,
-          };
+            at: now,
+          });
         }
       }
 
@@ -2234,8 +2250,8 @@ export function handleDecideReturn(
     },
   );
 
-  if (env.outcome === 'accepted' && launchToSchedule !== null) {
-    ctx.jobs.scheduleLaunch(launchToSchedule);
+  if (env.outcome === 'accepted' && scheduledLaunch) {
+    ctx.jobs.notifyLaunchScanner();
   }
   return env;
 }
@@ -2247,7 +2263,7 @@ export function handlePostMessage(
   input: PostMessageInput,
 ): Envelope<PostMessageHubOutput> {
   const { idempotency_key: idemKey, ...rest } = input;
-  let reservations: LaunchReservation[] = [];
+  let wakeIds: number[] = [];
   const env = executeIdempotentSync<PostMessageHubOutput>(
     ctx,
     caller,
@@ -2298,8 +2314,8 @@ export function handlePostMessage(
         ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
       }
 
-      const frozen = checkTicketAcceptable(ctx, ticket);
-      if (frozen !== null) return frozen;
+      const notAccepting = checkTicketAcceptable(ctx);
+      if (notAccepting !== null) return notAccepting;
 
       const authorKind: AuthorKind = caller.kind === 'orchestrator' ? 'orchestrator' : 'assignee';
       const authorRef = caller.kind === 'orchestrator' ? 'orchestrator' : String(caller.assignee.id);
@@ -2321,7 +2337,7 @@ export function handlePostMessage(
       });
 
       // 宛先付きの投稿と回答で、在任中の担当を起こす仕事を作る（2.3、2.4）
-      reservations = planWake(ctx, ticket, {
+      wakeIds = planWake(ctx, ticket, {
         postId,
         threadSeq,
         kind: input.kind,
@@ -2337,10 +2353,8 @@ export function handlePostMessage(
       });
     },
   );
-  if (env.outcome === 'accepted') {
-    for (const r of reservations) {
-      ctx.jobs.scheduleLaunch(r);
-    }
+  if (env.outcome === 'accepted' && wakeIds.length > 0) {
+    ctx.jobs.notifyLaunchScanner();
   }
   return env;
 }
@@ -2447,7 +2461,7 @@ export async function handleWaitForEvent(
     rows = query();
     if (rows.length > 0) break;
     const remaining = deadline - Date.now();
-    if (remaining <= 0 || !ctx.isAccepting()) {
+    if (remaining <= 0 || !isHubAcceptingWork(ctx)) {
       timedOut = true;
       break;
     }
@@ -2727,8 +2741,8 @@ export function handleSubmitApprovalRequest(
       return makeRejectedEnvelope('precondition', 'ticket_not_found', `チケット ${input.work_no} が見つかりません`);
     }
     const ticket = TicketRow.parse(rawTicket);
-    const frozen = checkTicketAcceptable(ctx, ticket);
-    if (frozen !== null) return frozen;
+    const notAccepting = checkTicketAcceptable(ctx);
+    if (notAccepting !== null) return notAccepting;
 
     if (ticket.state !== 'designing') {
       return makeRejectedEnvelope(
@@ -2789,6 +2803,19 @@ export function handleSubmitApprovalRequest(
 
     if (validDesignDelivery === null || validDesignDelivery.delivery_commit === null) {
       return makeRejectedEnvelope('precondition', 'design_delivery_missing', '有効な設計納品がありません');
+    }
+
+    const designFollowup = getDeliveryFollowupState(ctx.db, validDesignDelivery.id);
+    if (
+      (designFollowup !== null &&
+        (designFollowup.latestStatus === 'waiting' || designFollowup.latestStatus === 'failed')) ||
+      (designFollowup === null && hasLegacyBranchUpdateFailure(ctx.db, ticket.id, validDesignDelivery.delivery_commit))
+    ) {
+      return makeRejectedEnvelope(
+        'transient',
+        'branch_update_pending',
+        '設計納品後の作業ブランチ更新が完了していません',
+      );
     }
 
     // 対応する納品投稿から先頭参照の設計書パスを取得する
@@ -2954,14 +2981,14 @@ export async function handleDeclareMergeable(
       return finishReject('precondition', 'ticket_not_found', `チケット ${input.work_no} が見つかりません`);
     }
     const ticket = TicketRow.parse(rawTicket);
-    const frozen = checkTicketAcceptable(ctx, ticket);
-    if (frozen !== null) {
+    const notAccepting = checkTicketAcceptable(ctx);
+    if (notAccepting !== null) {
       finishIdempotency(ctx.db, {
         callerKind: caller.callerKind,
         callerRef: caller.callerRef,
         idemKey,
         status: 'retryable',
-        responseJson: JSON.stringify(frozen),
+        responseJson: JSON.stringify(notAccepting),
         now,
       });
       recordOperationLog(ctx.db, {
@@ -2972,9 +2999,9 @@ export async function handleDeclareMergeable(
         target: ticket.work_no,
         result: 'rejected',
         rejectCategory: 'not_accepting',
-        detail: { condition: frozen.outcome === 'rejected' ? frozen.rejection.condition : 'not_accepting' },
+        detail: { condition: notAccepting.outcome === 'rejected' ? notAccepting.rejection.condition : 'not_accepting' },
       });
-      return { kind: 'done' as const, env: frozen };
+      return { kind: 'done' as const, env: notAccepting };
     }
 
     if (ticket.state !== 'accepting') {
@@ -2995,20 +3022,11 @@ export async function handleDeclareMergeable(
       return finishReject('precondition', 'acceptance_pass_missing', '有効な検収合格がありません');
     }
 
-    const finishedCheck = ctx.db
-      .prepare(
-        'SELECT id FROM check_runs WHERE ticket_id = ? AND target_commit = ? AND ended_at IS NOT NULL AND all_required_ok IS NOT NULL ORDER BY id DESC LIMIT 1',
-      )
-      .get(ticket.id, ticket.accepted_commit);
-    if (finishedCheck === undefined) {
-      return finishReject('precondition', 'checks_not_finished', '合格版の検査が終了していません');
-    }
-
     const latestBuild = ctx.db
       .prepare(
-        "SELECT delivery_commit FROM deliveries WHERE ticket_id = ? AND kind = 'deliverable' AND phase = 'build' ORDER BY id DESC LIMIT 1",
+        "SELECT id, delivery_commit FROM deliveries WHERE ticket_id = ? AND kind = 'deliverable' AND phase = 'build' ORDER BY id DESC LIMIT 1",
       )
-      .get(ticket.id) as { delivery_commit: Commit | null } | undefined;
+      .get(ticket.id) as { id: number; delivery_commit: Commit | null } | undefined;
 
     if (input.target_commit !== ticket.accepted_commit || latestBuild?.delivery_commit !== ticket.accepted_commit) {
       return finishReject(
@@ -3017,6 +3035,18 @@ export async function handleDeclareMergeable(
         '宣言対象コミット・検収合格版・最新製造納品版が一致しません',
         { current_target: { kind: 'commit', field: 'accepted_commit', value: ticket.accepted_commit } },
       );
+    }
+
+    const buildFollowup = getDeliveryFollowupState(ctx.db, latestBuild.id);
+    const isNewBuildDeliv = buildFollowup !== null;
+    if (
+      ctx.jobs.isBranchUpdatePending(ticket.id) ||
+      ctx.jobs.isBranchUpdateFailed(ticket.id) ||
+      (buildFollowup !== null &&
+        (buildFollowup.latestStatus === 'waiting' || buildFollowup.latestStatus === 'failed')) ||
+      !hasValidCheckRunForDelivery(ctx.db, ticket.id, latestBuild.id, ticket.accepted_commit, isNewBuildDeliv)
+    ) {
+      return finishReject('precondition', 'checks_not_finished', '合格版の検査が終了していません');
     }
 
     if (!ctx.jobs.tryAcquireTicketLock(ticket.id)) {
@@ -3132,14 +3162,14 @@ export async function handleDeclareMergeable(
       };
 
       const currentTicket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id));
-      const txFrozen = checkTicketAcceptable(ctx, currentTicket);
-      if (txFrozen !== null) {
+      const txNotAccepting = checkTicketAcceptable(ctx);
+      if (txNotAccepting !== null) {
         finishIdempotency(ctx.db, {
           callerKind: caller.callerKind,
           callerRef: caller.callerRef,
           idemKey,
           status: 'retryable',
-          responseJson: JSON.stringify(txFrozen),
+          responseJson: JSON.stringify(txNotAccepting),
           now: commitAt,
         });
         recordOperationLog(ctx.db, {
@@ -3150,9 +3180,11 @@ export async function handleDeclareMergeable(
           target: currentTicket.work_no,
           result: 'rejected',
           rejectCategory: 'not_accepting',
-          detail: { condition: txFrozen.outcome === 'rejected' ? txFrozen.rejection.condition : 'not_accepting' },
+          detail: {
+            condition: txNotAccepting.outcome === 'rejected' ? txNotAccepting.rejection.condition : 'not_accepting',
+          },
         });
-        return txFrozen;
+        return txNotAccepting;
       }
 
       if (currentTicket.state !== 'accepting') {
@@ -3173,20 +3205,11 @@ export async function handleDeclareMergeable(
         return finishTxReject('precondition', 'acceptance_pass_missing', '有効な検収合格がありません');
       }
 
-      const txFinishedCheck = ctx.db
-        .prepare(
-          'SELECT id FROM check_runs WHERE ticket_id = ? AND target_commit = ? AND ended_at IS NOT NULL AND all_required_ok IS NOT NULL ORDER BY id DESC LIMIT 1',
-        )
-        .get(currentTicket.id, currentTicket.accepted_commit);
-      if (txFinishedCheck === undefined) {
-        return finishTxReject('precondition', 'checks_not_finished', '合格版の検査が終了していません');
-      }
-
       const txLatestBuild = ctx.db
         .prepare(
-          "SELECT delivery_commit FROM deliveries WHERE ticket_id = ? AND kind = 'deliverable' AND phase = 'build' ORDER BY id DESC LIMIT 1",
+          "SELECT id, delivery_commit FROM deliveries WHERE ticket_id = ? AND kind = 'deliverable' AND phase = 'build' ORDER BY id DESC LIMIT 1",
         )
-        .get(currentTicket.id) as { delivery_commit: Commit | null } | undefined;
+        .get(currentTicket.id) as { id: number; delivery_commit: Commit | null } | undefined;
 
       if (
         input.target_commit !== currentTicket.accepted_commit ||
@@ -3198,6 +3221,24 @@ export async function handleDeclareMergeable(
           '宣言対象コミット・検収合格版・最新製造納品版が一致しません',
           { current_target: { kind: 'commit', field: 'accepted_commit', value: currentTicket.accepted_commit } },
         );
+      }
+
+      const txBuildFollowup = getDeliveryFollowupState(ctx.db, txLatestBuild.id);
+      const isTxNewBuildDeliv = txBuildFollowup !== null;
+      if (
+        ctx.jobs.isBranchUpdatePending(currentTicket.id) ||
+        ctx.jobs.isBranchUpdateFailed(currentTicket.id) ||
+        (txBuildFollowup !== null &&
+          (txBuildFollowup.latestStatus === 'waiting' || txBuildFollowup.latestStatus === 'failed')) ||
+        !hasValidCheckRunForDelivery(
+          ctx.db,
+          currentTicket.id,
+          txLatestBuild.id,
+          currentTicket.accepted_commit,
+          isTxNewBuildDeliv,
+        )
+      ) {
+        return finishTxReject('precondition', 'checks_not_finished', '合格版の検査が終了していません');
       }
 
       ctx.db

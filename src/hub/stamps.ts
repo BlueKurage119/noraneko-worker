@@ -33,8 +33,14 @@ import {
 } from '../contracts/ui-api.ts';
 import { projectPendingStamps, projectUiBoard, projectUiTicketDetail, projectUiTicketList } from './board.ts';
 import { appendApprovalRecord, ChainCorruptionError, computeIdempotencyDigest } from './chain.ts';
-import { type FreezeInfo, isTicketFrozen } from './freeze.ts';
-import type { JobCoordinator, LaunchReservation } from './jobs.ts';
+import { listTicketUnconfirmedLaunches } from './confirm-ended.ts';
+import {
+  cancelTicketPendingReservationsAndWakes,
+  enqueueLaunchReservation,
+  evaluateTicketFollowupForResume,
+  recordDeliveryFollowupWaiting,
+} from './followups.ts';
+import type { JobCoordinator } from './jobs.ts';
 import {
   beginIdempotency,
   finishIdempotency,
@@ -53,7 +59,6 @@ export interface StampServiceDeps {
   now: () => IsoTime;
   git: HubGitPort;
   jobs: JobCoordinator;
-  freeze: FreezeInfo;
   launcher: LauncherPort;
   isAccepting: () => boolean;
   onChainCorruption: (err: ChainCorruptionError) => void;
@@ -81,6 +86,11 @@ export class HubStampService implements StampService {
 
   constructor(deps: StampServiceDeps) {
     this.deps = deps;
+  }
+
+  // 受付状態の判定を 1 箇所へ集約する（段階2の計画停止で運転状態ごとに分ける土台）
+  private isHubAccepting(): boolean {
+    return this.deps.isAccepting();
   }
 
   async listTickets(q: TicketListQuery): Promise<Envelope<TicketListOutput>> {
@@ -134,7 +144,7 @@ export class HubStampService implements StampService {
         return rej;
       }
       const ticket = TicketRow.parse(raw);
-      const proj = projectUiTicketDetail(this.deps.db, ticket, isTicketFrozen(this.deps.db, ticket, this.deps.freeze));
+      const proj = projectUiTicketDetail(this.deps.db, ticket, false);
       recordOperationLog(this.deps.db, {
         at: this.deps.now(),
         callerKind: 'ui',
@@ -288,15 +298,8 @@ export class HubStampService implements StampService {
       }
       const ticket = TicketRow.parse(rawTicket);
 
-      if (!this.deps.isAccepting()) {
+      if (!this.isHubAccepting()) {
         return finishReject('not_accepting', 'hub_not_accepting', 'ハブは現在受付を停止しています');
-      }
-      if (isTicketFrozen(this.deps.db, ticket, this.deps.freeze)) {
-        return finishReject(
-          'not_accepting',
-          'existing_ticket_frozen',
-          '再起動前から存在するチケットへの新規変更は受け付けません',
-        );
       }
       if (ticket.state !== 'awaiting_design_approval') {
         return finishReject('state_mismatch', 'state_not_awaiting_design_approval', '設計承認待ち状態ではありません', {
@@ -408,15 +411,7 @@ export class HubStampService implements StampService {
       }
 
       const commitAt = this.deps.now();
-      let launchToSchedule: {
-        ticketId: number;
-        workNo: WorkNo;
-        phase: 'design' | 'build';
-        rosterVersion: number;
-        slotId: number;
-        expectedMaxGen: number;
-        triggerSeq: number;
-      } | null = null;
+      let scheduledLaunch = false;
 
       let env: Envelope<DesignApprovalOutput>;
       try {
@@ -453,15 +448,8 @@ export class HubStampService implements StampService {
           const currentTicket = TicketRow.parse(
             this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id),
           );
-          if (!this.deps.isAccepting()) {
+          if (!this.isHubAccepting()) {
             return finishTxReject('not_accepting', 'hub_not_accepting', 'ハブは現在受付を停止しています');
-          }
-          if (isTicketFrozen(this.deps.db, currentTicket, this.deps.freeze)) {
-            return finishTxReject(
-              'not_accepting',
-              'existing_ticket_frozen',
-              '再起動前から存在するチケットへの新規変更は受け付けません',
-            );
           }
           if (currentTicket.state !== 'awaiting_design_approval') {
             return finishTxReject('state_mismatch', 'state_changed', 'チケット状態が変化しました', {
@@ -633,18 +621,15 @@ export class HubStampService implements StampService {
 
             const buildSlot = latestRoster.slots.find((s) => s.phase === 'build');
             if (buildSlot !== undefined) {
-              const maxGenRow = this.deps.db
-                .prepare('SELECT COALESCE(MAX(generation), 0) AS max_gen FROM launches WHERE slot_id = ?')
-                .get(buildSlot.id) as { max_gen: number };
-              launchToSchedule = {
+              scheduledLaunch = enqueueLaunchReservation(this.deps.db, {
                 ticketId: currentTicket.id,
-                workNo: currentTicket.work_no,
+                slotId: buildSlot.id,
                 phase: 'build',
                 rosterVersion: latestRoster.roster.version,
-                slotId: buildSlot.id,
-                expectedMaxGen: maxGenRow.max_gen,
+                expectedMaxGen: slotMaxGeneration(this.deps.db, buildSlot.id),
                 triggerSeq: tr.seq,
-              };
+                at: commitAt,
+              });
             }
 
             const okEnv: Envelope<DesignApprovalOutput> = {
@@ -715,18 +700,15 @@ export class HubStampService implements StampService {
 
             const designSlot = latestRoster.slots.find((s) => s.phase === 'design');
             if (designSlot !== undefined) {
-              const maxGenRow = this.deps.db
-                .prepare('SELECT COALESCE(MAX(generation), 0) AS max_gen FROM launches WHERE slot_id = ?')
-                .get(designSlot.id) as { max_gen: number };
-              launchToSchedule = {
+              scheduledLaunch = enqueueLaunchReservation(this.deps.db, {
                 ticketId: currentTicket.id,
-                workNo: currentTicket.work_no,
+                slotId: designSlot.id,
                 phase: 'design',
                 rosterVersion: latestRoster.roster.version,
-                slotId: designSlot.id,
-                expectedMaxGen: maxGenRow.max_gen,
+                expectedMaxGen: slotMaxGeneration(this.deps.db, designSlot.id),
                 triggerSeq: tr.seq,
-              };
+                at: commitAt,
+              });
             }
 
             const okEnv: Envelope<DesignApprovalOutput> = {
@@ -819,8 +801,8 @@ export class HubStampService implements StampService {
         return makeEnvelope(DesignApprovalOutput).parse(rejEnv);
       }
 
-      if (env.outcome === 'accepted' && launchToSchedule !== null) {
-        this.deps.jobs.scheduleLaunch(launchToSchedule);
+      if (env.outcome === 'accepted' && scheduledLaunch) {
+        this.deps.jobs.notifyLaunchScanner();
       }
       return makeEnvelope(DesignApprovalOutput).parse(env);
     } finally {
@@ -854,22 +836,11 @@ export class HubStampService implements StampService {
     return views;
   }
 
-  // ハブの起動のときに閉じられた起動記録（2.7.3 の (a) 操作記録、(b) 前の版が閉じた形）の id
+  // ハブの再起動に伴って終了未確認として台帳に残っている起動 ID
   private bootClosedLaunchIds(ticketId: number): number[] {
-    const byLog = this.deps.db
-      .prepare(
-        `SELECT l.id AS id FROM launches l
-         JOIN operation_log o ON o.target = 'launch:' || l.id AND o.operation = 'boot_close_launch'
-         WHERE l.ticket_id = ?`,
-      )
-      .all(ticketId) as Array<{ id: number }>;
-    const byShape = this.deps.db
-      .prepare(
-        `SELECT id FROM launches
-         WHERE ticket_id = ? AND revoke_reason = 'hub_restart' AND end_reason = 'killed' AND ended_at = revoked_at`,
-      )
-      .all(ticketId) as Array<{ id: number }>;
-    return [...new Set([...byLog, ...byShape].map((r) => r.id))].sort((a, b) => a - b);
+    return listTicketUnconfirmedLaunches(this.deps.db, ticketId)
+      .filter((u) => u.reason === 'hub_restart' || u.reason === 'legacy_boot_close')
+      .map((u) => u.launch_id);
   }
 
   // 再開の判子の拒否の条件のうち、今当たるものを順4〜13 の順に返す（順5 は shownSeq があるときだけ見る）
@@ -883,20 +854,12 @@ export class HubStampService implements StampService {
       extra: { current_state: ticket.state },
     };
     if (ticket.state !== 'paused') {
-      if (isTicketFrozen(db, ticket, this.deps.freeze)) {
-        out.push({
-          category: 'not_accepting',
-          condition: 'existing_ticket_frozen',
-          message: '再起動前から存在するチケットで、一時停止中ではないため再開できません',
-        });
-      } else {
-        out.push({
-          category: 'state_mismatch',
-          condition: 'state_not_paused',
-          message: '一時停止の状態ではありません',
-          extra: { current_state: ticket.state },
-        });
-      }
+      out.push({
+        category: 'state_mismatch',
+        condition: 'state_not_paused',
+        message: '一時停止の状態ではありません',
+        extra: { current_state: ticket.state },
+      });
       if (shownSeq !== null && shownSeq !== ticket.last_transition_seq) {
         out.push(stale);
       }
@@ -913,7 +876,7 @@ export class HubStampService implements StampService {
       });
     }
     const reasons = JSON.parse(ticket.pause_reasons_json) as string[];
-    if (reasons.some((r) => r !== 'cli_failure' && r !== 'supervisor')) {
+    if (reasons.some((r) => r !== 'cli_failure' && r !== 'supervisor' && r !== 'hub_restart')) {
       out.push({
         category: 'precondition',
         condition: 'pause_reason_unresolved',
@@ -937,50 +900,22 @@ export class HubStampService implements StampService {
         message: '終了していない起動があります',
       });
     }
-    const slotIds = db
-      .prepare('SELECT rs.id AS id FROM roster_slots rs JOIN rosters r ON r.id = rs.roster_id WHERE r.ticket_id = ?')
-      .all(ticket.id) as Array<{ id: number }>;
-    if (slotIds.some((s) => jobs.isSlotBlocked(s.id))) {
+    const unconfirmedLaunches = listTicketUnconfirmedLaunches(db, ticket.id);
+    if (unconfirmedLaunches.length > 0) {
+      const ids = unconfirmedLaunches.map((u) => `#${u.launch_id}`).join('、');
       out.push({
         category: 'precondition',
         condition: 'slot_end_unconfirmed',
-        message: 'プロセスの終了を確かめられていない枠があります',
+        message: `プロセスの終了を確かめられていない起動（${ids}）があります。ハブ機で確かめ、confirm-ended で終了確認を記録してください`,
       });
     }
-    if (this.bootClosedLaunchIds(ticket.id).length > 0) {
+    const evalFollowup = evaluateTicketFollowupForResume(db, this.deps.config, ticket, jobs);
+    if (evalFollowup.kind === 'reject') {
       out.push({
         category: 'precondition',
-        condition: 'end_unconfirmed_before_restart',
-        message: 'ハブの再起動のときに終了を確かめられなかった起動があります。取消しだけができます',
+        condition: evalFollowup.condition,
+        message: evalFollowup.message,
       });
-    }
-    if (jobs.hasBranchUpdateUnfinished(ticket.id)) {
-      out.push({
-        category: 'precondition',
-        condition: 'branch_update_unfinished',
-        message: '作業ブランチの更新が終わっていません',
-      });
-    }
-    if (ticket.paused_from_state === 'accepting') {
-      const latestBuild = db
-        .prepare(
-          "SELECT delivery_commit FROM deliveries WHERE ticket_id = ? AND kind = 'deliverable' AND phase = 'build' ORDER BY id DESC LIMIT 1",
-        )
-        .get(ticket.id) as { delivery_commit: string | null } | undefined;
-      const target = latestBuild?.delivery_commit ?? null;
-      const finished =
-        target !== null &&
-        db
-          .prepare(
-            'SELECT 1 FROM check_runs WHERE ticket_id = ? AND target_commit = ? AND ended_at IS NOT NULL AND all_required_ok IS NOT NULL LIMIT 1',
-          )
-          .get(ticket.id, target) !== undefined;
-      const unfinished =
-        db.prepare('SELECT 1 FROM check_runs WHERE ticket_id = ? AND ended_at IS NULL LIMIT 1').get(ticket.id) !==
-        undefined;
-      if (!finished || unfinished) {
-        out.push({ category: 'precondition', condition: 'checks_unfinished', message: '検査が終わっていません' });
-      }
     }
     return out;
   }
@@ -1007,7 +942,7 @@ export class HubStampService implements StampService {
         paused_from_state: ticket.state === 'paused' ? ticket.paused_from_state : null,
         pause_reasons:
           ticket.state === 'paused' ? (JSON.parse(ticket.pause_reasons_json) as StampCheckOutput['pause_reasons']) : [],
-        frozen: isTicketFrozen(this.deps.db, ticket, this.deps.freeze),
+        frozen: false,
         clones,
         resume_blockers: this.resumeConditions(ticket, null).map((c) => c.condition),
       };
@@ -1275,19 +1210,14 @@ export class HubStampService implements StampService {
     ).map((r) => r.id);
   }
 
-  // 監督の指令で止める起動記録を失効させ、起動の予約（wake_requests）を取り消す（一時停止・取消しの共通。2.2 の4・5）
+  // 監督の指令で止める起動記録を失効させ、待ちの予約（launch_reservations・wake_requests）を取り消す（一時停止・取消しの共通）
   private revokeLaunchesAndWakes(ticketId: number, at: IsoTime): void {
     this.deps.db
       .prepare(
         "UPDATE launches SET revoked_at = ?, revoke_reason = COALESCE(revoke_reason, 'killed') WHERE ticket_id = ? AND revoked_at IS NULL",
       )
       .run(at, ticketId);
-    this.deps.db
-      .prepare(
-        `UPDATE wake_requests SET status = 'superseded', closed_at = ?, close_reason = 'ticket_not_workable'
-         WHERE ticket_id = ? AND status IN ('pending','reserved')`,
-      )
-      .run(at, ticketId);
+    cancelTicketPendingReservationsAndWakes(this.deps.db, ticketId, at, 'ticket_not_workable');
   }
 
   private dirtyWords(views: readonly CloneDirtyView[]): string {
@@ -1337,18 +1267,11 @@ export class HubStampService implements StampService {
       digest: computeIdempotencyDigest(op, inputWithoutKey),
       needClones: false,
       checkReject: (ticket) => {
-        if (!this.deps.isAccepting()) {
+        if (!this.isHubAccepting()) {
           return {
             category: 'not_accepting',
             condition: 'hub_not_accepting',
             message: 'ハブは現在受付を停止しています',
-          };
-        }
-        if (isTicketFrozen(this.deps.db, ticket, this.deps.freeze)) {
-          return {
-            category: 'not_accepting',
-            condition: 'existing_ticket_frozen',
-            message: '再起動前から存在するチケットは、一時停止できません',
           };
         }
         if (ticket.state === 'done' || ticket.state === 'cancelled') {
@@ -1467,9 +1390,9 @@ export class HubStampService implements StampService {
       workNo: parsed.work_no,
       digest: computeIdempotencyDigest(op, inputWithoutKey),
       needClones: true,
-      // 凍結の判定は当てない（2.7.2）。一時停止中も拒否しない
+      // 一時停止中も拒否しない
       checkReject: (ticket) => {
-        if (!this.deps.isAccepting()) {
+        if (!this.isHubAccepting()) {
           return {
             category: 'not_accepting',
             condition: 'hub_not_accepting',
@@ -1590,7 +1513,7 @@ export class HubStampService implements StampService {
       digest: computeIdempotencyDigest(op, inputWithoutKey),
       needClones: true,
       checkReject: (ticket) => {
-        if (!this.deps.isAccepting()) {
+        if (!this.isHubAccepting()) {
           return {
             category: 'not_accepting',
             condition: 'hub_not_accepting',
@@ -1606,6 +1529,7 @@ export class HubStampService implements StampService {
         if (backTo === null) {
           throw new Error('停止前の状態が記録されていません');
         }
+        const evalFollowup = evaluateTicketFollowupForResume(db, this.deps.config, ticket, this.deps.jobs);
         const rec = appendApprovalRecord(db, {
           ticketId: ticket.id,
           projectId: ticket.project_id,
@@ -1638,27 +1562,46 @@ export class HubStampService implements StampService {
           at,
         });
 
-        // 戻った状態の番の枠の起動を予約するか決める（2.4）
-        let reservation: LaunchReservation | null = null;
-        const phase = (['design', 'build', 'accept'] as Phase[]).find((p) => PHASE_STATES[p].includes(backTo));
-        if (phase !== undefined) {
-          const latest = getLatestRosterWithSlots(db, ticket.id);
-          const slot = latest?.slots.find((s) => s.phase === phase);
-          if (
-            latest !== null &&
-            slot !== undefined &&
-            !slotDeliveredInCurrentTurn(db, { ...ticket, state: backTo }, slot)
-          ) {
-            reservation = {
-              ticketId: ticket.id,
-              workNo: ticket.work_no,
-              phase,
-              rosterVersion: latest.roster.version,
-              slotId: slot.id,
-              expectedMaxGen: slotMaxGeneration(db, slot.id),
-              triggerSeq: tr.seq,
-              purpose: 'work',
-            };
+        // 2.7 未完の納品後処理があるときは後処理の再開を優先し、起動予約は後処理完了時に行う
+        let scheduledLaunch = false;
+        let followupResumed = false;
+        let followupSummaryNote = '';
+        if (evalFollowup.kind === 'ok' && evalFollowup.retry !== null) {
+          recordDeliveryFollowupWaiting(db, {
+            deliveryId: evalFollowup.retry.deliveryId,
+            ticketId: ticket.id,
+            phase: evalFollowup.retry.phase,
+            workBranch: evalFollowup.retry.initial.work_branch,
+            deliveryCommit: evalFollowup.retry.initial.delivery_commit,
+            expectedOld: evalFollowup.retry.initial.expected_old,
+            triggerSeq: evalFollowup.retry.initial.trigger_seq,
+            at,
+            reason: 'resume_retry',
+          });
+          followupResumed = true;
+          const actionText = evalFollowup.retry.phase === 'build' ? '作業ブランチ更新・検査' : '作業ブランチ更新';
+          followupSummaryNote = `。先に納品 #${evalFollowup.retry.deliveryId} の${actionText}を行います`;
+        } else {
+          // 戻った状態の番の枠の起動を予約するか決める（2.4）
+          const phase = (['design', 'build', 'accept'] as Phase[]).find((p) => PHASE_STATES[p].includes(backTo));
+          if (phase !== undefined) {
+            const latest = getLatestRosterWithSlots(db, ticket.id);
+            const slot = latest?.slots.find((s) => s.phase === phase);
+            if (
+              latest !== null &&
+              slot !== undefined &&
+              !slotDeliveredInCurrentTurn(db, { ...ticket, state: backTo }, slot)
+            ) {
+              scheduledLaunch = enqueueLaunchReservation(db, {
+                ticketId: ticket.id,
+                slotId: slot.id,
+                phase,
+                rosterVersion: latest.roster.version,
+                expectedMaxGen: slotMaxGeneration(db, slot.id),
+                triggerSeq: tr.seq,
+                at,
+              });
+            }
           }
         }
 
@@ -1668,22 +1611,23 @@ export class HubStampService implements StampService {
           authorKind: 'hub',
           authorRef: 'hub',
           to: ['orchestrator', 'supervisor'],
-          summary: `作業番号 ${ticket.work_no}：監督の指令で再開しました。戻った状態：${stateLabel[backTo]}。追跡済みファイルの未コミット差分：${this.dirtyWords(checkedClones)}。起動の予約：${reservation !== null ? 'あり' : 'なし'}。未コミット差分は新しい起動へ引き継がれません。前の作業クローンは残っています`,
+          summary: `作業番号 ${ticket.work_no}：監督の指令で再開しました。戻った状態：${stateLabel[backTo]}。追跡済みファイルの未コミット差分：${this.dirtyWords(checkedClones)}。起動の予約：${scheduledLaunch ? 'あり' : 'なし'}${followupSummaryNote}。未コミット差分は新しい起動へ引き継がれません。前の作業クローンは残っています`,
           refs: [],
           at,
         });
-        const toSchedule = reservation;
         return {
           out: {
             state: backTo,
             transition_no: 22,
             approval_record_seq: rec.seq,
-            launch_scheduled: toSchedule !== null,
+            launch_scheduled: scheduledLaunch,
           },
           approvalRecordSeq: rec.seq,
           after: () => {
-            if (toSchedule !== null) {
-              this.deps.jobs.scheduleLaunch(toSchedule);
+            if (followupResumed) {
+              this.deps.jobs.notifyDeliveryFollowupScanner();
+            } else if (scheduledLaunch) {
+              this.deps.jobs.notifyLaunchScanner();
             }
           },
         };

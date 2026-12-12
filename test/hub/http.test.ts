@@ -366,8 +366,8 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
 
       const c2 = await connectInMemoryMcp(handle2.hub, orchToken, orchToken);
       try {
-        // 既存非終端チケットへの新規変更は not_accepting
-        const frozenRes = await callMcpTool(c2.client, 'propose_roster', {
+        // 凍結撤去（2.2）：進行中の起動や検査がない再起動前チケットは凍結されず、新しい編成を受理できる
+        const resumedRoster = await callMcpTool(c2.client, 'propose_roster', {
           idempotency_key: 'rs_new_roster_1',
           work_no: workNo,
           slots: [
@@ -376,10 +376,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
             { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
           ],
         });
-        assert.equal(frozenRes.outcome, 'rejected');
-        if (frozenRes.outcome === 'rejected') {
-          assert.equal(frozenRes.rejection.category, 'not_accepting');
-        }
+        assert.equal(resumedRoster.outcome, 'accepted');
 
         // 旧 in_progress が status='rejected' (not_accepting) で確定していること
         const idemRow = handle2.hub.db

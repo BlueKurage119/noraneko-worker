@@ -10,7 +10,7 @@ import {
   stateLabel,
   type TicketState,
 } from '../contracts/domain.ts';
-import { LedgerTransitionRow, TicketRow } from '../contracts/ledger-schema.ts';
+import { LedgerTransitionRow, PausedStateSnapshotJson, TicketRow } from '../contracts/ledger-schema.ts';
 import type { TriggerOp } from '../contracts/transitions.ts';
 import { enqueueCommitItem } from './commit-hooks.ts';
 import { getTransitionRow } from './transition-table.ts';
@@ -163,6 +163,28 @@ export function applyTransition(db: DatabaseSync, params: ApplyTransitionParams)
   const nextSeq = seqRow.max_seq + 1;
   const nextTicketSeq = seqRow.max_ticket_seq + 1;
 
+  // 遷移前・遷移後の停止情報を PausedStateSnapshotJson で検証して記録する（Issue 50 の 2.8）
+  const fromPausedJson: string | null =
+    ticket.state === 'paused'
+      ? JSON.stringify(
+          PausedStateSnapshotJson.parse({
+            paused_from_state: ticket.paused_from_state,
+            pause_reasons: JSON.parse(ticket.pause_reasons_json) as PauseReason[],
+          }),
+        )
+      : null;
+
+  const nextPauseReasons: readonly PauseReason[] = params.pauseReasons ?? [];
+  const toPausedJson: string | null =
+    params.toState === 'paused' && !isCreation
+      ? JSON.stringify(
+          PausedStateSnapshotJson.parse({
+            paused_from_state: ticket.state,
+            pause_reasons: [...nextPauseReasons],
+          }),
+        )
+      : null;
+
   const validatedRow = LedgerTransitionRow.parse({
     seq: nextSeq,
     ticket_id: params.ticketId,
@@ -177,8 +199,8 @@ export function applyTransition(db: DatabaseSync, params: ApplyTransitionParams)
     to_scope: toScope,
     from_return_count: fromReturnCount,
     to_return_count: toReturnCount,
-    from_paused_json: null,
-    to_paused_json: null,
+    from_paused_json: fromPausedJson,
+    to_paused_json: toPausedJson,
     actor_kind: params.actorKind,
     actor_ref: params.actorRef,
     evidence_kind: params.evidenceKind,
@@ -226,7 +248,7 @@ export function applyTransition(db: DatabaseSync, params: ApplyTransitionParams)
   if (params.toState === 'paused' && !isCreation) {
     db.prepare('UPDATE tickets SET paused_from_state = ?, pause_reasons_json = ? WHERE id = ?').run(
       ticket.state,
-      JSON.stringify(params.pauseReasons ?? []),
+      JSON.stringify(nextPauseReasons),
       params.ticketId,
     );
   }

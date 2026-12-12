@@ -31,6 +31,7 @@ import type {
   FetchDeliveryRequest,
   FetchDeliveryResult,
   HubGitPort,
+  LaunchCliPortResult,
   LauncherPort,
   LauncherResult,
   MergeEvidence,
@@ -411,10 +412,7 @@ export class FakeLauncherPort implements LauncherPort {
     };
   }
 
-  async launchCli(
-    req: LaunchCliRequest,
-    onFrame: (f: LaunchFrame) => void,
-  ): Promise<LauncherResult<{ exit: ExitFrame }>> {
+  async launchCli(req: LaunchCliRequest, onFrame: (f: LaunchFrame) => void): Promise<LaunchCliPortResult> {
     this.calls.push({ port: 'launcher', op: 'launchCli', detail: { launch_id: req.launch_id, cli: req.cli } });
     const pgid = this.pgidSeq++;
     const pgStartedAt = 'Wed Dec 09 00:00:00 2026';

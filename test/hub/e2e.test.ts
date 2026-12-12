@@ -677,7 +677,11 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
         async launchCli(req, onFrame) {
           events.push({ op: 'launchCli', data: req });
           if (failLaunchCli) {
-            return { ok: false, error: { code: 'internal', message: `launchCli 失敗テスト (${req.cli})` } };
+            return {
+              ok: false,
+              error: { code: 'internal', message: `launchCli 失敗テスト (${req.cli})` },
+              stop_outcome: { status: 'not_started' },
+            };
           }
           return await baseLauncher.launchCli(req, onFrame);
         },

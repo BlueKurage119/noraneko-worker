@@ -27,6 +27,7 @@ import type {
   PendingQuestionView,
   PendingStamp,
   PendingStampsOutput,
+  SupervisorNoticeView,
   TicketDetailOutput,
   TicketListOutput,
   TicketSummaryView,
@@ -426,7 +427,7 @@ export function projectUiTicketList(
 export function projectUiTicketDetail(
   db: DatabaseSync,
   ticket: TicketRow,
-  frozen: boolean,
+  frozen = false,
 ): { hub: TicketDetailOutput; external: ExternalItem[] } {
   const project = ProjectRow.parse(db.prepare('SELECT * FROM projects WHERE id = ?').get(ticket.project_id));
   const external: ExternalItem[] = [];
@@ -448,6 +449,28 @@ export function projectUiTicketDetail(
         at: tr.at,
       };
     });
+
+  // チケット詳細で直接読める監督宛て通知（新しい順。Issue 50 の 2.8）
+  const noticeRows = db
+    .prepare("SELECT * FROM posts WHERE ticket_id = ? AND kind = 'notice' ORDER BY id DESC")
+    .all(ticket.id)
+    .map((r) => PostRow.parse(r))
+    .filter((p) => ToJson.parse(JSON.parse(p.to_json)).includes('supervisor'));
+
+  const supervisorNotices: SupervisorNoticeView[] = noticeRows.map((p) => {
+    const extIdx = external.length;
+    external.push({
+      author_kind: p.author_kind,
+      source: `post:${p.id}`,
+      untrusted_text: p.summary,
+    });
+    return {
+      post_id: p.id,
+      thread_seq: p.thread_seq,
+      at: p.at,
+      external_index: extIdx,
+    };
+  });
 
   return {
     hub: {
@@ -477,6 +500,7 @@ export function projectUiTicketDetail(
             }
           : null,
       frozen,
+      supervisor_notices: supervisorNotices,
     },
     external,
   };

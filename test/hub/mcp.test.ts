@@ -509,12 +509,12 @@ describe('MCP 13本・権限・失効・独立性（A-05）', () => {
       if (postRes.outcome !== 'accepted') throw new Error('unexpected');
       const workNo = postRes.hub.work_no;
 
-      let scheduleLaunchCount = 0;
-      const origSchedule = hub.jobs.scheduleLaunch.bind(hub.jobs);
-      hub.jobs.scheduleLaunch = (req, autoStart) => {
-        scheduleLaunchCount += 1;
-        return origSchedule(req, autoStart);
-      };
+      const waitingReservationCount = () =>
+        (
+          hub.db.prepare("SELECT COUNT(*) AS cnt FROM launch_reservations WHERE status = 'waiting'").get() as {
+            cnt: number;
+          }
+        ).cnt;
 
       // 1. 同ベンダーの別モデル（Copilot の claude-opus と claude-sonnet はどちらも anthropic）
       const sameVendorRes = await callMcpTool<{ independence: { ok: boolean } }>(orchConn.client, 'propose_roster', {
@@ -530,7 +530,7 @@ describe('MCP 13本・権限・失効・独立性（A-05）', () => {
       if (sameVendorRes.outcome === 'accepted') {
         assert.equal(sameVendorRes.hub.independence.ok, false);
       }
-      assert.equal(scheduleLaunchCount, 0);
+      assert.equal(waitingReservationCount(), 0);
       await hub.jobs.drainJobs();
       assert.equal(launcher.launched.length, 0);
       assert.equal((hub.db.prepare('SELECT COUNT(*) AS cnt FROM launches').get() as { cnt: number }).cnt, 0);
@@ -549,7 +549,7 @@ describe('MCP 13本・権限・失効・独立性（A-05）', () => {
       if (copilotVendorRes.outcome === 'accepted') {
         assert.equal(copilotVendorRes.hub.independence.ok, false);
       }
-      assert.equal(scheduleLaunchCount, 0);
+      assert.equal(waitingReservationCount(), 0);
       await hub.jobs.drainJobs();
       assert.equal(launcher.launched.length, 0);
       assert.equal((hub.db.prepare('SELECT COUNT(*) AS cnt FROM launches').get() as { cnt: number }).cnt, 0);
@@ -692,7 +692,8 @@ describe('MCP 13本・権限・失効・独立性（A-05）', () => {
       if (stampDetail.outcome === 'unchanged') {
         assert.equal(stampDetail.hub.ticket.work_no, workNo);
         assert.equal(stampDetail.hub.roster?.version, 3);
-        assert.deepEqual(stampDetail.external, [
+        assert.equal(stampDetail.external.length, 3);
+        assert.deepEqual(stampDetail.external.slice(0, 2), [
           { source: `ticket:${workNo}:requirement`, author_kind: 'orchestrator', untrusted_text: '要件C' },
           {
             source: `ticket:${workNo}:acceptance`,
@@ -700,6 +701,8 @@ describe('MCP 13本・権限・失効・独立性（A-05）', () => {
             untrusted_text: JSON.stringify(['条件C1', '条件C2']),
           },
         ]);
+        assert.equal(stampDetail.external[2]?.author_kind, 'hub');
+        assert.ok(stampDetail.external[2]?.untrusted_text.includes('起動を予約しませんでした'));
       }
 
       // 4. 過去版との衝突テスト（別チケットを用意し、過去の設計が anthropic のまま検収を anthropic にすると BR-058）
@@ -723,7 +726,7 @@ describe('MCP 13本・権限・失効・独立性（A-05）', () => {
         ],
       });
       const launchesBeforePast = (hub.db.prepare('SELECT COUNT(*) AS cnt FROM launches').get() as { cnt: number }).cnt;
-      const scheduleCountBeforePast = scheduleLaunchCount;
+      const waitingBeforePast = waitingReservationCount();
       const pastV2 = await callMcpTool<{ independence: { ok: boolean; violations: Array<{ rule: string }> } }>(
         orchConn.client,
         'propose_roster',
@@ -743,7 +746,7 @@ describe('MCP 13本・権限・失効・独立性（A-05）', () => {
         assert.ok(pastV2.hub.independence.violations.some((v) => v.rule === 'BR-058'));
       }
       // 過去版衝突(BR-058)でも起動予約なし
-      assert.equal(scheduleLaunchCount, scheduleCountBeforePast);
+      assert.equal(waitingReservationCount(), waitingBeforePast);
       await hub.jobs.drainJobs();
       assert.equal(
         (hub.db.prepare('SELECT COUNT(*) AS cnt FROM launches').get() as { cnt: number }).cnt,
@@ -1077,7 +1080,16 @@ describe('MCP 13本・権限・失効・独立性（A-05）', () => {
       await b1Conn.close();
       await hub.jobs.drainJobs();
 
-      const a1 = launcher.launched[2];
+      // all11_msg（build宛て質問）による answer 起動が先に起きていれば終了させ、以降の通常遷移の枠を空ける
+      for (const l of launcher.launched) {
+        if (l.cli === 'codex' && l.launchId !== b1.launchId && l.resolveExit !== undefined) {
+          l.resolveExit({ type: 'exit', code: 0, signal: null });
+        }
+      }
+      await hub.jobs.drainJobs();
+
+      // 検収1・製造2・検収2 の各起動を役割ごと（配列の古い順の該当枠、または最新）で引く
+      const a1 = launcher.launched.find((l) => l.cli === 'agy');
       assert.ok(a1 !== undefined);
       const a1Conn = await connectInMemoryMcp(hub, a1.token, orchToken);
       await callMcpTool(a1Conn.client, 'claim_contract', { idempotency_key: 'all11_ac1' });
@@ -1116,7 +1128,7 @@ describe('MCP 13本・権限・失効・独立性（A-05）', () => {
       await hub.jobs.drainJobs();
 
       // 製造2 -> 検収2 pass -> declare_mergeable
-      const b2 = launcher.launched[3];
+      const b2 = launcher.launched.filter((l) => l.cli === 'codex' && l.launchId !== b1.launchId).at(-1);
       assert.ok(b2 !== undefined);
       const b2Conn = await connectInMemoryMcp(hub, b2.token, orchToken);
       await callMcpTool(b2Conn.client, 'claim_contract', { idempotency_key: 'all11_bc2' });
@@ -1131,7 +1143,7 @@ describe('MCP 13本・権限・失効・独立性（A-05）', () => {
       await b2Conn.close();
       await hub.jobs.drainJobs();
 
-      const a2 = launcher.launched[4];
+      const a2 = launcher.launched.filter((l) => l.cli === 'agy' && l.launchId !== a1.launchId).at(-1);
       assert.ok(a2 !== undefined);
       const a2Conn = await connectInMemoryMcp(hub, a2.token, orchToken);
       await callMcpTool(a2Conn.client, 'claim_contract', { idempotency_key: 'all11_ac2' });
@@ -1378,7 +1390,16 @@ describe('盤面の投稿項目（Issue 5 A-09）', () => {
       await b1Conn.close();
       await hub.jobs.drainJobs();
 
-      const a1 = launcher.launched[2];
+      // all11_msg（build宛て質問）による answer 起動が先に起きていれば終了させ、以降の通常遷移の枠を空ける
+      for (const l of launcher.launched) {
+        if (l.cli === 'codex' && l.launchId !== b1.launchId && l.resolveExit !== undefined) {
+          l.resolveExit({ type: 'exit', code: 0, signal: null });
+        }
+      }
+      await hub.jobs.drainJobs();
+
+      // 検収1・製造2・検収2 の各起動を役割ごと（配列の古い順の該当枠、または最新）で引く
+      const a1 = launcher.launched.find((l) => l.cli === 'agy');
       assert.ok(a1 !== undefined);
       const a1Conn = await connectInMemoryMcp(hub, a1.token, orchToken);
       await callMcpTool(a1Conn.client, 'claim_contract', { idempotency_key: 'issue5_a09_ac1' });
@@ -1412,7 +1433,7 @@ describe('盤面の投稿項目（Issue 5 A-09）', () => {
       await b2Conn.close();
       await hub.jobs.drainJobs();
 
-      const a2 = launcher.launched[4];
+      const a2 = launcher.launched.filter((l) => l.cli === 'agy' && l.launchId !== a1.launchId).at(-1);
       assert.ok(a2 !== undefined);
       const a2Conn = await connectInMemoryMcp(hub, a2.token, orchToken);
       await callMcpTool(a2Conn.client, 'claim_contract', { idempotency_key: 'issue5_a09_ac2' });
@@ -1748,7 +1769,8 @@ describe('盤面の投稿項目（Issue 5 A-09）', () => {
       await hub.jobs.drainJobs();
 
       // 検収：同じ固定時刻で、自由投稿の判定を先に送る。統括から検収宛ての参照付き投稿も道具経由で作る
-      const a1 = launcher.launched[2];
+      // 検収1・製造2・検収2 の各起動を役割ごと（配列の古い順の該当枠、または最新）で引く
+      const a1 = launcher.launched.find((l) => l.cli === 'agy');
       assert.ok(a1 !== undefined);
       const a1Conn = await connectInMemoryMcp(hub, a1.token, orchToken);
       await callMcpTool(a1Conn.client, 'claim_contract', { idempotency_key: 'issue5_a09f_ac' });

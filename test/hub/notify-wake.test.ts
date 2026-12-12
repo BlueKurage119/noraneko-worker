@@ -624,17 +624,18 @@ describe('Issue 16 A-07〜A-10b: 質問での担当の起動（回答のため�
     return { env, workNo };
   }
 
-  it('A-07: 納品済みの設計担当への質問で、reserved の行ができ、起動の後に launched・answer の起動記録を指す', async () => {
+  it('A-07: 納品済みの設計担当への質問で、pending の行ができ、起動の後に launched・answer の起動記録を指す', async () => {
     const { env, workNo } = await deliveredDesignEnv();
     try {
-      const orig = env.hub.jobs.scheduleLaunch.bind(env.hub.jobs);
-      env.hub.jobs.scheduleLaunch = (r) => orig(r, false);
+      env.hub.jobs.setScannerPausedForTest(true);
       const q = await orchPost(env, workNo, { kind: 'question', to: ['design'], summary: '設計の要点を1文で' });
       assert.equal(q.outcome, 'accepted');
       let rows = wakeRows(env);
       assert.equal(rows.length, 1);
-      assert.equal(rows[0]?.status, 'reserved');
+      assert.equal(rows[0]?.status, 'pending');
       assert.equal(rows[0]?.launch_id, null);
+      env.hub.jobs.setScannerPausedForTest(false);
+      env.hub.jobs.notifyLaunchScanner();
       await env.hub.jobs.drainJobs();
       rows = wakeRows(env);
       assert.equal(rows[0]?.status, 'launched');
@@ -1022,7 +1023,11 @@ describe('Issue 16 A-11〜A-15b: 担当の終了の見分けと一時停止', ()
       const workNo = await openTicket(env2);
       await proposeRoster(env2, workNo);
       await deliverDesign(env2, workNo);
-      env2.launcher.launchCli = async () => ({ ok: false, error: { code: 'internal', message: '試験用の失敗' } });
+      env2.launcher.launchCli = async () => ({
+        ok: false,
+        error: { code: 'internal', message: '試験用の失敗' },
+        stop_outcome: { status: 'not_started' },
+      });
       await approveDesign(env2, workNo).catch(() => undefined);
       await env2.hub.jobs.drainJobs();
       await waitUntil(() => ticketOf(env2, workNo).state === 'paused');
@@ -1078,15 +1083,6 @@ describe('Issue 16 A-11〜A-15b: 担当の終了の見分けと一時停止', ()
       await env.hub.jobs.drainJobs();
       assert.equal(wakeRows(env)[0]?.status, 'pending');
       assert.equal(launchRows(env).length, launchesBefore, '起動中は起動が増えない');
-      // 予約を積む瞬間の行の状態を控える（reserved を経たことの確認）
-      const statusAtReserve: string[] = [];
-      const origSchedule = env.hub.jobs.scheduleLaunch.bind(env.hub.jobs);
-      env.hub.jobs.scheduleLaunch = (r, autoStart) => {
-        for (const id of r.wakeRequestIds ?? []) {
-          statusAtReserve.push(wakeRows(env).find((w) => w.id === id)?.status ?? 'none');
-        }
-        origSchedule(r, autoStart);
-      };
       await finishLaunch(env, rec, 0);
       assert.notEqual(ticketOf(env, workNo).state, 'paused');
       assert.equal(failureNotices(env).filter((n) => n.summary.includes('一時停止しました')).length, 0);
@@ -1094,7 +1090,6 @@ describe('Issue 16 A-11〜A-15b: 担当の終了の見分けと一時停止', ()
       await env.hub.jobs.drainJobs();
       const row = wakeRows(env)[0];
       assert.equal(row?.status, 'launched');
-      assert.deepEqual(statusAtReserve, ['reserved'], '予約の時点で reserved だったこと');
       const next = launchRows(env).find((x) => x.id === row?.launch_id);
       assert.equal(next?.purpose, 'work');
     } finally {
@@ -1102,7 +1097,7 @@ describe('Issue 16 A-11〜A-15b: 担当の終了の見分けと一時停止', ()
     }
   });
 
-  it('A-15b: 起動記録を作る前に止まった予約の行は superseded（launch_id なし）。ハブの再起動で pending・reserved はすべて superseded', async () => {
+  it('A-15b: 起動記録を作る前に止まった予約の行は superseded（launch_id なし）。正常チケットの pending・旧 reserved は再起動で pending に揃う', async () => {
     const dbDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-i16-db-'));
     const dbPath = path.join(dbDir, 'ledger.db');
     const env = await makeEnv({ dbPath });
@@ -1112,21 +1107,23 @@ describe('Issue 16 A-11〜A-15b: 担当の終了の見分けと一時停止', ()
       await proposeRoster(env, workNo);
       await deliverDesign(env, workNo);
       // 作業クローンの用意を失敗させる
-      env.launcher.createClone = async () => ({ ok: false, error: { code: 'internal', message: '試験用の失敗' } });
+      env.launcher.createClone = async () => ({
+        ok: false,
+        error: { code: 'internal', message: '試験用の失敗' },
+      });
       await orchPost(env, workNo, { kind: 'question', to: ['design'], summary: '質問1' });
       await env.hub.jobs.drainJobs();
       const first = wakeRows(env)[0];
       assert.equal(first?.status, 'superseded');
       assert.equal(first?.launch_id, null);
 
-      // 予約中と待機中の行を作る
-      const orig = env.hub.jobs.scheduleLaunch.bind(env.hub.jobs);
-      env.hub.jobs.scheduleLaunch = (r) => orig(r, false);
+      // 走査を止めた状態で pending と旧 reserved を作る
+      env.hub.jobs.setScannerPausedForTest(true);
       await orchPost(env, workNo, { kind: 'question', to: ['design'], summary: '質問2' });
-      assert.equal(wakeRows(env)[1]?.status, 'reserved');
+      assert.equal(wakeRows(env)[1]?.status, 'pending');
       env.hub.db
         .prepare(
-          "INSERT INTO wake_requests (ticket_id, slot_id, cause, post_id, status, created_at) SELECT ticket_id, slot_id, 'mention', post_id, 'pending', created_at FROM wake_requests WHERE id = 2",
+          "INSERT INTO wake_requests (ticket_id, slot_id, cause, post_id, status, created_at) SELECT ticket_id, slot_id, 'mention', post_id, 'reserved', created_at FROM wake_requests WHERE id = 2",
         )
         .run();
     } finally {
@@ -1136,12 +1133,11 @@ describe('Issue 16 A-11〜A-15b: 担当の終了の見分けと一時停止', ()
     try {
       const env2 = await makeEnv({ dbPath });
       try {
+        await env2.hub.jobs.drainJobs();
         const rows = wakeRows(env2);
         assert.equal(rows.length, 3);
-        for (const r of rows.slice(1)) {
-          assert.equal(r.status, 'superseded');
-          assert.equal(r.close_reason, 'hub_restart');
-        }
+        assert.equal(rows[1]?.status, 'launched');
+        assert.equal(rows[2]?.status, 'launched');
       } finally {
         await closeEnv(env2);
       }
@@ -1275,11 +1271,10 @@ describe('Issue 16 A-16〜A-20: 起こせない相手と回数の歯止め', () 
       await env.hub.jobs.drainJobs();
       assert.equal(wakeRows(env)[5]?.status, 'rate_limited');
       assert.equal(launchRows(env).length, launchesAfter);
-      const orig = env.hub.jobs.scheduleLaunch.bind(env.hub.jobs);
-      env.hub.jobs.scheduleLaunch = (r) => orig(r, false);
+      env.hub.jobs.setScannerPausedForTest(true);
       await orchPost(env, workNo, { kind: 'question', to: ['design'], summary: '新しい質問' });
       const last = wakeRows(env).at(-1);
-      assert.ok(last !== undefined && ['pending', 'reserved'].includes(last.status), last?.status);
+      assert.ok(last !== undefined && last.status === 'pending', last?.status);
     } finally {
       await closeEnv(env);
     }
@@ -1339,28 +1334,22 @@ describe('Issue 16 A-16〜A-20: 起こせない相手と回数の歯止め', () 
         await conn.close();
       }
       await env.hub.jobs.drainJobs();
-      const origSchedule = env.hub.jobs.scheduleLaunch.bind(env.hub.jobs);
-      let held = 0;
-      env.hub.jobs.scheduleLaunch = (r, autoStart) => {
-        if ((r.wakeRequestIds ?? []).length === 0 && r.phase === 'build' && held === 0) {
-          held += 1;
-          origSchedule(r, false);
-          return;
-        }
-        origSchedule(r, autoStart);
-      };
+      // 走査を止めたうえで、まず質問（wake_requests, answer）を先に積み、時刻を進めてから decide_return（launch_reservations, work）を積む。
+      // 時刻順の走査で answer が先に起動し世代が進んでも、遷移の予約は取り消されず、その終了後に起動される。
+      env.hub.jobs.setScannerPausedForTest(true);
+      seedAssigneeQuestion(env, workNo, slotIdOf(env, workNo, 'build'));
+      const launchesBefore = env.launcher.launched.length;
+      const q = await orchPost(env, workNo, { kind: 'question', to: ['build'], summary: '製造担当へ質問' });
+      assert.equal(q.outcome, 'accepted');
+      env.clock.advanceMs(1000);
       const dec = await callMcpTool(env.orch.client, 'decide_return', {
         idempotency_key: key(env, 'dec'),
         work_no: workNo,
         return_to: 'building',
       });
       assert.equal(dec.outcome, 'accepted');
-      assert.equal(held, 1, '遷移による製造の予約を待ち行列に置いたこと');
-      // 製造担当に回答のない質問があるので、出すべき成果はなく、起こす起動は answer になる（2.5.1）
-      seedAssigneeQuestion(env, workNo, slotIdOf(env, workNo, 'build'));
-      const launchesBefore = env.launcher.launched.length;
-      const q = await orchPost(env, workNo, { kind: 'question', to: ['build'], summary: '製造担当へ質問' });
-      assert.equal(q.outcome, 'accepted');
+      env.hub.jobs.setScannerPausedForTest(false);
+      env.hub.jobs.notifyLaunchScanner();
       await waitUntil(() => env.launcher.launched.length === launchesBefore + 1);
       const drain = env.hub.jobs.drainJobs();
       await sleep(50);
@@ -1388,7 +1377,7 @@ describe('Issue 16 A-16〜A-20: 起こせない相手と回数の歯止め', () 
     }
   });
 
-  it('A-20b: 新しい起動の前の後始末で止められる旧起動は killed で終わり、障害にならず、チケットは一時停止にならない', async () => {
+  it('A-20b: 同じ枠に終了していない起動がある間、台帳の予約は今の起動を追い出さず待ち、障害にも一時停止にもならない', async () => {
     const env = await makeEnv();
     try {
       const workNo = await openTicket(env);
@@ -1396,7 +1385,7 @@ describe('Issue 16 A-16〜A-20: 起こせない相手と回数の歯止め', () 
       const rec = await deliverDesign(env, workNo);
       const ticket = ticketOf(env, workNo);
       const designSlot = slotIdOf(env, workNo, 'design');
-      // 設計の起動記録を、プロセスの控えのある未終了の状態に戻す（予約の処理の時点で旧起動が残っている形）
+      // 設計の起動記録を未終了の状態に戻す（同じ枠に終了していない起動が残っている形）
       env.hub.db
         .prepare(
           `UPDATE launches SET ended_at = NULL, end_reason = NULL, exit_code = NULL, revoked_at = NULL,
@@ -1404,18 +1393,23 @@ describe('Issue 16 A-16〜A-20: 起こせない相手と回数の歯止め', () 
         )
         .run(rec.launchId);
       const failuresBefore = failureNotices(env).length;
-      env.hub.jobs.scheduleLaunch({
-        ticketId: ticket.id,
-        workNo,
-        phase: 'design',
-        rosterVersion: 1,
-        slotId: designSlot,
-        expectedMaxGen: 1,
-        triggerSeq: ticket.last_transition_seq,
-      });
+      env.hub.db
+        .prepare(
+          `INSERT INTO launch_reservations (
+             ticket_id, slot_id, phase, roster_version, expected_max_gen, trigger_seq, created_at, status
+           ) VALUES (?, ?, 'design', 1, 1, ?, ?, 'waiting')`,
+        )
+        .run(ticket.id, designSlot, ticket.last_transition_seq, env.clock.now());
+      env.hub.jobs.notifyLaunchScanner();
       await env.hub.jobs.drainJobs();
       const old = launchRows(env).find((l) => l.id === rec.launchId);
-      assert.equal(old?.end_reason, 'killed');
+      assert.equal(old?.ended_at, null, '動いている起動は追い出されない（2.4.2 の 4）');
+      const resRow = env.hub.db
+        .prepare('SELECT status FROM launch_reservations WHERE slot_id = ? ORDER BY id DESC LIMIT 1')
+        .get(designSlot) as {
+        status: string;
+      };
+      assert.equal(resRow.status, 'waiting', '枠の終了まで予約は waiting で残る');
       assert.notEqual(ticketOf(env, workNo).state, 'paused');
       assert.equal(failureNotices(env).length, failuresBefore, '障害の通知は出ない');
       assert.equal(
@@ -1433,15 +1427,22 @@ describe('Issue 16 A-16〜A-20: 起こせない相手と回数の歯止め', () 
 });
 
 describe('Issue 16 A-21: 台帳の版の移し替え', () => {
-  it('A-21: 版1の台帳は版2へ移り、既存の起動記録の purpose は work、既存の投稿の reply_to_post_id は NULL。版3は起動を止める', () => {
+  it('A-21: 版1の台帳は版3へ移り、既存の起動記録の purpose は work、既存の投稿の reply_to_post_id は NULL。版4は起動を止める', () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-i16-mig-'));
     try {
       const v1Path = path.join(dir, 'v1.db');
       const raw = new DatabaseSync(v1Path);
       raw.exec('PRAGMA foreign_keys = OFF;');
-      const v1Ddl = LEDGER_DDL.filter((d) => !d.includes('wake_requests'))
+      const v1Ddl = LEDGER_DDL.filter(
+        (d) =>
+          !d.includes('wake_requests') &&
+          !d.includes('launch_reservations') &&
+          !d.includes('launch_end_unconfirmed') &&
+          !d.includes('hub_runs'),
+      )
         .map((d) => d.replace(/\n {2}purpose .*?,\n/, '\n'))
-        .map((d) => d.replace('\n  reply_to_post_id INTEGER,', ''));
+        .map((d) => d.replace('\n  reply_to_post_id INTEGER,', ''))
+        .map((d) => d.replace(/,\n {2}delivery_id[\s\S]*?STRICT;/, '\n) STRICT;'));
       for (const ddl of v1Ddl) raw.exec(ddl);
       const now = '2026-12-09T00:00:00.000Z';
       raw.exec(
@@ -1459,7 +1460,7 @@ describe('Issue 16 A-21: 台帳の版の移し替え', () => {
 
       const db = openLedger(v1Path);
       try {
-        assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 2);
+        assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 3);
         assert.equal(
           (db.prepare('SELECT purpose FROM launches WHERE id = 1').get() as { purpose: string }).purpose,
           'work',
@@ -1474,12 +1475,12 @@ describe('Issue 16 A-21: 台帳の版の移し替え', () => {
         db.close();
       }
 
-      const v3Path = path.join(dir, 'v3.db');
-      const raw3 = new DatabaseSync(v3Path);
-      for (const ddl of LEDGER_DDL) raw3.exec(ddl);
-      raw3.exec('PRAGMA user_version = 3;');
-      raw3.close();
-      assert.throws(() => openLedger(v3Path), /台帳の版が一致しません/);
+      const v4Path = path.join(dir, 'v4.db');
+      const raw4 = new DatabaseSync(v4Path);
+      for (const ddl of LEDGER_DDL) raw4.exec(ddl);
+      raw4.exec('PRAGMA user_version = 4;');
+      raw4.close();
+      assert.throws(() => openLedger(v4Path), /台帳の版が一致しません/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -887,6 +887,19 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       }
     }
 
+    const notices = Array.isArray(detail.supervisor_notices) ? detail.supervisor_notices : [];
+    el.ticketDetailBody.appendChild(makeEl('h3', null, '監督宛て通知 (' + notices.length + '件)'));
+    if (notices.length === 0) {
+      el.ticketDetailBody.appendChild(makeEl('div', 'meta', '監督宛ての通知はありません。'));
+    } else {
+      for (const notice of notices) {
+        const box = makeEl('div', 'post-item');
+        box.appendChild(makeEl('div', 'meta', '投稿 #' + notice.thread_seq + ' / 時刻: ' + notice.at));
+        box.appendChild(renderExternalItem(externalList, notice.external_index));
+        el.ticketDetailBody.appendChild(box);
+      }
+    }
+
     const lifecycleHost = lifecycleHostFor(detail.ticket.work_no);
     el.ticketDetailBody.appendChild(lifecycleHost);
     void renderLifecycleControls(detail, lifecycleHost);
@@ -898,6 +911,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
   const LIFECYCLE_REASON_LABEL = {
     cli_failure: 'CLI障害（再開の判子で解消扱い）',
     supervisor: '監督の指令（再開の判子で解消扱い）',
+    hub_restart: 'ハブの再起動（終了確認の後に再開の判子で解消扱い）',
   };
 
   function dirtyLabel(v) {
@@ -998,9 +1012,6 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
     }
 
     host.appendChild(makeEl('h3', null, '一時停止・再開・取消し'));
-    if (check.frozen) {
-      host.appendChild(makeEl('div', 'warn-msg', 'ハブの再起動の前のチケット（凍結中）です。'));
-    }
     host.appendChild(makeEl('div', 'meta', '追跡済みファイルの未コミット差分：' + clonesText()));
 
     if (check.state === 'paused') {
