@@ -1096,13 +1096,177 @@ export function readTestPassphrase(layout: M12Layout): string | null {
   }
 }
 
-// ---- Issue 17：受注者が claude を起こせるかの確かめの行（--check-login。設計書 4.5.1） ----
+// ---- Issue 45：受注者が claude を起こせるかの確かめ（--check-login。設計書 3.3、4.5、4.6） ----
 
-// 受注者として claude を1回だけ起動し、終了コードだけを表示する1行。実行ファイルは単一引用符で囲む。
-// パスに単一引用符が含まれるときは、行を作らない（null）。出力の本文は捨てる（認証の中身も応答の文も出さない）
-export function claudeStartCheckLine(workerUser: string, executable: string): string | null {
-  if (executable.includes("'")) return null;
-  return `sudo -u ${workerUser} -H /bin/sh -c 'cd / && "$1" -p "OK とだけ答えてください" >/dev/null 2>&1' sh '${executable}'; printf 'claude_start_exit=%s\\n' "$?"`;
+// 監督のホーム。ユーザーの登録から取る（環境変数 HOME・os.homedir() には頼らない。設計書 3.3.1）
+export function supervisorHome(): string {
+  return os.userInfo().homedir;
+}
+
+// 結果の場所の親（監督のホームの下。証拠の控えの親と同じ .noraneko-verify の下）
+export const CHECK_LOGIN_PARENT = '.noraneko-verify/check-login';
+
+// 単一引用符・改行・制御文字（\x00〜\x1f、\x7f）を含まない文字列か。行に埋める値の検査（設計書 3.3.2）
+export function isShellSafeValue(value: string): boolean {
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (ch === "'" || code <= 0x1f || code === 0x7f) return false;
+  }
+  return true;
+}
+
+// 受注者として claude を1回だけ起動し、終了コードと時刻・標準エラーの末尾・（0以外なら）リンクの様子を、試行のフォルダーへ残す1行。
+// 書き込みは監督のサブシェル（umask 077）が行う。実行ファイルと試行のフォルダーは単一引用符で囲む。
+// どちらかに単一引用符・改行・制御文字があれば行を作らない（null）。出力の本文は画面に出さない。
+// シェルの変数は波括弧で囲み、単一引用符の外の $ の次は { ( ? のどれかにする（設計書 3.3.2）
+export function claudeStartCheckLine(
+  workerUser: string,
+  executable: string,
+  tryDir: string,
+  tryNo: number,
+): string | null {
+  if (!isShellSafeValue(executable) || !isShellSafeValue(tryDir)) return null;
+  const inner = `cd / || exit 125; e=$( { "\${1}" -p "OK とだけ答えてください" </dev/null >/dev/null; } 2>&1 ); c=$?; printf "%s\\n" "\${e}" | tail -n 20 >&2; if [ "\${c}" -ne 0 ]; then ls -l "\${1}" 2>&1; ls -lL "\${1}" 2>&1; fi; exit "\${c}"`;
+  const base = `${tryDir}/try-${tryNo}`;
+  return `( umask 077; sudo -u ${workerUser} -H /bin/sh -c '${inner}' sh '${executable}' >'${base}.ls' 2>'${base}.stderr'; c=$?; printf 'exit=%s at=%s\\n' "\${c}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >'${base}.exit'; printf 'claude_start_exit=%s\\n' "\${c}" )`;
+}
+
+// 監督がログインし直すときの1行（-H を付ける。設計書 4.5）
+export function claudeLoginAgainLine(workerUser: string, executable: string): string | null {
+  if (!isShellSafeValue(executable)) return null;
+  return `sudo -u ${workerUser} -H /bin/sh -c 'cd && exec "\${1}"' sh '${executable}'`;
+}
+
+// 受注者の認証ファイルの有無だけを見る1行（中身は読まない。設計書 4.6）
+export function credentialsFileCheckLine(workerUser: string): string {
+  return `sudo -u ${workerUser} -H /bin/sh -c 'cd && if [ -e .claude/.credentials.json ]; then echo "credentials_file=present"; else echo "credentials_file=absent"; fi'`;
+}
+
+function stampOf(now: Date): string {
+  return now
+    .toISOString()
+    .replace(/\.\d+Z$/, 'Z')
+    .replace(/[-:]/g, '');
+}
+
+// 流すたびに新しい試行のフォルダーを作る（<UTC の時刻>。重なれば -2 などを付ける。親も 0700）。前の記録には触れない
+export function createCheckLoginDir(home: string, now: Date): string {
+  const parent = path.join(home, CHECK_LOGIN_PARENT);
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  for (let up = parent, i = 0; i < 2; i += 1, up = path.dirname(up)) chmodQuiet(up, 0o700);
+  const stamp = stampOf(now);
+  let dir = path.join(parent, stamp);
+  for (let n = 2; existsSync(dir); n += 1) dir = path.join(parent, `${stamp}-${n}`);
+  mkdirSync(dir, { mode: 0o700 });
+  chmodQuiet(dir, 0o700);
+  return dir;
+}
+
+// 機械の起動時刻（sysctl の秒の値。sudo は要らない）。取れなければ「不明」
+export function readBootTime(): string {
+  try {
+    const out = execFileSync('sysctl', ['-n', 'kern.boottime'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const m = /sec\s*=\s*(\d+)/.exec(out);
+    if (m?.[1] === undefined) return '不明';
+    const d = new Date(Number(m[1]) * 1000);
+    return Number.isNaN(d.getTime()) ? '不明' : d.toISOString().replace(/\.\d+Z$/, 'Z');
+  } catch {
+    return '不明';
+  }
+}
+
+export interface TryRecord {
+  exitCode: number;
+  at: string;
+}
+
+// try-<番号>.exit（exit=<数> at=<UTC の時刻> の1行）を読む。無い・形が違うときは null（未実行）
+export function readTryRecord(tryDir: string, tryNo: number): TryRecord | null {
+  let text: string;
+  try {
+    text = readFileSync(path.join(tryDir, `try-${tryNo}.exit`), 'utf8');
+  } catch {
+    return null;
+  }
+  const m = /^exit=(\d{1,3}) at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\n?$/.exec(text);
+  if (m?.[1] === undefined || m[2] === undefined) return null;
+  const exitCode = Number(m[1]);
+  return exitCode > 255 ? null : { exitCode, at: m[2] };
+}
+
+export const CHECK_LOGIN_PHRASES = [
+  'Not logged in',
+  'No such file or directory',
+  'not found',
+  'command not found',
+  'Permission denied',
+] as const;
+
+export type LinkTarget = '見ていない' | '無い' | '在る' | '判別できない';
+
+// 報告に出す、試行ごとの項目（許可リスト。設計書 3.3.3）。標準エラーと ls の本文・パス・持ち主の欄は入れない
+export interface TryReport {
+  tryNo: number;
+  exitCode: number;
+  classification: '0' | '1' | '126' | '127' | 'その他';
+  at: string;
+  linkTarget: LinkTarget;
+  stderrLines: number;
+  phrases: Record<(typeof CHECK_LOGIN_PHRASES)[number], '含む' | '含まない'>;
+}
+
+function readTextOrEmpty(file: string): string {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+// 生の記録（.stderr・.ls）を読み、許可リストの項目だけを取り出す。生の記録は書き換えず、消さない
+export function buildTryReport(tryDir: string, tryNo: number, record: TryRecord): TryReport {
+  const stderrText = readTextOrEmpty(path.join(tryDir, `try-${tryNo}.stderr`));
+  const lsText = readTextOrEmpty(path.join(tryDir, `try-${tryNo}.ls`));
+  let linkTarget: LinkTarget;
+  if (record.exitCode === 0) linkTarget = '見ていない';
+  else if (lsText.includes('No such file or directory')) linkTarget = '無い';
+  else if (lsText.split('\n').some((l) => l.startsWith('-'))) linkTarget = '在る';
+  else linkTarget = '判別できない';
+  const lower = stderrText.toLowerCase();
+  const phrases = {} as TryReport['phrases'];
+  for (const p of CHECK_LOGIN_PHRASES) phrases[p] = lower.includes(p.toLowerCase()) ? '含む' : '含まない';
+  const code = record.exitCode;
+  return {
+    tryNo,
+    exitCode: code,
+    classification: code === 0 ? '0' : code === 1 ? '1' : code === 126 ? '126' : code === 127 ? '127' : 'その他',
+    at: record.at,
+    linkTarget,
+    stderrLines: stderrText.split('\n').filter((l) => l.trim().length > 0).length,
+    phrases,
+  };
+}
+
+export type LoginStageStatus = '合格' | '不合格' | '未実行';
+
+export interface CheckLoginReport {
+  version: 1;
+  // 試行のフォルダーの名（UTC の時刻）
+  tryFolder: string;
+  machineBootTime: string;
+  stages: Record<'L-1' | 'L-2' | 'L-3', { status: LoginStageStatus; note?: string }>;
+  tries: TryReport[];
+}
+
+// check-login.json（0600）を試行のフォルダーに書く
+export function writeCheckLoginReport(tryDir: string, report: CheckLoginReport): string {
+  const file = path.join(tryDir, 'check-login.json');
+  writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
+  chmodQuiet(file, 0o600);
+  return file;
 }
 
 // ---- Issue 17：証拠の控え（設計書 4.5.4） ----

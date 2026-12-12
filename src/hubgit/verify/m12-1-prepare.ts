@@ -5,16 +5,24 @@ import { fileURLToPath } from 'node:url';
 import {
   backupTakeLine,
   buildOrchestratorInstructions,
+  buildTryReport,
+  CHECK_LOGIN_PHRASES,
+  type CheckLoginReport,
   checkHubStopped,
+  claudeLoginAgainLine,
   claudeStartCheckLine,
   confirmBackupAfterSudo,
   consoleIo,
+  createCheckLoginDir,
+  credentialsFileCheckLine,
   DEFAULT_ROSTER,
   decideStart,
   formatOutput,
   HUB_RUNNING_NEXT,
   HUB_RUNNING_NOTE,
+  homeRelative,
   type ItemRecord,
+  isShellSafeValue,
   type M12Io,
   type M12Layout,
   type M12State,
@@ -25,7 +33,9 @@ import {
   type PortProbe,
   parsePrepareArgs,
   planConfigBackup,
+  readBootTime,
   readState,
+  readTryRecord,
   recordStage,
   removeResetArtifacts,
   reportStop,
@@ -37,12 +47,15 @@ import {
   showSudoBlock,
   stageLabel,
   stopOptions,
+  supervisorHome,
+  type TryReport,
   tally,
   tallyLine,
   type VerifyRoster,
   WORK_AREA_NOTE,
   workAreaEraseLine,
   workAreaViewLine,
+  writeCheckLoginReport,
   writeState,
   writeTestPassphrase,
 } from './m12-common.ts';
@@ -95,6 +108,10 @@ export interface PrepareEnv {
   runNpmCheck?: () => { code: number; out: string };
   // 段1-3 で写す AGENTS.md の場所（既定は、いまのフォルダーの AGENTS.md）
   agentsPath?: string;
+  // --check-login の結果を置く監督のホーム（既定は os.userInfo().homedir。試験が一時フォルダーを渡す）
+  home?: string;
+  // --check-login に残す機械の起動時刻の取り方（試験が差し替える）
+  bootTime?: () => string;
 }
 
 interface Ctx {
@@ -442,11 +459,15 @@ function resetArtifacts(layout: M12Layout, io: M12Io): void {
   );
 }
 
-// --check-login：受注者として claude を起こせるかを確かめる1行を出して終わる（Issue 17。設計書 4.5.1）。
-// 結果ファイルを読まず、作らない。編成も取り込まない。通しの準備の前に流す
-function runCheckLogin(env: PrepareEnv): number {
+// --check-login：受注者として claude を起こせるかを確かめる（Issue 17。Issue 45 で、結果を残す形にした。設計書 3.3）。
+// 流すたびに新しい試行のフォルダーを作り、sudo の行（監督が別の端末で流す）が記録を書く。合否は記録のファイルからだけ決める。
+// スクリプトは sudo を実行しない。認証の中身を読まない。生の記録（.stderr・.ls）の本文は報告に写さない。
+// 結果ファイル（verify-m12-state.json）は読まず、作らない。編成も取り込まない。通しの準備の前に流す
+async function runCheckLogin(env: PrepareEnv): Promise<number> {
   const { layout, io } = env;
   const { M12 } = layout;
+  const worker = M12.workerUser;
+  // L-1：起動係の設定の claude の実行ファイル（実在は確かめない。切れたリンクでも、行を出して記録に残す）
   let exe: unknown;
   try {
     const cfg = JSON.parse(readFileSync(M12.launcherConfig, 'utf8')) as {
@@ -454,38 +475,134 @@ function runCheckLogin(env: PrepareEnv): number {
     };
     exe = cfg.clis?.claude?.executable;
   } catch {
+    io.out('L-1\t起動係の設定の claude の実行ファイル\t不合格');
     io.err('止まった段：起動係の設定（launcher-config.json）を読めません');
     io.err('次にすること：起動係の設定を点検する（docs/setup/launcher-setup.md）');
     return 1;
   }
   if (typeof exe !== 'string' || exe.length === 0) {
+    io.out('L-1\t起動係の設定の claude の実行ファイル\t不合格');
     io.err('止まった段：起動係の設定に claude の実行ファイルがありません');
     io.err('次にすること：起動係の設定を直す');
     return 1;
   }
-  const line = claudeStartCheckLine(M12.workerUser, exe);
-  if (line === null) {
-    io.err('止まった段：claude の実行ファイルのパスに単一引用符があるので、確かめの行を作れません');
-    io.err('次にすること：起動係の設定の実行ファイルのパスを、単一引用符を含まないものにする');
+  if (!isShellSafeValue(exe)) {
+    io.out('L-1\t起動係の設定の claude の実行ファイル\t不合格');
+    io.err('止まった段：claude の実行ファイルのパスに単一引用符・改行・制御文字があるので、確かめの行を作れません');
+    io.err('次にすること：起動係の設定の実行ファイルのパスを、これらを含まないものにする');
     return 1;
   }
-  io.out('のらねこ建設 M1-3 の確認　1本目：受注者が claude を起こせるかの確かめ（結果ファイルは作りません）');
-  io.out(
-    '次の1行を、別の端末で流してください（このスクリプトは実行しません）。zsh と bash の両方で通ります。終了コードだけを表示し、認証の中身も応答の文も出しません。',
-  );
-  showSudoBlock(io, [line]);
-  io.out(
-    'claude_start_exit=0 なら、受注者として claude を起こし、1回応答させられたと記録します。0でなければ、もう1回流して、2回目の結果を記録します（初回は未ログイン扱いになることがあります。docs/setup/launcher-setup.md 1.3 節）。',
-  );
-  io.out(
-    '2回目も0でないときは「claude を起こせなかった（原因は未特定。未ログインとは断定しない）」と記録し、1本目を --roster なしで流します（claude の分は未検証になります）。',
-  );
-  return 0;
+  const home = env.home ?? supervisorHome();
+  const tryDir = createCheckLoginDir(home, env.now?.() ?? new Date());
+  if (claudeStartCheckLine(worker, exe, tryDir, 1) === null) {
+    io.out('L-1\t起動係の設定の claude の実行ファイル\t不合格');
+    io.err('止まった段：試行のフォルダーのパスに単一引用符・改行・制御文字があるので、確かめの行を作れません');
+    io.err('次にすること：監督のホームのパスを確かめる');
+    return 1;
+  }
+  const folder = path.basename(tryDir);
+  const shown = (n: number, ext: string): string => homeRelative(path.join(tryDir, `try-${n}.${ext}`), home);
+  io.out('のらねこ建設 Issue 45 の確認：受注者が claude を起こせるかの確かめ（結果ファイルは作りません）');
+  io.out(`試行のフォルダー：${folder}（流すたびに新しいフォルダーで始まります。前の記録には触れません）`);
+
+  const tries: TryReport[] = [];
+  let missing = false;
+  let lastCode: number | null = null;
+  for (const n of [1, 2]) {
+    const line = claudeStartCheckLine(worker, exe, tryDir, n);
+    if (line === null) throw new Error('確かめの行を作れません');
+    io.out(
+      n === 1
+        ? '次の1行を、別の端末で流してください（このスクリプトは実行しません）。zsh と bash の両方で通ります。終了コード・時刻・標準エラーの末尾を、試行のフォルダーに残します。認証の中身は読みません。'
+        : '1回目が0ではなかったので、同じ行をもう1回、別の端末で流してください（初回は未ログイン扱いになることがあります。docs/setup/launcher-setup.md 1.3 節）。',
+    );
+    showSudoBlock(io, [line]);
+    await io.askEnter(`${n}回目の行を流す`);
+    const record = readTryRecord(tryDir, n);
+    if (record === null) {
+      missing = true;
+      break;
+    }
+    lastCode = record.exitCode;
+    tries.push(buildTryReport(tryDir, n, record));
+    if (record.exitCode === 0) break;
+  }
+
+  // 段の合否
+  const stages: CheckLoginReport['stages'] = {
+    'L-1': { status: '合格' },
+    'L-2': { status: '未実行' },
+    'L-3': { status: '未実行' },
+  };
+  const t1 = tries[0];
+  const t2 = tries[1];
+  if (t1 === undefined) {
+    stages['L-2'] = { status: '未実行', note: '記録が無い又は形が違う' };
+    stages['L-3'] = { status: '未実行', note: '1回目の記録が無い' };
+  } else {
+    stages['L-2'] = { status: t1.exitCode === 0 ? '合格' : '不合格' };
+    if (t1.exitCode === 0) stages['L-3'] = { status: '未実行', note: '不要' };
+    else if (t2 === undefined) stages['L-3'] = { status: '未実行', note: '記録が無い又は形が違う' };
+    else stages['L-3'] = { status: t2.exitCode === 0 ? '合格' : '不合格' };
+  }
+  const report: CheckLoginReport = {
+    version: 1,
+    tryFolder: folder,
+    machineBootTime: (env.bootTime ?? readBootTime)(),
+    stages,
+    tries,
+  };
+  writeCheckLoginReport(tryDir, report);
+
+  // 報告（許可リストの項目だけ）
+  io.out('--- 報告（担当に渡してよいのは、この表と check-login.json だけです） ---');
+  io.out(`試行のフォルダー：${folder}`);
+  io.out(`機械の起動時刻：${report.machineBootTime}`);
+  const desc: Record<'L-1' | 'L-2' | 'L-3', string> = {
+    'L-1': '起動係の設定の claude の実行ファイル',
+    'L-2': '1回目の起動',
+    'L-3': '2回目の起動',
+  };
+  for (const id of ['L-1', 'L-2', 'L-3'] as const) {
+    const st = stages[id];
+    io.out(`${id}\t${desc[id]}\t${st.status}${st.note !== undefined ? `（${st.note}）` : ''}`);
+  }
+  for (const t of tries) {
+    const phrases = CHECK_LOGIN_PHRASES.map((p) => `${p}=${t.phrases[p]}`).join('、');
+    io.out(
+      `試行${t.tryNo}\t終了コード=${t.exitCode}（分類：${t.classification}）\t時刻=${t.at}\tリンクの先=${t.linkTarget}\t標準エラー=${t.stderrLines}行\t${phrases}`,
+    );
+  }
+  io.out(`監督は ${shown(1, 'stderr')} と ${shown(1, 'ls')} などを自分で開いて見られます（担当には渡しません）。`);
+
+  if (lastCode === null || missing) {
+    io.out(
+      '上の行を流してから、--check-login をもう一度流してください（新しいフォルダーで始まります）。記録が無い又は形が違う試行は、未実行として扱いました。',
+    );
+  } else if (lastCode !== 0) {
+    io.out('claude を起こせなかった（原因は未特定。未ログインとは断定しない）。');
+    io.out(
+      '値の手がかり：127 は「実行ファイルが見つからない」形、126 は「実行できない」形、1 は未ログインなどで claude が終わった形です。',
+    );
+    const again = claudeLoginAgainLine(worker, exe);
+    if (again !== null) {
+      io.out(
+        '認証の操作は監督が行います。ログインし直すときは次の1行を流し、claude が開いたら /login を打ってサインインし、済んだら claude を閉じて --check-login を流し直してください。',
+      );
+      showSudoBlock(io, [again]);
+    }
+  } else {
+    io.out('受注者として claude を起こし、1回応答させられました。');
+  }
+  // どの場合も、最後に、認証ファイルの有無だけを見る行を出す（中身は読まない。結果は受け取らない。記録は監督の申告による）
+  io.out('受注者の認証ファイルの有無だけを見る行です（中身は読みません）。結果は監督の申告で記録します。');
+  showSudoBlock(io, [credentialsFileCheckLine(worker)]);
+  return lastCode === 0 ? 0 : 1;
 }
 
 export async function runPrepare(env: PrepareEnv): Promise<number> {
   const { layout, io } = env;
-  if (parsePrepareArgs(env.argv).checkLogin) return runCheckLogin(env);
+  if (parsePrepareArgs(env.argv).checkLogin) return await runCheckLogin(env);
   const resolved = resolvePrepareRoster(env.argv);
   if (!resolved.ok) {
     // sudo の行を出す前に止まる
