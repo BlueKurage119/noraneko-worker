@@ -23,7 +23,6 @@ import { type ReservedMcpServer, reserveMcpPort } from './http.ts';
 import { createHub, type DrainRequestResult, type HubInstance, validateHubConfig } from './hub.ts';
 import type { WorkerRuntime } from './jobs.ts';
 import {
-  assertNotSymlinkIfExists,
   assertOwnedAndMode,
   ensureSecureDir,
   lstatIfExists,
