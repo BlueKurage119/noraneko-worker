@@ -404,7 +404,8 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
     for (const target of dbFiles) {
       verifySecureFileIfExists(target, currentUid);
     }
-    assertNotSymlinkIfExists(pidPath);
+    // 既存の hub.pid も、台帳と同じく通常ファイル・所有者・0600 を台帳を開く前に確かめる（2.6）
+    verifySecureFileIfExists(pidPath, currentUid);
 
     const needsDefaultGit = options.git === undefined;
     const needsDefaultWorkerRuntime = options.workerRuntime === undefined;

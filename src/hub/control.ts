@@ -576,10 +576,27 @@ export async function runStopCommand(hubDirInput: string | null, deps?: CommandD
         if (parsedRun.drain_requested_at !== null) {
           const snap = readDrainOperationSnapshot(db, verified.hubRunId);
           if (snap !== null) {
-            const guide: KillGuideTarget =
-              parsedRun.clean_exit_at === null && parsedRun.interrupted_at === null
-                ? { verified: true, pid: verified.pid }
-                : { verified: false, reason: 'ハブはすでに閉鎖しました' };
+            // 受付の後に、PID ファイル・運転・OS の UID と開始時刻を照合し直す。通らなければ行を出さず、理由だけを出す
+            let guide: KillGuideTarget = { verified: false, reason: 'ハブはすでに閉鎖しました' };
+            if (parsedRun.clean_exit_at === null && parsedRun.interrupted_at === null) {
+              try {
+                const again = verifyRunningHubProcess({
+                  pidData: readHubPidFile(env.pidPath, env.currentUid),
+                  latestRun: readLatestHubRun(db),
+                  currentUid: env.currentUid,
+                  inspectProcess: inspect,
+                });
+                guide =
+                  again.ok && again.pid === verified.pid && again.hubRunId === verified.hubRunId
+                    ? { verified: true, pid: again.pid }
+                    : { verified: false, reason: again.ok ? '照合し直した運転が受付時と異なります' : again.reason };
+              } catch (err) {
+                guide = {
+                  verified: false,
+                  reason: `PID ファイルを照合し直せません（${err instanceof Error ? err.message : String(err)}）`,
+                };
+              }
+            }
             out(formatDrainSummary(snap, guide));
             return 0;
           }

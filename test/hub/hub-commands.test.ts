@@ -577,6 +577,76 @@ describe('Issue 50 C-17：領域・UID・PID の検査と3操作', () => {
     }
   });
 
+  it('A-P1-3: stop は受付の後に PID を照合し直し、通らなければ kill -KILL の行を出さず理由だけを出す', async () => {
+    const mcpPort = await allocateFreePort();
+    const uiPort = await allocateFreePort();
+    const dir = makeHubDir('nrk-a-p1-3-', { mcp: mcpPort, ui: uiPort });
+    const { handle } = await startRunningHub(dir, mcpPort, uiPort);
+    try {
+      const uid = process.getuid?.() ?? 0;
+      const good: HubPidRecord = readHubPidFile(path.join(dir, 'hub.pid'), uid);
+      let sent = false;
+      const { deps: d, cap } = deps({
+        // 送信の前は正しい照合結果、送信の後（受付の後）は開始時刻が一致しない
+        inspectProcess: () =>
+          sent ? { uid, startedAt: 'Mon Jan  1 00:00:00 2001' } : { uid, startedAt: good.process_started_at },
+        sendSignal: () => {
+          sent = true;
+          handle.requestDrain();
+        },
+      });
+      assert.equal(await runStopCommand(dir, d), 0, cap.err.join('\n'));
+      const text = cap.out.join('\n');
+      assert.ok(sent);
+      assert.doesNotMatch(text, /kill -KILL/, '強制終了の行を出さない');
+      assert.match(text, /開始時刻が一致しません/, '理由を出す');
+      assert.match(text, /計画停止の待機に入りました/);
+      // 照合が通る間の再送（受付済み）は、従来どおり行を出す
+      const { deps: d2, cap: cap2 } = deps({
+        inspectProcess: () => ({ uid, startedAt: good.process_started_at }),
+      });
+      assert.equal(await runStopCommand(dir, d2), 0, cap2.err.join('\n'));
+      assert.match(cap2.out.join('\n'), /kill -KILL/);
+    } finally {
+      await handle.close().catch(() => undefined);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('P2-4: serve（startMain）は既存の hub.pid が 0644・シンボリックリンクなら、台帳を作らず・変えずに拒否する', async () => {
+    for (const kind of ['0644', 'symlink'] as const) {
+      const mcpPort = await allocateFreePort();
+      const uiPort = await allocateFreePort();
+      const dir = makeHubDir(`nrk-p2-4-${kind}-`, { mcp: mcpPort, ui: uiPort });
+      try {
+        const pidPath = path.join(dir, 'hub.pid');
+        if (kind === '0644') {
+          writeFileSync(pidPath, '{}', { mode: 0o644 });
+          chmodSync(pidPath, 0o644);
+        } else {
+          symlinkSync(path.join(dir, 'orchestrator-token'), pidPath);
+        }
+        const git = new FakeHubGitPort();
+        await assert.rejects(
+          startMain({
+            hubDir: dir,
+            git,
+            launcher: new FakeLauncherPort(git),
+            uidDeps: testUidDeps,
+            workerRuntime: createTestWorkerRuntime(dir),
+            startUi: async () => async () => undefined,
+            startPeriodicMergeCheck: false,
+          }),
+          kind === '0644' ? /権限が不正/ : /シンボリックリンク/,
+          kind,
+        );
+        assert.equal(existsSync(path.join(dir, 'ledger.db')), false, `${kind}: 台帳を作らない`);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
   it('C-17: MCP ポートが使用中なら台帳の書換えより前に失敗し、待受け後に台帳の照合が失敗しても運転を有効にしない', async () => {
     // 使用中のポート
     const occupied = createNetServer();
