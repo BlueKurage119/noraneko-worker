@@ -258,15 +258,23 @@ export async function startMcpHttpServer(params: {
     stopNewRequests() {
       acceptingNew = false;
     },
-    async waitForInFlight(timeoutMs = 5000) {
-      if (inFlight.size === 0) return;
-      await Promise.race([
-        Promise.allSettled([...inFlight]),
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, timeoutMs);
-          t.unref();
-        }),
-      ]);
+    async waitForInFlight(timeoutMs?: number) {
+      // 時間切れを省いた呼出しは、台帳を使う処理の完了まで待つ（計画停止の閉鎖。Issue 50 の 2.5 の 6）
+      while (inFlight.size > 0) {
+        const settled = Promise.allSettled([...inFlight]);
+        if (timeoutMs === undefined) {
+          await settled;
+        } else {
+          await Promise.race([
+            settled,
+            new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, timeoutMs);
+              t.unref();
+            }),
+          ]);
+          return;
+        }
+      }
     },
     async close() {
       acceptingNew = false;

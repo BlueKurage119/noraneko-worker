@@ -877,12 +877,15 @@ export function createHub(options: CreateHubOptions): HubInstance {
         jobs.clearAllLaunchTimers();
 
         // 受け付けた要求や準備の後始末が台帳を使い終わるまで接続を保持する
-        await jobs.waitForActiveDrainTasks(5000);
-        await httpServer?.waitForInFlight(5000);
+        await jobs.waitForActiveDrainTasks();
+        await httpServer?.waitForInFlight();
         await hooks?.beforeServerClose?.();
+        // 待っている間に増えた台帳を使う処理がないことを、閉じる直前に確かめる
+        await jobs.waitForActiveDrainTasks();
 
         // clean_exit_at を確定し、台帳・HTTP/MCP・PID ファイルを閉じる（旧 shutdown は呼ばない）
         closed = true;
+        jobs.detachLedger();
         try {
           withImmediateTransaction(db, () => {
             db.prepare(

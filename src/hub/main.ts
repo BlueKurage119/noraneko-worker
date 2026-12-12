@@ -523,7 +523,7 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
           beforeServerClose: async () => {
             if (uiHandleRef !== null) {
               uiHandleRef.stopNewRequests();
-              await uiHandleRef.waitForInFlight(5000);
+              await uiHandleRef.waitForInFlight();
             }
             if (stopUi !== null) {
               await stopUi();

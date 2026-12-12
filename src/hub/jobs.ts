@@ -170,6 +170,8 @@ export class JobCoordinator {
   private followupScanQueued = false;
   private scannerPausedForTest = false;
   private stopped = false;
+  // 台帳を閉じた後は、遅れて戻った外部処理の結果で台帳に触れない（計画停止の閉鎖。Issue 50 の 2.5 の 6）
+  private ledgerDetached = false;
 
   constructor(deps: JobsDeps) {
     this.deps = deps;
@@ -205,7 +207,17 @@ export class JobCoordinator {
     this.launchTimers.clear();
   }
 
+  // 計画停止の閉鎖の直前に呼ぶ。以後、起動係の遅い応答や遅いコールバックは台帳を読み書きしない
+  detachLedger(): void {
+    this.ledgerDetached = true;
+  }
+
   isLaunchWorkFinished(launchId: number): boolean {
+    // 終了未確認を記録済みの起動は待たない（2.5 の 2）。起動係の呼出しが戻らなくても、記録は台帳に残っている
+    const unconfirmed = this.deps.db
+      .prepare('SELECT 1 AS x FROM launch_end_unconfirmed WHERE launch_id = ?')
+      .get(launchId);
+    if (unconfirmed !== undefined) return true;
     if (this.activeLaunchIds.has(launchId)) return false;
     if (this.killInFlight.has(launchId)) return false;
     if (this.stoppingLaunches.has(launchId)) return false;
@@ -216,10 +228,11 @@ export class JobCoordinator {
     return !this.activeCheckRunIds.has(checkRunId);
   }
 
+  // 台帳を使う処理が残っているか。起動係の呼出し（runningLaunchPromises）は含めない。
+  // 起動の完了と終了未確認の記録は、待ち一覧（isLaunchWorkFinished）で見る
   hasActiveDrainTasks(): boolean {
     return (
       this.activeTasks.size > 0 ||
-      this.runningLaunchPromises.size > 0 ||
       this.processingSlots.size > 0 ||
       this.processingFollowups.size > 0 ||
       this.pendingBranchUpdates.size > 0 ||
@@ -227,14 +240,13 @@ export class JobCoordinator {
     );
   }
 
-  async waitForActiveDrainTasks(timeoutMs = 5000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (this.hasActiveDrainTasks() && Date.now() < deadline) {
-      const pending: Promise<unknown>[] = [...this.activeTasks, ...this.runningLaunchPromises.values()];
-      if (pending.length === 0) {
-        await new Promise((r) => setTimeout(r, 10));
+  // 台帳を使う処理（準備・更新・検査の後処理・マージ照合）が終わるまで待つ。時間切れで完了とは扱わない（2.5 の 6）
+  async waitForActiveDrainTasks(): Promise<void> {
+    while (this.hasActiveDrainTasks()) {
+      if (this.activeTasks.size > 0) {
+        await Promise.race([Promise.allSettled([...this.activeTasks]), new Promise((r) => setTimeout(r, 50))]);
       } else {
-        await Promise.race([Promise.allSettled(pending), new Promise((r) => setTimeout(r, 50))]);
+        await new Promise((r) => setTimeout(r, 10));
       }
     }
   }
@@ -514,6 +526,7 @@ export class JobCoordinator {
       // 呼出しが例外で終わったときも、終了を確かめられなかったものとして扱う
       res = { ok: false, error: { code: 'internal', message: 'kill-process-group の呼出しが例外で終わりました' } };
     }
+    if (this.ledgerDetached) return;
 
     if (!res.ok || res.result.status === 'mismatch' || res.result.remaining > 0) {
       const outcome: Exclude<LaunchStopOutcome, { status: 'not_started' | 'stopped' }> =
@@ -1662,13 +1675,19 @@ export class JobCoordinator {
           });
         };
 
+        // 非同期の準備から戻った時点で受付を見直す。計画停止の待機に入っていれば、待ちを閉じずに次の運転へ持ち越す
+        const closeUnlessCarried = (reason: string) => {
+          if (!this.canStartNewWork()) return;
+          closeAbortedReservation(reason);
+        };
+
         const { ticket, project, slot, roster, maxGen } = precheck;
         const assignee = this.ensureAssignee(slot, slot.phase);
 
         // 起点コミットの決定（§7.1.3）
         const startCommit = await this.resolveStartCommit(ticket, project, slot.phase);
         if (startCommit === null) {
-          closeAbortedReservation('start_commit_missing');
+          closeUnlessCarried('start_commit_missing');
           return;
         }
 
@@ -1685,14 +1704,14 @@ export class JobCoordinator {
           isWake,
         );
         if (cloneResult === null) {
-          closeAbortedReservation('clone_prepare_failed');
+          closeUnlessCarried('clone_prepare_failed');
           return;
         }
 
         // AGENTS.md 検証（§7.1.4）
         const instrOk = await this.verifyBaseInstructions(ticket, project, cloneResult.clonePath);
         if (!instrOk) {
-          closeAbortedReservation('verify_instructions_failed');
+          closeUnlessCarried('verify_instructions_failed');
           return;
         }
 
@@ -2201,6 +2220,8 @@ export class JobCoordinator {
       !accessRes.result.source_readable;
 
     if (!accessOk) {
+      // 計画停止の待機に入った後に戻った失敗は記録せず、待ちを次の運転へ持ち越す（Issue 50 の 2.5 の 2）
+      if (!this.canStartNewWork()) return null;
       const now = this.deps.now();
       let condition: string;
       const detail: Record<string, unknown> = {};
@@ -2268,6 +2289,7 @@ export class JobCoordinator {
       sendOk = false;
     }
     if (!sendOk) {
+      if (!this.canStartNewWork()) return null;
       const now = this.deps.now();
       withImmediateTransaction(this.deps.db, () => {
         recordOperationLog(this.deps.db, {
@@ -2314,6 +2336,7 @@ export class JobCoordinator {
       createRes = null;
     }
     if (createRes === null || !createRes.ok || createRes.result.head !== startCommit) {
+      if (!this.canStartNewWork()) return null;
       const now = this.deps.now();
       const condition =
         createRes === null
@@ -2798,6 +2821,7 @@ export class JobCoordinator {
         if (frame.type === 'stdout' || frame.type === 'stderr') {
           output.write(frame.type, frame.data_b64);
         } else if (frame.type === 'started') {
+          if (this.ledgerDetached) return;
           const pendingKill = this.pendingKillReasons.get(launchId);
           withImmediateTransaction(this.deps.db, () => {
             this.deps.db
@@ -2818,6 +2842,9 @@ export class JobCoordinator {
         clearTimeout(timer);
         this.launchTimers.delete(launchId);
       }
+
+      // 台帳を閉じた後に戻った結果は記録しない（終了未確認は閉鎖の前に記録済み。次の起動の照合が扱う）
+      if (this.ledgerDetached) return;
 
       if (res.ok) {
         const now = this.deps.now();
