@@ -42,6 +42,8 @@ import {
   archiveState50,
   beginStage,
   buildM50Instructions,
+  codexWrapperProblem,
+  codexWrapperSudoLines,
   describeProgress50,
   endStage,
   ensureDir,
@@ -77,6 +79,8 @@ export interface Prepare50Env {
   argv: readonly string[];
   io: M12Io;
   now?: () => Date;
+  // 包みの持ち主として求める UID（既定は root の 0。試験だけが、自分の UID を渡す）
+  wrapperOwnerUid?: number;
   // ポートの確かめの差し替え
   probe?: (port: number) => Promise<PortProbe>;
   // 受注者の UID を引く（既定は id -u）。引けなければ null
@@ -272,11 +276,16 @@ async function stage12(ctx: Ctx): Promise<void> {
     io.out('控えは前の試行のものです。取り直しません');
   }
 
-  const lines = [...sudoLines(layout, plan.action === 'take', M50_ROSTER, true), ...runnerDirSudoLines(paths)];
-  const bad = runnerDirSudoLines(paths).flatMap((l) => shellLineProblems(l).map((p) => `${p}：${l}`));
+  // 試験の間だけ codex の実行口を包みに替える行（監督の判断 2026-12-13、案1）は、控えを取る行と設定を書き換える行の後に置く
+  const own = [...codexWrapperSudoLines(layout, paths), ...runnerDirSudoLines(paths)];
+  const lines = [...sudoLines(layout, plan.action === 'take', M50_ROSTER, true), ...own];
+  const bad = own.flatMap((l) => shellLineProblems(l).map((p) => `${p}：${l}`));
   if (bad.length > 0) throw new StopError('1-2', `生成した行に問題があります（${bad.join('。')}）`, 'スクリプトを直す');
   io.out(
     '次の行を、別の端末で1行ずつ流してください（sudo の行は、このスクリプトは実行しません）。zsh と bash の両方で通ります。',
+  );
+  io.out(
+    `この中の2行は、試験の間だけ、起動係の codex の実行口を包み（${paths.codexWrapper}）に替えます。包みは、製造の起動ごとに試験用の子を起こしてから codex を動かします。3本目が、設定を元へ戻す行と、包みを消す行を示します。`,
   );
   showSudoBlock(io, lines);
   await io.askEnter('別の端末で、上の行を上から順に1行ずつ実行する');
@@ -298,6 +307,10 @@ async function stage12(ctx: Ctx): Promise<void> {
       `${M12.hubHome} の権限が 0700 ではありません（${hubMode.toString(8)}）`,
       permNext(`次の行を流す：${hubHomeChmodLine(layout)}`),
     );
+  }
+  const wrapperProblem = codexWrapperProblem(layout, paths, env.wrapperOwnerUid ?? 0);
+  if (wrapperProblem !== null) {
+    throw new StopError('1-2', wrapperProblem, permNext('上の包みを置く行と、設定を包みへ向ける行を流す'));
   }
   ctx.state.config_after_sha256 = confirmed.after;
   ctx.persist = true;

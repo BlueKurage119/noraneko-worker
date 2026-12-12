@@ -388,8 +388,22 @@ export async function runRun(env: Run50Env): Promise<number> {
           () => `：状態=${ledger.ticketState(workNo) ?? '（なし）'}`,
         );
         if (awaiting) {
-          io.out(`判子の画面で、作業番号 ${workNo} の設計書を読み、設計承認の判子を押す。`);
-          await io.askEnter('設計承認の判子を押す');
+          // 判子の後は製造がすぐ始まる。Enter を待つ間に納品まで進まないよう、判子は台帳で気づく（監督の判断 2026-12-13、案1）
+          io.out(
+            `監督の操作：判子の画面で、作業番号 ${workNo} の設計書を読み、設計承認の判子を押す。押されたら、このスクリプトが台帳で気づいて先へ進みます（Enter は要りません）。判子の後は、製造の観測と子ハブの強制終了まで、このスクリプトが続けて行います`,
+          );
+          const stamped = await waitFor(
+            '設計承認の判子',
+            limitMs(STAGE_LIMIT_MIN_50['2-approval']),
+            () => ledger.ticketState(workNo) !== 'awaiting_design_approval',
+            () => `：状態=${ledger.ticketState(workNo) ?? '（なし）'}`,
+          );
+          if (!stamped)
+            throw new StopError(
+              '2-2',
+              '設計承認の判子を確かめられませんでした',
+              '判子の画面を確かめ、2本目を流し直す（判子を押してから流し直してもよい）',
+            );
         }
         let launch = ledger.openLaunch(workNo, 'build');
         const building = await waitFor(
@@ -410,13 +424,17 @@ export async function runRun(env: Run50Env): Promise<number> {
         }
         const l = { launchId: launch.id, pgid: launch.pgid, pgStartedAt: launch.pg_started_at, osUser: launch.os_user };
         let obs = observeLaunchGroup(os, l, now);
+        // 起動が終わった（納品などで）ときは、上限まで待たずに止まる
+        let launchEnded = false;
         const seen = await waitFor('試験用の子（開始印）の出現', limitMs(STAGE_LIMIT_MIN_50['2-build']), () => {
           obs = observeLaunchGroup(os, l, now);
-          return obs.osLeader !== null && obs.childSeen;
+          if (obs.osLeader !== null && obs.childSeen) return true;
+          launchEnded = (ledger.launchById(l.launchId)?.ended_at ?? null) !== null;
+          return launchEnded;
         });
         ev.build1 = obs;
         save();
-        if (!seen) {
+        if (!seen || launchEnded) {
           throw new NotRunStop(
             '2-2',
             '強制終了の前に、製造の起動と試験用の子を OS で観測できませんでした（先に終わった、又は子が起動されなかった）',
@@ -615,8 +633,10 @@ export async function runRun(env: Run50Env): Promise<number> {
       }
       // 再開の判子
       if (ledger.transitionAt(workNo, 22, 'stamp_resume') === undefined) {
-        io.out(`判子の画面で、作業番号 ${workNo} の再開の画面を開き、再開の判子を押す。`);
-        await io.askEnter('再開の判子を押す');
+        // 再開の後は製造がすぐ始まる。Enter を待つ間に納品まで進まないよう、判子は台帳で気づく（監督の判断 2026-12-13、案1）
+        io.out(
+          `監督の操作：判子の画面で、作業番号 ${workNo} の再開の画面を開き、再開の判子を押す。押されたら、このスクリプトが台帳で気づいて先へ進みます（Enter は要りません）。判子の後は、製造の観測と stop の送信まで、このスクリプトが続けて行います`,
+        );
       }
       const resumed = await waitFor(
         '再開の反映',

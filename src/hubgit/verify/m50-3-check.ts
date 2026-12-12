@@ -17,6 +17,7 @@ import { clearWorkListing, readWorkListing, workListingLine } from './m28-common
 import {
   announceStage,
   beginStage,
+  codexWrapperRemoveLine,
   defaultOsView,
   describeProgress50,
   endStage,
@@ -224,8 +225,12 @@ export async function runCheck(env: Check50Env): Promise<number> {
   io.out(
     '片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で1行ずつ流してください。この回の起動係の設定の控えを戻す行だけを示します）：',
   );
-  if (restorable) showSudoBlock(io, [backupRestoreLine(layout)]);
-  else io.out('起動係の設定を戻す行は示しません（設定が変わっている、又は控えを確かめられません。監督が確かめて戻す）');
+  // 設定を控えへ戻すと codex の実行口も本物へ戻るので、その後に包みを消す
+  if (restorable) showSudoBlock(io, [backupRestoreLine(layout), codexWrapperRemoveLine(paths)]);
+  else
+    io.out(
+      `起動係の設定を戻す行と、包み（${paths.codexWrapper}）を消す行は示しません（設定が変わっている、又は控えを確かめられません。監督が確かめて戻し、設定が包みを向いていないことを確かめてから包みを消す）`,
+    );
 
   io.out(itemLine(items));
   io.out(

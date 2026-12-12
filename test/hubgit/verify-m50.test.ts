@@ -21,6 +21,10 @@ import { runPrepare } from '../../src/hubgit/verify/m50-1-prepare.ts';
 import { type HubProc, runRun } from '../../src/hubgit/verify/m50-2-run.ts';
 import { runCheck } from '../../src/hubgit/verify/m50-3-check.ts';
 import {
+  codexWrapperContent,
+  codexWrapperProblem,
+  codexWrapperRemoveLine,
+  codexWrapperSudoLines,
   drainListShowsRunning,
   type HubRunLite,
   judgeNegative,
@@ -36,6 +40,7 @@ import {
   negativeSudoLines,
   newState50,
   type OsView,
+  parseCodexWrapper,
   readState50,
   shellLineProblems,
   writeState50,
@@ -90,7 +95,12 @@ interface FakeIo {
   out: string[];
   err: string[];
   prompts: string[];
+  // 監督の操作（Enter の問いと、Enter の要らない判子の案内）に応える代役
+  handle: (prompt: string, sinceLines: string[]) => void | Promise<void>;
 }
+
+// 監督の操作のうち、Enter を求めず、スクリプトが台帳で気づくもの（判子）の案内の印
+const NO_ENTER_MARK = 'Enter は要りません';
 
 function makeIo(onEnter: (prompt: string, sinceLines: string[]) => void | Promise<void> = () => undefined): FakeIo {
   let mark = 0;
@@ -98,15 +108,26 @@ function makeIo(onEnter: (prompt: string, sinceLines: string[]) => void | Promis
     out: [],
     err: [],
     prompts: [],
+    handle: onEnter,
     io: {
-      out: (t) => fake.out.push(...t.split('\n')),
+      out: (t) => {
+        for (const line of t.split('\n')) {
+          fake.out.push(line);
+          if (line.includes(NO_ENTER_MARK)) {
+            fake.prompts.push(line);
+            const since = fake.out.slice(mark);
+            mark = fake.out.length;
+            void fake.handle(line, since);
+          }
+        }
+      },
       err: (t) => fake.err.push(...t.split('\n')),
       askEnter: async (prompt) => {
         fake.out.push(`監督の操作：${prompt}`);
         fake.prompts.push(prompt);
         const since = fake.out.slice(mark);
         mark = fake.out.length;
-        await onEnter(prompt, since);
+        await fake.handle(prompt, since);
       },
       askYesNo: async () => true,
     },
@@ -146,6 +167,8 @@ const baseOptions = (area: Area, extra: object = {}) => ({
   now: () => new Date(2026, 11, 12, 9, 0, 0),
   probe: async () => 'refused' as const,
   lookupUid: () => WORKER_UID,
+  // 試験では包みを root で置けないので、持ち主として自分の UID を求める
+  wrapperOwnerUid: process.getuid?.() ?? 0,
   listRuntimeDeps: () => [] as string[],
   sourceRoot: path.resolve('.'),
   agentsPath: path.resolve('AGENTS.md'),
@@ -198,8 +221,13 @@ describe('Issue 50 C-18：実機スクリプト m50-1・m50-2・m50-3', () => {
     const launcherCfg = JSON.parse(readFileSync(area.layout.M12.launcherConfig, 'utf8'));
     assert.deepEqual(launcherCfg.clis.claude.allowed_tools, ['Read', 'Edit', 'Write', 'Bash', 'mcp__hub']);
     assert.deepEqual(launcherCfg.clis.claude.allowed_tools, written.worker_runtime.claude_allowed_tools);
-    assert.match(readFileSync(area.layout.FILES.instructions, 'utf8'), new RegExp(M50_CHILD_MARKER));
-    assert.match(readFileSync(area.layout.FILES.instructions, 'utf8'), /少なくとも 90 秒/);
+    // 試験の要件は統括への指示文（起票の本文）に入れない。子は、codex の実行口を替えた包みが起こす（監督の判断 2026-12-13、案1）
+    assert.doesNotMatch(readFileSync(area.layout.FILES.instructions, 'utf8'), new RegExp(M50_CHILD_MARKER));
+    assert.doesNotMatch(readFileSync(area.layout.FILES.instructions, 'utf8'), /90 秒/);
+    assert.equal(launcherCfg.clis.codex.executable, paths.codexWrapper);
+    assert.equal(statSync(paths.codexWrapper).mode & 0o777, 0o755);
+    assert.deepEqual(parseCodexWrapper(readFileSync(paths.codexWrapper, 'utf8'))?.codex, '/bin/true');
+    for (const l of codexWrapperSudoLines(area.layout, paths)) assert.deepEqual(shellLineProblems(l), [], l);
     // 実行用コピーは、ソースだけで、台帳・設定・認証情報を含まない
     assert.ok(existsSync(path.join(paths.runnerDir, 'src/hub/main.ts')));
     const names = readdirSync(paths.runnerDir);
@@ -780,6 +808,11 @@ describe('Issue 50 C-18：2本目・3本目', () => {
       ),
     );
 
+    // 判子（設計承認・再開）は Enter を求めず、スクリプトが台帳で気づく（判子の後に製造がすぐ始まるため）
+    const stamps = rig.fake.prompts.filter((p) => p.includes('判子を押す'));
+    assert.equal(stamps.length, 2, stamps.join('\n'));
+    for (const p of stamps) assert.ok(p.includes(NO_ENTER_MARK), p);
+
     const check = makeIo((prompt) => {
       if (prompt.includes('上の1行を流す')) writeFileSync(workListingPath(rig.area.layout), '');
     });
@@ -790,6 +823,9 @@ describe('Issue 50 C-18：2本目・3本目', () => {
     for (const id of ['J-01', 'J-02', 'J-03', 'J-04']) assert.match(text, new RegExp(`${id}\\t合格`));
     const after = readState50(rig.area.layout.FILES.state) as M50State;
     assert.equal(after.finished, true);
+    // 片付けの案内は、包みにも触れる（控えを確かめられないこの代役では、戻す行も消す行も示さない）
+    assert.match(text, /m50-codex-wrapper/);
+    assert.equal(text.includes(codexWrapperRemoveLine(m50Paths(rig.area.layout, 1))), false);
     const results = readdirSync(rig.area.layout.M12.hubHome).filter((n) => n.startsWith('m50-result-r1-'));
     assert.equal(results.length, 1);
     // 流し直しても結果を上書きしない
@@ -956,6 +992,27 @@ describe('Issue 50 C-18：2本目・3本目', () => {
       assert.equal((readState50(rig.area.layout.FILES.state) as M50State).stageResults['2-1']?.status, '不合格');
       assert.deepEqual(rig.kills, []);
     }
+    // 子が見えないまま製造の起動が終わった（納品など）：上限まで待たずに、強制終了を送らず未実行で止まる
+    {
+      const rig = makeRig({ noChild: true });
+      const orig = rig.fake.handle;
+      rig.fake.handle = async (prompt: string, since: string[]) => {
+        await orig(prompt, since);
+        // 2本目が起動を見つけた後（観測の間隔は1秒以内）に、起動が終わる
+        if (prompt.includes('設計承認の判子を押す')) {
+          setTimeout(() => {
+            const l = rig.ledger.launches.get(5);
+            if (l !== undefined) l.ended_at = new Date().toISOString();
+          }, 2500);
+        }
+      };
+      const startedAt = Date.now();
+      assert.equal(await runRun(runOptions(rig)), 1);
+      assert.ok(Date.now() - startedAt < 20_000, '上限（30分）まで待たない');
+      const st = readState50(rig.area.layout.FILES.state) as M50State;
+      assert.equal(st.stageResults['2-2']?.status, '未実行');
+      assert.deepEqual(rig.kills, []);
+    }
     // 製造担当の子が見えない：強制終了を送らず未実行。観測は保存されるが、流し直しで飛ばさず、子が見えるまで取り直す
     {
       const rig = makeRig({ noChild: true });
@@ -1006,9 +1063,9 @@ describe('Issue 50 C-18：2本目・3本目', () => {
     const rig = makeRig();
     const opts = runOptions(rig);
     // 段2-4 の再開の判子の後に、hub.pid が別の運転識別子へ変わる
-    const origEnter = rig.fake.io.askEnter;
-    rig.fake.io.askEnter = async (prompt: string) => {
-      await origEnter(prompt);
+    const origHandle = rig.fake.handle;
+    rig.fake.handle = async (prompt: string, since: string[]) => {
+      await origHandle(prompt, since);
       if (prompt.includes('再開の判子を押す')) {
         writeFileSync(
           m50Paths(rig.area.layout, 1).hubPid,
@@ -1054,5 +1111,50 @@ describe('Issue 50 C-18：2本目・3本目', () => {
     assert.equal(drainListShowsRunning(line(1, '稼働中'), 12), false);
     assert.equal(drainListShowsRunning(line(12, '終了待ち'), 12), false, '稼働中でなければ通さない');
     assert.equal(drainListShowsRunning(`${line(1, '終了待ち')}\n${line(12, '稼働中')}`, 1), false);
+  });
+  it('C-18: 包み（試験の間だけの codex の実行口）は決めた形だけを受け付け、持ち主・権限・向き先・本物の codex を確かめる', () => {
+    const content = codexWrapperContent('/usr/local/bin/node', '/opt/x/codex');
+    assert.deepEqual(parseCodexWrapper(content), { node: '/usr/local/bin/node', codex: '/opt/x/codex' });
+    assert.match(content, /^#!\/bin\/sh\n/);
+    assert.match(content, new RegExp(`${M50_CHILD_MARKER} </dev/null >/dev/null 2>&1 &\\n`));
+    assert.match(content, /\nexec "\/opt\/x\/codex" "\$@"\n$/);
+    // 形が違う・パスに展開される文字がある・余計な行がある物は受け付けない
+    assert.equal(parseCodexWrapper(content.replace('exec ', '')), null);
+    assert.equal(parseCodexWrapper(codexWrapperContent('/usr/local/bin/node', '/opt/$x/codex')), null);
+    assert.equal(parseCodexWrapper(`${content}echo hi\n`), null);
+
+    const area = makeArea();
+    const { M12 } = area.layout;
+    const paths = m50Paths(area.layout, 1);
+    mkdirSync(M12.installDir, { recursive: true });
+    const cfg = { clis: { codex: { executable: '/bin/true', models: [] } } };
+    writeFileSync(M12.launcherConfig, JSON.stringify(cfg));
+    writeFileSync(M12.launcherBackup, JSON.stringify(cfg));
+    const uid = process.getuid?.() ?? 0;
+    // 設定がまだ包みを向いていない
+    assert.match(codexWrapperProblem(area.layout, paths, uid) ?? '', /包みを向いていません/);
+    // 表示する2行を流すと、包みが置かれ、設定が包みを向く（sudo を外して流す）
+    for (const l of codexWrapperSudoLines(area.layout, paths)) {
+      assert.equal(l.match(/\bsudo\b/g)?.length, 1, l);
+      const r = spawnSync('/bin/sh', ['-c', l.slice('sudo '.length)], { encoding: 'utf8' });
+      assert.equal(r.status, 0, `${l}\n${r.stderr}`);
+    }
+    assert.equal(codexWrapperProblem(area.layout, paths, uid), null);
+    assert.equal(statSync(paths.codexWrapper).mode & 0o777, 0o755);
+    // 流し直しても、控えの本物の codex を使う（包みを本物と取り違えない）
+    for (const l of codexWrapperSudoLines(area.layout, paths)) {
+      assert.equal(spawnSync('/bin/sh', ['-c', l.slice('sudo '.length)]).status, 0, l);
+    }
+    assert.equal(parseCodexWrapper(readFileSync(paths.codexWrapper, 'utf8'))?.codex, '/bin/true');
+    // 持ち主が違う・権限が違う・中身が違う・控えの codex と違う
+    assert.match(codexWrapperProblem(area.layout, paths, uid + 1) ?? '', /持ち主が root ではありません/);
+    chmodSync(paths.codexWrapper, 0o775);
+    assert.match(codexWrapperProblem(area.layout, paths, uid) ?? '', /0755 ではありません/);
+    chmodSync(paths.codexWrapper, 0o755);
+    writeFileSync(paths.codexWrapper, codexWrapperContent('/usr/local/bin/node', '/bin/false'));
+    assert.match(codexWrapperProblem(area.layout, paths, uid) ?? '', /控え/);
+    writeFileSync(paths.codexWrapper, '#!/bin/sh\nexec /bin/true "$@"\n');
+    assert.match(codexWrapperProblem(area.layout, paths, uid) ?? '', /決めた形ではありません/);
+    assert.equal(codexWrapperRemoveLine(paths), `sudo rm -f ${paths.codexWrapper}`);
   });
 });
