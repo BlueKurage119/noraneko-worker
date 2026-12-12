@@ -989,6 +989,117 @@ describe('Issue 50 C-03〜C-06：台帳起点の予約・競合・排他', () =>
     }
   });
 
+  it('C-05: 取消しと投稿の両順序：先の投稿の待ちは取消しで閉じ、先の取消しの後の投稿は予約されない。再起動後も、閉じた旧行は ID のまま閉じていて起動しない', async () => {
+    const cancelWith = async (env: TestHubEnv, workNo: WorkNo, key: string) => {
+      const chk = await env.hub.stamps.getStampCheck(workNo);
+      if (chk.outcome !== 'unchanged') throw new Error('chk');
+      const row = env.hub.db
+        .prepare('SELECT state, last_transition_seq FROM tickets WHERE work_no = ?')
+        .get(workNo) as {
+        state: string;
+        last_transition_seq: number;
+      };
+      return await env.hub.stamps.submitCancel(
+        {
+          idempotency_key: key,
+          work_no: workNo,
+          reason: '競合の試験',
+          shown_target: { state: row.state as 'opened', last_transition_seq: row.last_transition_seq },
+          shown_clones: chk.hub.clones,
+        },
+        SESS,
+      );
+    };
+    const wakeRows = (env: TestHubEnv) =>
+      env.hub.db.prepare('SELECT id, status, close_reason, launch_id FROM wake_requests ORDER BY id').all();
+    const resRows = (env: TestHubEnv) =>
+      env.hub.db.prepare('SELECT id, status, close_reason, launch_id FROM launch_reservations ORDER BY id').all();
+
+    // 順序A：投稿（待ちの wake）が先、取消しが後
+    {
+      const env = await createRestartableEnv();
+      try {
+        const { workNo, designLaunch } = await openAndProposeRoster(env, 'c05_ord_a');
+        await completeDesignAndApprove(env, workNo, designLaunch);
+        env.hub.jobs.setScannerPausedForTest(true);
+        await callMcpTool(env.orch.client, 'post_message', {
+          idempotency_key: nextKey(env, 'c05_a_msg'),
+          work_no: workNo,
+          kind: 'question',
+          to: ['design'],
+          summary: '取消しより先の質問',
+        });
+        const pending = env.hub.db
+          .prepare("SELECT COUNT(*) AS c FROM wake_requests WHERE status = 'pending'")
+          .get() as {
+          c: number;
+        };
+        assert.equal(pending.c, 1, '取消しの前は待ちが1件ある');
+        const can = await cancelWith(env, workNo, nextKey(env, 'c05_a_cancel'));
+        assert.equal(can.outcome, 'accepted', JSON.stringify(can));
+        const w = wakeRows(env) as Array<{ status: string; close_reason: string }>;
+        assert.equal(w.length, 1);
+        assert.equal(w[0]?.status, 'superseded');
+        const launchesBefore = env.launcher.launched.length;
+        const wBefore = JSON.stringify(wakeRows(env));
+        const rBefore = JSON.stringify(resRows(env));
+
+        const r = reopenHubRaw(env);
+        try {
+          await r.hub.jobs.drainJobs();
+          assert.equal(r.launcher.launched.length, 0, '閉じた待ちは復活しない');
+          assert.equal(JSON.stringify(wakeRows({ ...env, hub: r.hub })), wBefore, '閉じた旧行は ID のまま変わらない');
+          assert.equal(JSON.stringify(resRows({ ...env, hub: r.hub })), rBefore);
+        } finally {
+          await r.hub.close();
+        }
+        assert.equal(env.launcher.launched.length, launchesBefore);
+      } finally {
+        await closeTestEnv(env);
+      }
+    }
+
+    // 順序B：取消しが先、投稿が後
+    {
+      const env = await createRestartableEnv();
+      try {
+        const { workNo, designLaunch } = await openAndProposeRoster(env, 'c05_ord_b');
+        await completeDesignAndApprove(env, workNo, designLaunch);
+        env.hub.jobs.setScannerPausedForTest(true);
+        const can = await cancelWith(env, workNo, nextKey(env, 'c05_b_cancel'));
+        assert.equal(can.outcome, 'accepted', JSON.stringify(can));
+        const post = await callMcpTool(env.orch.client, 'post_message', {
+          idempotency_key: nextKey(env, 'c05_b_msg'),
+          work_no: workNo,
+          kind: 'question',
+          to: ['design'],
+          summary: '取消しより後の質問',
+        });
+        assert.equal(post.outcome, 'accepted', JSON.stringify(post));
+        assert.equal(
+          (
+            env.hub.db
+              .prepare("SELECT COUNT(*) AS c FROM wake_requests WHERE status IN ('pending','reserved','launched')")
+              .get() as { c: number }
+          ).c,
+          0,
+          '取消し後の投稿は予約されない',
+        );
+        const wBefore = JSON.stringify(wakeRows(env));
+        const r = reopenHubRaw(env);
+        try {
+          await r.hub.jobs.drainJobs();
+          assert.equal(r.launcher.launched.length, 0);
+          assert.equal(JSON.stringify(wakeRows({ ...env, hub: r.hub })), wBefore);
+        } finally {
+          await r.hub.close();
+        }
+      } finally {
+        await closeTestEnv(env);
+      }
+    }
+  });
+
   it('C-06: 再送・重複走査の排他、前提違いの閉鎖、answer による世代前進の許容、launch_failed 非戻し', async () => {
     const env = await createRestartableEnv();
     try {
