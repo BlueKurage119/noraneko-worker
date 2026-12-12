@@ -63,6 +63,9 @@ import {
 
 // 1本目：準備（設計書 3.5.1 の段1-1〜1-5）。sudo は実行しない。sudo の行は、表示だけして、監督が別の端末で流す。
 
+// 受注者の claude に許す一覧（設計書 3.4.3）。段1-3 のハブの設定と、段1-2 の起動係の設定の点検が、同じ定数を使う
+export const CLAUDE_ALLOWED_TOOLS: readonly string[] = ['Read', 'Edit', 'Write', 'Bash', 'mcp__hub'];
+
 // ハブの領域を 0700 にする行（ハブは、既にある領域が 0700 でないと起動で止まる）
 export function hubHomeChmodLine(layout: M12Layout): string {
   return `sudo chmod 0700 ${layout.M12.hubHome}`;
@@ -70,14 +73,26 @@ export function hubHomeChmodLine(layout: M12Layout): string {
 
 // 監督が別の端末で1行ずつ流す、sudo の要る行（実行するのは監督。このスクリプトは実行しない）。
 // 控えを取る行は、控えを取り直さないとき（withBackup が false）は出さない
-export function sudoLines(layout: M12Layout, withBackup = true, roster: VerifyRoster = DEFAULT_ROSTER): string[] {
+// claudeHubTool が true のとき、書き換える行は claude の許す一覧に mcp__hub も足す（m12 の1本目。設計書 3.4.3）。
+// m28 の1本目もこの関数を呼ぶが、m28 のハブの設定は4つのままなので、既定は false（m28 の行は変えない。AC-7）
+export function sudoLines(
+  layout: M12Layout,
+  withBackup = true,
+  roster: VerifyRoster = DEFAULT_ROSTER,
+  claudeHubTool = false,
+): string[] {
   const { M12, FILES } = layout;
-  // 編成に出るモデル（default 以外）。既定の編成（Copilot の試験用モデル1つ）のときは、版0.1 と1字も違わない行を出す
+  // 編成に出るモデル（default 以外）。既定の編成（Copilot の試験用モデル1つ）のときは、モデルを引数に埋め込む形の行を出す
   const models = rosterModelsToAdd(roster);
+  const hubTool = claudeHubTool ? 'add(c.clis.claude.allowed_tools,"mcp__hub");' : '';
   const isDefaultModels = models.length === 1 && models[0]?.cli === 'copilot' && models[0].model === M12.copilotModel;
   const editConfig = isDefaultModels
-    ? 'const fs=require("node:fs");const [f,model,node,mirror,repo]=process.argv.slice(1);const c=JSON.parse(fs.readFileSync(f,"utf8"));const add=(a,v)=>{if(!a.includes(v))a.push(v);};add(c.write_file.launch_dir,"brief.json");add(c.clis.copilot.models,model);add(c.check_executables,node);delete c.repositories;if(!Array.isArray(c.mirrors))c.mirrors=[];if(!c.mirrors.some((m)=>m.mirror_path===mirror&&m.source_repo_path===repo))c.mirrors.push({mirror_path:mirror,source_repo_path:repo});fs.writeFileSync(f,JSON.stringify(c,null,2)+"\\n");'
-    : 'const fs=require("node:fs");const [f,node,mirror,repo,...models]=process.argv.slice(1);const c=JSON.parse(fs.readFileSync(f,"utf8"));const add=(a,v)=>{if(!a.includes(v))a.push(v);};add(c.write_file.launch_dir,"brief.json");for(const p of models){const i=p.indexOf(":");add(c.clis[p.slice(0,i)].models,p.slice(i+1));}add(c.check_executables,node);delete c.repositories;if(!Array.isArray(c.mirrors))c.mirrors=[];if(!c.mirrors.some((m)=>m.mirror_path===mirror&&m.source_repo_path===repo))c.mirrors.push({mirror_path:mirror,source_repo_path:repo});fs.writeFileSync(f,JSON.stringify(c,null,2)+"\\n");';
+    ? 'const fs=require("node:fs");const [f,model,node,mirror,repo]=process.argv.slice(1);const c=JSON.parse(fs.readFileSync(f,"utf8"));const add=(a,v)=>{if(!a.includes(v))a.push(v);};add(c.write_file.launch_dir,"brief.json");' +
+      hubTool +
+      'add(c.clis.copilot.models,model);add(c.check_executables,node);delete c.repositories;if(!Array.isArray(c.mirrors))c.mirrors=[];if(!c.mirrors.some((m)=>m.mirror_path===mirror&&m.source_repo_path===repo))c.mirrors.push({mirror_path:mirror,source_repo_path:repo});fs.writeFileSync(f,JSON.stringify(c,null,2)+"\\n");'
+    : 'const fs=require("node:fs");const [f,node,mirror,repo,...models]=process.argv.slice(1);const c=JSON.parse(fs.readFileSync(f,"utf8"));const add=(a,v)=>{if(!a.includes(v))a.push(v);};add(c.write_file.launch_dir,"brief.json");' +
+      hubTool +
+      'for(const p of models){const i=p.indexOf(":");add(c.clis[p.slice(0,i)].models,p.slice(i+1));}add(c.check_executables,node);delete c.repositories;if(!Array.isArray(c.mirrors))c.mirrors=[];if(!c.mirrors.some((m)=>m.mirror_path===mirror&&m.source_repo_path===repo))c.mirrors.push({mirror_path:mirror,source_repo_path:repo});fs.writeFileSync(f,JSON.stringify(c,null,2)+"\\n");';
   // 編成を替えたときだけ、cli:model の形の引数を末尾に足す（モデル名は英数字と / . _ - だけ。シェルの文には埋め込まない）
   const modelArgs = isDefaultModels ? '' : models.map((r) => ` ${r.cli}:${r.model}`).join('');
   const nodeArg = `"$(node -e 'process.stdout.write(require("node:fs").realpathSync(process.execPath))')"`;
@@ -223,7 +238,7 @@ async function stage12(ctx: Ctx): Promise<void> {
   io.out(
     '次の行を、別の端末で1行ずつ流してください（sudo の行は、このスクリプトは実行しません）。zsh と bash の両方で通ります。',
   );
-  showSudoBlock(io, sudoLines(layout, plan.action === 'take', rosterOf(ctx.state)));
+  showSudoBlock(io, sudoLines(layout, plan.action === 'take', rosterOf(ctx.state), true));
   await io.askEnter('別の端末で、上の行を上から順に1行ずつ実行する');
   // 控えの照合と、書換え後の値の記録は、場所・持ち主・権限の点検より先に行う（点検で止まっても、値が残るように）
   const confirmed = confirmBackupAfterSudo(layout, ctx.state);
@@ -256,7 +271,7 @@ async function stage12(ctx: Ctx): Promise<void> {
   }
   let cfg: {
     write_file?: { launch_dir?: string[] };
-    clis?: Record<string, { models?: string[] }>;
+    clis?: Record<string, { models?: string[]; allowed_tools?: string[] }>;
     mirrors?: Array<{ mirror_path: string; source_repo_path: string }>;
   };
   try {
@@ -275,6 +290,15 @@ async function stage12(ctx: Ctx): Promise<void> {
       '上の起動係の設定を直す行を流し直す',
     );
   }
+  const launcherTools = cfg.clis?.claude?.allowed_tools;
+  if (!Array.isArray(launcherTools) || launcherTools.join(',') !== CLAUDE_ALLOWED_TOOLS.join(',')) {
+    const shown = Array.isArray(launcherTools) ? launcherTools.join(',') : '（なし）';
+    throw new StopError(
+      '1-2',
+      `許す一覧が合いません（起動係の設定=${shown}、ハブの側=${CLAUDE_ALLOWED_TOOLS.join(',')}）`,
+      '上の起動係の設定を直す行を流し直す。それでも合わなければ、起動係の設定の claude の allowed_tools を監督が確かめる',
+    );
+  }
   if (!existsSync(FILES.workerHome)) {
     throw new StopError('1-2', '受注者のホームの控えがありません', '上の最後の行（受注者のホームを控える行）を流す');
   }
@@ -286,7 +310,12 @@ async function stage12(ctx: Ctx): Promise<void> {
       '上の最後の行を流し直す',
     );
   }
-  setItem(ctx, 'S-02', '合格', 'sudo の行の結果（場所の持ち主・権限・起動係の設定と控え・受注者のホーム）を点検した');
+  setItem(
+    ctx,
+    'S-02',
+    '合格',
+    'sudo の行の結果（場所の持ち主・権限・起動係の設定と控え・許す一覧・受注者のホーム）を点検した',
+  );
 }
 
 function nodeReal(): string {
@@ -371,7 +400,7 @@ function stage13(ctx: Ctx): void {
       path: Array.from(
         new Set([path.dirname(node), path.dirname(git), '/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin']),
       ),
-      claude_allowed_tools: ['Read', 'Edit', 'Write', 'Bash'],
+      claude_allowed_tools: [...CLAUDE_ALLOWED_TOOLS],
       agy_skip_permissions: true,
     },
   };

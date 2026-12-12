@@ -38,6 +38,7 @@ import {
   newState,
   orchestratorLaunchLine,
   parseM12Args,
+  parseRosterSpec,
   readState,
   StopError,
   sha256OfFile,
@@ -243,7 +244,7 @@ async function makeArea(ports?: { mcpPort: number; uiPort: number }): Promise<Ar
   writeFileSync(M12.launcherWrapper, '#!/bin/sh\n');
   const config = {
     clis: {
-      claude: { executable: '/bin/true' },
+      claude: { executable: '/bin/true', allowed_tools: ['Read', 'Edit', 'Write', 'Bash'] },
       codex: { executable: '/bin/true' },
       copilot: { executable: '/bin/true', models: [OLD_COPILOT_MODEL] },
       agy: { executable: '/bin/true' },
@@ -709,3 +710,137 @@ async function runCheckOnFinished(
   await runCheck({ layout: area.layout, argv: [], io: fake.io });
   return { out: fake.out, before };
 }
+
+// ---- Issue 45 版1.2 AC-8：ハブの道具の許可（設計書 3.4.3）。写しの領域（一時フォルダー）で流す ----
+
+const HUB_TOOL_ADD = 'add(c.clis.claude.allowed_tools,"mcp__hub");';
+const FIVE_TOOLS = ['Read', 'Edit', 'Write', 'Bash', 'mcp__hub'];
+const SWAPPED_ROSTER = 'design=claude:default,build=agy:default,accept=codex:default';
+
+function claudeToolsOf(configPath: string): unknown {
+  const c = JSON.parse(readFileSync(configPath, 'utf8')) as { clis: { claude: { allowed_tools?: unknown } } };
+  return c.clis.claude.allowed_tools;
+}
+
+function setClaudeTools(configPath: string, tools: string[]): void {
+  const c = JSON.parse(readFileSync(configPath, 'utf8')) as { clis: { claude: { allowed_tools?: string[] } } };
+  c.clis.claude.allowed_tools = tools;
+  writeFileSync(configPath, `${JSON.stringify(c, null, 2)}\n`);
+}
+
+describe('Issue 45 AC-8：ハブの道具の許可（m12 の1本目）', () => {
+  const rosterLayoutArgs = async (): Promise<{ area: Area; rosterArgv: string[] }> => ({
+    area: await makeArea(),
+    rosterArgv: ['--roster', SWAPPED_ROSTER, '--vendor', 'build=google'],
+  });
+
+  it('AC-8①: 既定の編成と、編成を替えたときの、起動係の設定を書き換える行が、どちらも mcp__hub を足す', async () => {
+    const area = await makeArea();
+    const def = sudoLines(area.layout, true, undefined, true).find((l) => l.includes('process.argv.slice(1)'));
+    assert.ok(def?.includes(HUB_TOOL_ADD));
+    const parsed = parseRosterSpec(SWAPPED_ROSTER, ['build=google']);
+    assert.ok(parsed.ok);
+    if (parsed.ok) {
+      const changed = sudoLines(area.layout, true, parsed.roster, true).find((l) =>
+        l.includes('process.argv.slice(1)'),
+      );
+      assert.ok(changed?.includes(HUB_TOOL_ADD));
+      assert.notEqual(changed, def);
+    }
+    // 1本目が実際に表示する行にも入る
+    const { code, fake } = await fullPrepare(area);
+    assert.equal(code, 0, fake.err.join('\n'));
+    assert.ok(fake.out.some((l) => l.startsWith('sudo ') && l.includes(HUB_TOOL_ADD)));
+    // m28 などが呼ぶ既定の呼び方は、行を変えない
+    assert.ok(!sudoLines(area.layout).some((l) => l.includes('mcp__hub')));
+  });
+
+  it('AC-8②④: その行を sudo なしで流すと allowed_tools が5つになり、2回流しても mcp__hub は1つ。ハブの設定の一覧と、カンマで結んだ値が一字一句等しい', async () => {
+    const area = await makeArea();
+    const { code } = await fullPrepare(area);
+    assert.equal(code, 0);
+    for (const argv of [[], ['--roster', SWAPPED_ROSTER, '--vendor', 'build=google']]) {
+      const fresh = await makeArea();
+      const parsed =
+        argv.length === 0
+          ? { ok: true as const, roster: undefined }
+          : parseRosterSpec(SWAPPED_ROSTER, ['build=google']);
+      assert.ok(parsed.ok);
+      const edit = sudoLines(fresh.layout, true, parsed.roster, true).find((l) => l.includes('process.argv.slice(1)'));
+      assert.ok(edit !== undefined);
+      assert.deepEqual(claudeToolsOf(fresh.layout.M12.launcherConfig), ['Read', 'Edit', 'Write', 'Bash']);
+      runSudoLines([edit]);
+      assert.deepEqual(claudeToolsOf(fresh.layout.M12.launcherConfig), FIVE_TOOLS);
+      runSudoLines([edit]);
+      assert.deepEqual(claudeToolsOf(fresh.layout.M12.launcherConfig), FIVE_TOOLS);
+    }
+    const hub = JSON.parse(readFileSync(area.layout.FILES.config, 'utf8')) as {
+      worker_runtime: { claude_allowed_tools: string[] };
+    };
+    const launcherJoined = (claudeToolsOf(area.layout.M12.launcherConfig) as string[]).join(',');
+    assert.equal(launcherJoined, hub.worker_runtime.claude_allowed_tools.join(','));
+  });
+
+  it('AC-8③: 段1-3 が作るハブの設定の claude_allowed_tools が5つ', async () => {
+    const area = await makeArea();
+    const { code } = await fullPrepare(area);
+    assert.equal(code, 0);
+    const hub = JSON.parse(readFileSync(area.layout.FILES.config, 'utf8')) as {
+      worker_runtime: { claude_allowed_tools: string[] };
+    };
+    assert.deepEqual(hub.worker_runtime.claude_allowed_tools, FIVE_TOOLS);
+  });
+
+  it('AC-8⑤: Enter の後、起動係の claude の一覧が4つのまま・順が違うときは段1-2 が止まり、文に「許す一覧」と両側の値が出る。5つが一致すれば通る', async () => {
+    const stale: Array<{ name: string; tools: string[] }> = [
+      { name: '4つのまま', tools: ['Read', 'Edit', 'Write', 'Bash'] },
+      { name: '順が違う', tools: ['mcp__hub', 'Read', 'Edit', 'Write', 'Bash'] },
+    ];
+    for (const s of stale) {
+      const area = await makeArea();
+      const fake = makeIo({
+        onEnter: (sudo) => {
+          runSudoLines(sudo);
+          setClaudeTools(area.layout.M12.launcherConfig, s.tools);
+        },
+        yesNo: [false],
+      });
+      const code = await prepare(area, fake);
+      const text = [...fake.out, ...fake.err].join('\n');
+      assert.equal(code, 1, s.name);
+      assert.ok(text.includes('許す一覧'), s.name);
+      assert.ok(text.includes(s.tools.join(',')), s.name);
+      assert.ok(text.includes(FIVE_TOOLS.join(',')), s.name);
+      assert.ok(!fake.out.some((l) => l.startsWith('S-02\t合格')), s.name);
+      assert.equal(readState(area.layout.FILES.state)?.stages['1-2']?.status, '止まった', s.name);
+    }
+    const ok = await makeArea();
+    const fake = makeIo({
+      onEnter: (sudo) => {
+        runSudoLines(sudo);
+        setClaudeTools(ok.layout.M12.launcherConfig, FIVE_TOOLS);
+      },
+      yesNo: [false],
+    });
+    assert.equal(await prepare(ok, fake), 0, fake.err.join('\n'));
+    assert.ok(fake.out.some((l) => l.startsWith('S-02\t合格') && l.includes('許す一覧')));
+  });
+
+  it('AC-8⑥: 控えが残ったまま --reset で流しても、控えを取る行は出ず、新しい行で通り、一覧に mcp__hub が2つにならない', async () => {
+    const area = await makeArea();
+    const first = await fullPrepare(area);
+    assert.equal(first.code, 0);
+    const second = await fullPrepare(area, [false], ['--reset']);
+    assert.equal(second.code, 0, second.fake.err.join('\n'));
+    assert.equal(second.fake.out.filter(isBackupTakeLine).length, 0);
+    assert.ok(second.fake.out.some((l) => l.startsWith('sudo ') && l.includes(HUB_TOOL_ADD)));
+    assert.deepEqual(claudeToolsOf(area.layout.M12.launcherConfig), FIVE_TOOLS);
+  });
+
+  it('AC-8⑥b: 編成を替えた1本目も通る', async () => {
+    const { area, rosterArgv } = await rosterLayoutArgs();
+    const { code, fake } = await fullPrepare(area, [false], rosterArgv);
+    assert.equal(code, 0, fake.err.join('\n'));
+    assert.deepEqual(claudeToolsOf(area.layout.M12.launcherConfig), FIVE_TOOLS);
+  });
+});
