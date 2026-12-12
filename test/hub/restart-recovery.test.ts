@@ -1433,6 +1433,73 @@ describe('Issue 50 C-03：確定の境界（準備完了後・起動行確定前
 });
 
 describe('Issue 50 C-09・C-11：終了確認の解決・周期走査と、台帳版3移行', () => {
+  it('C-09: ハブ停止中に、別の接続（コマンドと同じ形）で終了確認を記録でき、再送は重ならず、次の起動の再開の判子に反映される', async () => {
+    const env = await createRestartableEnv();
+    try {
+      const { workNo, designLaunch } = await openAndProposeRoster(env, 'c09_sep');
+      // 異常終了の再現：close せずに別のハブで起動し直し、起動時の照合で終了未確認にする。そのハブも止める
+      const r1 = reopenHubRaw(env);
+      const unconfirmed = r1.hub.db
+        .prepare('SELECT launch_id, reason FROM launch_end_unconfirmed WHERE launch_id = ?')
+        .get(designLaunch.launchId) as { launch_id: number; reason: string } | undefined;
+      assert.equal(unconfirmed?.reason, 'hub_restart');
+      await r1.hub.close();
+
+      const conn = (): DatabaseSync => openLedger(env.dbPath, env.clock.now);
+      const noticeCount = (db: DatabaseSync) =>
+        (
+          db
+            .prepare(
+              "SELECT COUNT(*) AS c FROM posts WHERE kind = 'notice' AND summary LIKE '%プロセス終了確認を記録しました%'",
+            )
+            .get() as { c: number }
+        ).c;
+      const opCount = (db: DatabaseSync) =>
+        (
+          db
+            .prepare(
+              "SELECT COUNT(*) AS c FROM operation_log WHERE operation = 'confirm_process_ended' AND result = 'accepted'",
+            )
+            .get() as { c: number }
+        ).c;
+
+      // 停止中のハブに代わって、別の接続で確認を記録する（確認者 UID は実行者）
+      const c1 = conn();
+      const first = confirmProcessEnded(c1, {
+        target: { kind: 'launch', launchId: designLaunch.launchId },
+        confirmedByUid: 1000,
+        now: env.clock.now(),
+      });
+      assert.equal(first.ok, true);
+      assert.equal(first.ok && first.alreadyConfirmed, false);
+      c1.close();
+      // 別の接続からの再送は、前の結果を返し、通知・操作記録を重ねない
+      const c2 = conn();
+      const second = confirmProcessEnded(c2, {
+        target: { kind: 'launch', launchId: designLaunch.launchId },
+        confirmedByUid: 1000,
+        now: env.clock.now(),
+      });
+      assert.equal(second.ok && second.alreadyConfirmed, true);
+      assert.equal(noticeCount(c2), 1);
+      assert.equal(opCount(c2), 1);
+      c2.close();
+
+      // 次の起動で、確認が再開の判子の判定に反映される
+      const r2 = reopenHubRaw(env);
+      try {
+        const res = await resumeTicket(r2.hub, nextKey(env, 'c09_sep_res'), workNo);
+        assert.equal(res.outcome, 'accepted', JSON.stringify(res));
+        assert.equal(noticeCount(r2.hub.db), 1);
+        assert.equal(opCount(r2.hub.db), 1);
+      } finally {
+        await r2.hub.close();
+      }
+    } finally {
+      await closeTestEnv(env);
+    }
+  });
+
   it('C-09: 同一チケット 2起動の終了未確認、停止中・運転中の確認、重複・拒否条件、周期1秒走査の自動拾い', async () => {
     const env = await createRestartableEnv({ startTimers: true });
     try {
