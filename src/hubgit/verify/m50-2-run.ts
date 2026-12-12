@@ -1,0 +1,712 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  consoleIo,
+  formatOutput,
+  type M12Io,
+  type M12Layout,
+  orchestratorLaunchLine,
+  type PortProbe,
+  probePort,
+  readTestPassphrase,
+  StopError,
+  showSudoBlock,
+  sleep,
+} from './m12-common.ts';
+import {
+  announceResult,
+  announceStage,
+  beginStage,
+  defaultOsView,
+  endStage,
+  type GroupGoneObservation,
+  type HubObservation,
+  type JudgeStatus,
+  judgeNegative,
+  type LedgerView,
+  ledgerViewFor,
+  M50_PORTS,
+  type M50Paths,
+  type M50State,
+  m50Layout,
+  m50Paths,
+  NotRunStop,
+  negativeSudoLines,
+  type OsView,
+  observeGroupGone,
+  observeLaunchGroup,
+  readNegative,
+  readState50,
+  recordPerms,
+  reportStop50,
+  STAGE_LIMIT_MIN_50,
+  sameCounts,
+  sampleOf,
+  stageDone,
+  writeState50,
+} from './m50-common.ts';
+
+// 2本目：通し（設計書 4.2 の段2-1〜2-5）。ハブはこのスクリプトの子プロセスとして、引数 --hub-dir で領域を渡して起動する
+// （環境変数には頼らない）。途中で止まったら、証拠を残したまま止まり、流し直すと、台帳と OS の観測を照合して未完了の段から続ける。
+
+export interface HubProc {
+  pid: number;
+  kill(signal: NodeJS.Signals): boolean;
+  // 終了の記録（子として起動した場合だけ得られる）
+  exited: Promise<{ code: number | null; signal: string | null }>;
+}
+
+export interface Run50Env {
+  layoutFor: (round: number) => M12Layout;
+  argv: readonly string[];
+  io: M12Io;
+  now?: () => Date;
+  os?: OsView;
+  ledgerFor?: (ledgerPath: string) => LedgerView;
+  probe?: (port: number) => Promise<PortProbe>;
+  // ハブを子として起動する口（既定は src/hub/main.ts serve --hub-dir）
+  spawnHub?: (seq: number, paths: M50Paths) => HubProc;
+  // 前の流しが起動したハブへ、確かめた後にだけ送る強制終了
+  killPid?: (pid: number, signal: NodeJS.Signals) => void;
+  // ハブ機上のコマンド（stop・status）を監督の UID で流す口
+  runMain?: (args: string[]) => Promise<{ code: number | null; out: string }>;
+  sleepFn?: (ms: number) => Promise<void>;
+  // 待つ上限の短縮（試験）
+  limitScale?: number;
+  mainPath?: string;
+  nodePath?: string;
+}
+
+function minimalEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const k of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR']) {
+    const v = process.env[k];
+    if (v !== undefined) env[k] = v;
+  }
+  return env;
+}
+
+function defaultMainPath(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../hub/main.ts');
+}
+
+function defaultSpawnHub(mainPath: string) {
+  return (seq: number, paths: M50Paths): HubProc => {
+    const fd = openSync(paths.hubLog(seq), 'a', 0o600);
+    const child = spawn(process.execPath, [mainPath, 'serve', '--hub-dir', paths.hubDir], {
+      env: minimalEnv(),
+      stdio: ['ignore', fd, fd],
+    });
+    closeSync(fd);
+    const exited = new Promise<{ code: number | null; signal: string | null }>((resolve) => {
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+    if (child.pid === undefined) throw new Error('ハブの子プロセスを起動できませんでした');
+    return { pid: child.pid, kill: (s) => child.kill(s), exited };
+  };
+}
+
+function defaultRunMain(mainPath: string) {
+  return async (args: string[]): Promise<{ code: number | null; out: string }> => {
+    const r = spawnSync(process.execPath, [mainPath, ...args], {
+      env: minimalEnv(),
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    return { code: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
+  };
+}
+
+export async function runRun(env: Run50Env): Promise<number> {
+  const { io } = env;
+  const now = env.now ?? (() => new Date());
+  const os = env.os ?? defaultOsView();
+  const wait = env.sleepFn ?? sleep;
+  const scale = env.limitScale ?? 1;
+  const probe = env.probe ?? probePort;
+  const mainPath = env.mainPath ?? defaultMainPath();
+  const nodePath = env.nodePath ?? realpathSync(process.execPath);
+  const killPid = env.killPid ?? ((pid, sig) => process.kill(pid, sig));
+  const runMain = env.runMain ?? defaultRunMain(mainPath);
+
+  if (env.argv.length > 0) {
+    io.err(`不明な引数です：${env.argv.join(' ')}（2本目に引数はありません）`);
+    return 1;
+  }
+  let state: M50State | null;
+  try {
+    state = readState50(env.layoutFor(1).FILES.state);
+  } catch (err) {
+    io.err(`止まった段：結果ファイルの読取り（${err instanceof Error ? err.message : '読めません'}）`);
+    return 1;
+  }
+  if (state === null || state.stageResults['1-2']?.status !== '合格') {
+    io.err('止まった段：段1-2 m50 専用の領域と試験用の編成の用意（1本目が終わっていません）');
+    io.err('次にすること：node src/hubgit/verify/m50-1-prepare.ts を流す');
+    return 1;
+  }
+  if (state.finished) {
+    io.out('この回は完了しています。別の試験回として流すときは、1本目を --new-round を付けて流す');
+    return 1;
+  }
+  const st: M50State = state;
+  const layout = env.layoutFor(st.round);
+  const paths = m50Paths(layout, st.round);
+  const { M12, FILES } = layout;
+  const ledger = (env.ledgerFor ?? ledgerViewFor)(FILES.ledger);
+  const statePath = FILES.state;
+  const spawnHub = env.spawnHub ?? defaultSpawnHub(mainPath);
+  const ev = st.evidence;
+  const procs = new Map<number, HubProc>();
+  const limitMs = (min: number): number => Math.max(50, min * 60_000 * scale);
+  const limitSec = (sec: number): number => Math.max(1, sec * scale);
+
+  const save = (): void => writeState50(statePath, st);
+
+  async function waitFor(
+    label: string,
+    ms: number,
+    check: () => boolean,
+    describe: () => string = () => '',
+  ): Promise<boolean> {
+    const startedAt = Date.now();
+    let lastReport = startedAt;
+    for (;;) {
+      if (check()) return true;
+      const t = Date.now();
+      if (t - startedAt >= ms) return false;
+      if (t - lastReport >= 30_000) {
+        lastReport = t;
+        io.out(`${label}：待っています（${Math.floor((t - startedAt) / 1000)}秒）${describe()}`);
+      }
+      await wait(Math.min(1000, Math.max(5, ms / 50)));
+    }
+  }
+
+  // 子ハブを起動し、実際の UID・PGID・開始時刻を OS で観測して、結果ファイルに残す
+  async function launchHub(seq: number): Promise<HubObservation> {
+    const proc = spawnHub(seq, paths);
+    procs.set(proc.pid, proc);
+    const obs: HubObservation = {
+      seq,
+      pid: proc.pid,
+      pgid: null,
+      uid: null,
+      startedAt: null,
+      spawnedAt: now().toISOString(),
+      hubRunId: null,
+      killedAt: null,
+      exit: null,
+    };
+    ev.hubs.push(obs);
+    void proc.exited.then((x) => {
+      obs.exit = { code: x.code, signal: x.signal, at: now().toISOString() };
+      save();
+    });
+    save();
+    const up = await waitFor(
+      `ハブ${seq}の起動`,
+      limitMs(STAGE_LIMIT_MIN_50['2-1']),
+      () => ledger.hubRunByPid(proc.pid) !== undefined && existsSync(paths.hubPid),
+    );
+    if (!up)
+      throw new StopError(
+        '2-1',
+        'ハブの起動（運転行と hub.pid）を確かめられませんでした',
+        `ハブのログ（${paths.hubLog(seq)}）を読み、直してから 2本目を流し直す`,
+      );
+    const sample = sampleOf(os, proc.pid);
+    if (sample === null)
+      throw new StopError(
+        '2-1',
+        `ハブ（PID ${proc.pid}）を OS で観測できませんでした`,
+        'ps を読めるか確かめ、2本目を流し直す',
+      );
+    obs.pgid = sample.pgid;
+    obs.uid = sample.uid;
+    obs.startedAt = sample.lstart;
+    const run = ledger.hubRunByPid(proc.pid);
+    obs.hubRunId = run?.id ?? null;
+    save();
+    if (run === undefined || run.process_started_at !== sample.lstart) {
+      throw new StopError(
+        '2-1',
+        'ハブの運転行の開始時刻が、OS の観測と一致しません',
+        'hub.pid と台帳の照合を確かめ、2本目を流し直す',
+      );
+    }
+    if (ev.supervisorUid !== null && sample.uid !== ev.supervisorUid) {
+      throw new StopError('2-1', 'ハブのプロセスの UID が監督の UID ではありません', '実行者を確かめ、2本目を流し直す');
+    }
+    return obs;
+  }
+
+  // 前の流しが起動したハブが、いまも同じプロセスか（PID と開始時刻の両方）
+  function hubAlive(h: HubObservation): boolean {
+    const s = sampleOf(os, h.pid);
+    return s !== null && s.lstart === h.startedAt;
+  }
+
+  async function portsRefused(): Promise<{ mcp: PortProbe; ui: PortProbe }> {
+    return { mcp: await probe(M12.mcpPort), ui: await probe(M12.uiPort) };
+  }
+
+  async function runStage(id: string, fn: () => Promise<string>): Promise<boolean> {
+    if (stageDone(st, id)) {
+      io.out(`== 段${id}：済んでいるので飛ばします`);
+      return true;
+    }
+    announceStage(io, id);
+    beginStage(statePath, st, id, now());
+    try {
+      const summary = await fn();
+      endStage(statePath, st, id, '合格', summary, now());
+      announceResult(io, id, '合格', summary);
+      return true;
+    } catch (err) {
+      if (err instanceof StopError) {
+        const status: JudgeStatus = err instanceof NotRunStop ? '未実行' : '不合格';
+        endStage(statePath, st, id, status, err.message, now());
+        announceResult(io, id, status, err.message);
+        reportStop50(err, io);
+        io.out(
+          '次にすること（流し直し）：node src/hubgit/verify/m50-2-run.ts（結果ファイルの証拠は保持され、済んだ段は飛ばして、この段から続けます）',
+        );
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  const runStartedIso = st.startedAt;
+  io.out(`のらねこ建設 Issue 50（再起動からの回復と計画停止）の確認　2本目：通し（回 ${st.round}）`);
+
+  try {
+    // 段2-1 専用ハブの起動と観測
+    const ok1 = await runStage('2-1', async () => {
+      const first = ev.hubs[0];
+      if (first !== undefined && first.killedAt === null && first.exit === null) {
+        if (!hubAlive(first)) {
+          throw new StopError(
+            '2-1',
+            `前の流しが起動したハブ（PID ${first.pid}）が、同じプロセスとして見つかりません`,
+            '台帳と hub.pid を監督が確かめ、必要なら 1本目を --new-round で流して別の回にする',
+          );
+        }
+        io.out(`前の流しが起動したハブ（PID ${first.pid}）が、同じプロセスとして動いています。それを使います`);
+        return `ハブ ${first.pid} を引き継いだ`;
+      }
+      if (first !== undefined) return '済んだ記録がある';
+      const ports = await portsRefused();
+      if (ports.mcp !== 'refused' || ports.ui !== 'refused') {
+        throw new StopError(
+          '2-1',
+          `ポート ${M12.mcpPort} 又は ${M12.uiPort} が使われている（又は確かめられない）`,
+          '使っているものを止めてから、2本目を流し直す',
+        );
+      }
+      const obs = await launchHub(1);
+      io.out(
+        `子ハブを起動しました：PID ${obs.pid}、PGID ${obs.pgid}、UID ${obs.uid}、開始時刻 ${obs.startedAt}、運転 ${obs.hubRunId}`,
+      );
+      return `ハブ ${obs.pid}（UID ${obs.uid}、PGID ${obs.pgid}、開始 ${obs.startedAt}）を観測した`;
+    });
+    if (!ok1) return await finishStop();
+
+    // 段2-2 製造中の強制終了と起動し直し
+    const ok2 = await runStage('2-2', async () => {
+      const hub1 = ev.hubs[0];
+      if (hub1 === undefined) throw new StopError('2-2', '1つ目のハブの記録がありません', '2本目を流し直す');
+      if (ev.workerUid === null)
+        throw new StopError('2-2', '受注者の UID が結果ファイルにありません', '1本目を流し直す');
+      // a. 統括の起票
+      if (st.workNoA === null) {
+        io.out(
+          `判子の画面：http://127.0.0.1:${M12.uiPort}/　合言葉：${readTestPassphrase(layout) ?? '（読めません）'}`,
+        );
+        await io.askEnter('判子の画面を開き、上の合言葉でログインしておく（開いたままにしておく）');
+        io.out('統括（Claude Code）のセッションを起動する1行：');
+        io.out(`  ${orchestratorLaunchLine(layout)}`);
+        io.out(`統括へ最初に貼る指示文のファイル：${FILES.instructions}（cat で表示して、中身をそのまま貼る）`);
+        await io.askEnter(
+          '別の端末で上の1行を流して統括を起動し、/mcp で hub が接続済みであることを確かめ、指示文を貼る',
+        );
+        let no = '';
+        const found = await waitFor('統括の起票', limitMs(STAGE_LIMIT_MIN_50['2-orch']), () => {
+          no = ledger.firstTicketNo(runStartedIso) ?? '';
+          return no !== '';
+        });
+        if (!found)
+          throw new StopError(
+            '2-2',
+            '統括の起票を検知できませんでした',
+            '統括のセッションの様子を確かめ、2本目を流し直す',
+          );
+        st.workNoA = no;
+        save();
+        io.out(`チケットの作業番号：${no}`);
+      }
+      const workNo = st.workNoA;
+      // b. 設計の納品、設計承認の判子、製造の起動と試験用の子の出現
+      if (ev.build1 === null) {
+        const awaiting = await waitFor(
+          '設計承認の依頼',
+          limitMs(STAGE_LIMIT_MIN_50['2-design']),
+          () => ledger.ticketState(workNo) === 'awaiting_design_approval',
+          () => `：状態=${ledger.ticketState(workNo) ?? '（なし）'}`,
+        );
+        if (awaiting) {
+          io.out(`判子の画面で、作業番号 ${workNo} の設計書を読み、設計承認の判子を押す。`);
+          await io.askEnter('設計承認の判子を押す');
+        }
+        let launch = ledger.openLaunch(workNo, 'build');
+        const building = await waitFor(
+          '製造の起動',
+          limitMs(STAGE_LIMIT_MIN_50['2-build']),
+          () => {
+            launch = ledger.openLaunch(workNo, 'build');
+            return launch !== undefined && launch.pgid !== null && launch.pg_started_at !== null;
+          },
+          () => `：状態=${ledger.ticketState(workNo) ?? '（なし）'}`,
+        );
+        if (!building || launch === undefined || launch.pgid === null || launch.pg_started_at === null) {
+          throw new StopError(
+            '2-2',
+            '製造の起動（PGID と開始時刻つき）を確かめられませんでした',
+            '担当の様子（ハブのログ）を確かめ、2本目を流し直す',
+          );
+        }
+        const l = { launchId: launch.id, pgid: launch.pgid, pgStartedAt: launch.pg_started_at, osUser: launch.os_user };
+        let obs = observeLaunchGroup(os, l, now);
+        const seen = await waitFor('試験用の子（開始印）の出現', limitMs(STAGE_LIMIT_MIN_50['2-build']), () => {
+          obs = observeLaunchGroup(os, l, now);
+          return obs.osLeader !== null && obs.childSeen;
+        });
+        ev.build1 = obs;
+        save();
+        if (!seen) {
+          throw new NotRunStop(
+            '2-2',
+            '強制終了の前に、製造の起動と試験用の子を OS で観測できませんでした（先に終わった、又は子が起動されなかった）',
+            '製造担当の様子を確かめ、1本目を --new-round で流して別の回にする',
+          );
+        }
+        io.out(
+          `製造の起動 ${l.launchId} を観測しました：PGID ${l.pgid}、リーダーの開始時刻 ${obs.osLeader?.lstart ?? '不明'}、UID ${obs.osLeader?.uid ?? '不明'}、子=${obs.childSeen ? 'あり' : 'なし'}`,
+        );
+      }
+      // c. 子ハブだけを強制終了（同じプロセスと確かめてから）
+      if (hub1.killedAt === null) {
+        if (!hubAlive(hub1))
+          throw new StopError(
+            '2-2',
+            `強制終了の前に、ハブ（PID ${hub1.pid}）が同じプロセスとして見つかりません`,
+            '台帳とハブのログを確かめ、必要なら別の回にする',
+          );
+        killPid(hub1.pid, 'SIGKILL');
+        hub1.killedAt = now().toISOString();
+        save();
+        io.out(`子ハブ（PID ${hub1.pid}）だけを強制終了しました。担当のプロセスは止めていません`);
+      }
+      const ended = await waitFor('ハブの終了', limitMs(1), () => !hubAlive(hub1));
+      if (!ended)
+        throw new StopError(
+          '2-2',
+          `強制終了したハブ（PID ${hub1.pid}）がまだ動いています`,
+          'OS 上のプロセスを確かめ、2本目を流し直す',
+        );
+      // d. 起動し直し
+      if (ev.hubs.length < 2) {
+        const ports = await portsRefused();
+        if (ports.mcp !== 'refused' || ports.ui !== 'refused') {
+          throw new StopError(
+            '2-2',
+            'ポートが閉じていません。起動し直せません',
+            '使っているものを確かめ、2本目を流し直す',
+          );
+        }
+        const obs = await launchHub(2);
+        io.out(`起動し直しました：PID ${obs.pid}、運転 ${obs.hubRunId}`);
+      }
+      const build1 = ev.build1;
+      if (build1 === null) throw new StopError('2-2', '観測の記録がありません', '2本目を流し直す');
+      const un = await waitFor('終了未確認の記録', limitMs(STAGE_LIMIT_MIN_50['2-unconfirmed']), () =>
+        ledger.unconfirmedLaunches().includes(build1.launchId),
+      );
+      if (!un) {
+        throw new StopError(
+          '2-2',
+          `起動 ${build1.launchId} が終了未確認として台帳に現れませんでした`,
+          'ハブのログと台帳を確かめる（結果ファイルの証拠は保持されています）',
+        );
+      }
+      ev.unconfirmedLaunchId = build1.launchId;
+      save();
+      return `起動 ${build1.launchId} を観測した後、子ハブだけを強制終了して起動し直し、終了未確認の記録を台帳で確かめた`;
+    });
+    if (!ok2) return await finishStop();
+
+    // 段2-3 受注者 UID からの3操作の拒否
+    const ok3 = await runStage('2-3', async () => {
+      const unconfirmed = ev.unconfirmedLaunchId;
+      if (unconfirmed === null) throw new StopError('2-3', '終了未確認の起動の記録がありません', '段2-2 から流し直す');
+      if (ev.workerUid === null)
+        throw new StopError('2-3', '受注者の UID が結果ファイルにありません', '1本目を流し直す');
+      // 監督 UID の status（通常運転中）
+      const sup = await runMain(['status', '--hub-dir', paths.hubDir]);
+      ev.supervisorStatus = { code: sup.code, output: sup.out };
+      ev.perms = recordPerms(paths);
+      save();
+      if (sup.code !== 0)
+        throw new StopError(
+          '2-3',
+          `監督 UID の status が通りません（終了コード ${String(sup.code)}）`,
+          'ハブ領域の権限と台帳を確かめる',
+        );
+      mkdirSync(paths.negativeDir, { recursive: true, mode: 0o700 });
+      for (const f of readdirSync(paths.negativeDir)) rmSync(path.join(paths.negativeDir, f), { force: true });
+      ev.ledgerBeforeNegative = ledger.counts();
+      save();
+      io.out(
+        '受注者の UID から、同じハブ領域を指定して3操作を呼びます。次の行を、別の端末で1行ずつ流してください（sudo の行は、このスクリプトは実行しません）。',
+      );
+      showSudoBlock(
+        io,
+        negativeSudoLines({ node: nodePath, paths, workerUser: M12.workerUser, launchId: unconfirmed }),
+      );
+      await io.askEnter('別の端末で、上の3行を上から順に1行ずつ実行する');
+      ev.negative = (['stop', 'status', 'confirm-ended'] as const).map((op) => readNegative(paths, op));
+      ev.ledgerAfterNegative = ledger.counts();
+      save();
+      const neg = judgeNegative(ev.negative);
+      if (!neg.ok)
+        throw new StopError(
+          '2-3',
+          neg.note,
+          '出力ファイルと実行用コピーを確かめ、2本目を流し直す（この段から続けます）',
+        );
+      if (!sameCounts(ev.ledgerBeforeNegative, ev.ledgerAfterNegative)) {
+        throw new StopError(
+          '2-3',
+          '受注者の要求の後に、台帳の受付・確認の数が変わった（又は読めなかった）',
+          '台帳を確かめる（結果ファイルの証拠は保持されています）',
+        );
+      }
+      return neg.note;
+    });
+    if (!ok3) return await finishStop();
+
+    // 段2-4 終了確認の記録と再開の判子
+    const ok4 = await runStage('2-4', async () => {
+      const build1 = ev.build1;
+      if (build1 === null || ev.unconfirmedLaunchId === null)
+        throw new StopError('2-4', '観測の記録がありません', '段2-2 から流し直す');
+      const workNo = st.workNoA;
+      if (workNo === null) throw new StopError('2-4', '作業番号の記録がありません', '段2-2 から流し直す');
+      if (ev.gone1 === null || ev.gone1.goneAt === null) {
+        io.out(
+          `古い担当のグループ ${build1.ledgerPgid}（子を含む）が空になるのを観測します（試験用の子は最長 ${150} 秒で自分で終わります）`,
+        );
+        const gone: GroupGoneObservation = await observeGroupGone({
+          os,
+          launchId: build1.launchId,
+          pgid: build1.ledgerPgid,
+          limitSec: limitSec(STAGE_LIMIT_MIN_50['2-gone-sec']),
+          now,
+          sleepFn: wait,
+          intervalMs: env.sleepFn !== undefined ? 1 : 2000,
+        });
+        ev.gone1 = gone;
+        save();
+        if (gone.goneAt === null) {
+          throw new StopError(
+            '2-4',
+            `グループ ${gone.pgid} が上限の間に空になりませんでした（残存、又は ps を読めませんでした）`,
+            '残りを監督が ps で確かめ、止めてから、2本目を流し直す（確認の記録はしていません）',
+          );
+        }
+        io.out(`グループ ${gone.pgid} が空になったことを観測しました（${gone.goneAt}）`);
+      }
+      // 監督が終了を確認する（未確認の起動だけ。確認の前に残存を成功に数えない）
+      if (ev.confirm === null) {
+        const row = ledger.confirmation(build1.launchId);
+        if (row === undefined) {
+          io.out(
+            '古いハブの終了と、その担当のグループの消滅を確かめました。ハブ機で、次の1行を流して、終了の確認を記録してください。',
+          );
+          io.out(
+            `  ${nodePath} ${mainPath} confirm-ended --hub-dir ${paths.hubDir} --launch-id ${build1.launchId} --confirmed`,
+          );
+          await io.askEnter('上の1行を、別の端末で流す');
+        }
+        const rec = ledger.confirmation(build1.launchId);
+        if (rec === undefined)
+          throw new StopError(
+            '2-4',
+            `起動 ${build1.launchId} の終了確認が台帳にありません`,
+            '上の1行を流してから、2本目を流し直す',
+          );
+        ev.confirm = { launchId: build1.launchId, confirmedAt: rec.confirmedAt, confirmedByUid: rec.confirmedByUid };
+        save();
+      }
+      // 再開の判子
+      if (ledger.transitionAt(workNo, 22, 'stamp_resume') === undefined) {
+        io.out(`判子の画面で、作業番号 ${workNo} の再開の画面を開き、再開の判子を押す。`);
+        await io.askEnter('再開の判子を押す');
+      }
+      const resumed = await waitFor(
+        '再開の反映',
+        limitMs(STAGE_LIMIT_MIN_50['2-resume']),
+        () => ledger.transitionAt(workNo, 22, 'stamp_resume') !== undefined,
+        () => `：状態=${ledger.ticketState(workNo) ?? '（なし）'}`,
+      );
+      if (!resumed)
+        throw new StopError('2-4', '再開（遷移 No.22）を確かめられませんでした', '判子の画面を確かめ、2本目を流し直す');
+      let l2 = ledger.launchAfter(workNo, 'build', build1.launchId);
+      const relaunched = await waitFor('再開後の製造の起動', limitMs(STAGE_LIMIT_MIN_50['2-resume']), () => {
+        l2 = ledger.launchAfter(workNo, 'build', build1.launchId);
+        return l2 !== undefined && l2.pgid !== null && l2.pg_started_at !== null;
+      });
+      if (!relaunched || l2 === undefined || l2.pgid === null || l2.pg_started_at === null) {
+        throw new StopError(
+          '2-4',
+          '再開後の新しい製造の起動を確かめられませんでした',
+          'ハブのログを確かめ、2本目を流し直す',
+        );
+      }
+      const l = { launchId: l2.id, pgid: l2.pgid, pgStartedAt: l2.pg_started_at, osUser: l2.os_user };
+      let obs = observeLaunchGroup(os, l, now);
+      const seen = await waitFor('再開後の担当の観測', limitMs(STAGE_LIMIT_MIN_50['2-resume']), () => {
+        obs = observeLaunchGroup(os, l, now);
+        return obs.osLeader !== null;
+      });
+      ev.build2 = obs;
+      save();
+      if (!seen)
+        throw new StopError(
+          '2-4',
+          '再開後の新しい起動のグループを、OS で観測できませんでした',
+          '担当の様子を確かめ、2本目を流し直す',
+        );
+      return `起動 ${build1.launchId} の終了確認（UID ${ev.confirm?.confirmedByUid}）の後、再開し、新しい起動 ${l.launchId} を受注者 UID ${obs.osLeader?.uid} で観測した`;
+    });
+    if (!ok4) return await finishStop();
+
+    // 段2-5 再開後の製造中の stop と、子ハブの終了
+    const ok5 = await runStage('2-5', async () => {
+      const b2 = ev.build2;
+      const hub = ev.hubs.at(-1);
+      const workNo = st.workNoA;
+      if (b2 === null || hub === undefined || workNo === null)
+        throw new StopError('2-5', '観測の記録がありません', '段2-4 から流し直す');
+      const row = ledger.launchById(b2.launchId);
+      if (ev.stopOutput === null) {
+        if (row === undefined || row.ended_at !== null) {
+          throw new NotRunStop(
+            '2-5',
+            'stop の時点で、再開後の担当が既に終わっていました（先に終わって観測できません）',
+            '1本目を --new-round で流して別の回にする',
+          );
+        }
+        const res = await runMain(['stop', '--hub-dir', paths.hubDir]);
+        ev.stopCode = res.code;
+        ev.stopOutput = res.out;
+        save();
+        io.out(res.out);
+        if (res.code !== 0)
+          throw new StopError(
+            '2-5',
+            `stop が通りません（終了コード ${String(res.code)}）`,
+            '出力と台帳を確かめる（結果ファイルの証拠は保持されています）',
+          );
+      }
+      if (ev.statusDuringDrain === null) {
+        const sres = await runMain(['status', '--hub-dir', paths.hubDir]);
+        ev.statusDuringDrain = sres.out;
+        save();
+        io.out('待機中の status（ハブのログと合わせて、変化を確かめてください）：');
+        io.out(sres.out);
+      }
+      const proc = procs.get(hub.pid);
+      io.out(
+        '担当の納品と、ハブの終了を待ちます（待機中は、新しい起動・検査を始めません）。急ぐ場合は、上の stop の出力の止め方を使ってください。',
+      );
+      const exited = await waitFor(
+        'ハブの終了',
+        limitMs(STAGE_LIMIT_MIN_50['2-delivery']),
+        () => hub.exit !== null || !hubAlive(hub),
+        () => '：担当の納品を待っています',
+      );
+      if (proc !== undefined) {
+        const x = await Promise.race([proc.exited, wait(1000).then(() => null)]);
+        if (x !== null && hub.exit === null) hub.exit = { code: x.code, signal: x.signal, at: now().toISOString() };
+      }
+      save();
+      if (!exited)
+        throw new StopError(
+          '2-5',
+          'ハブが上限の間に終了しませんでした（待機が続いています）',
+          '待機中の担当と台帳を確かめ、終わってから 2本目を流し直す（結果ファイルの証拠は保持されています）',
+        );
+      const gone = await observeGroupGone({
+        os,
+        launchId: b2.launchId,
+        pgid: b2.ledgerPgid,
+        limitSec: limitSec(120),
+        now,
+        sleepFn: wait,
+        intervalMs: env.sleepFn !== undefined ? 1 : 2000,
+      });
+      ev.gone2 = gone;
+      const ports = await portsRefused();
+      ev.portsAfterExit = { mcp: ports.mcp, ui: ports.ui };
+      save();
+      if (hub.exit === null)
+        throw new NotRunStop(
+          '2-5',
+          '子ハブの終了コードを観測できていません（前の流しが起動したハブの可能性）',
+          '1本目を --new-round で流して別の回にする',
+        );
+      return `stop の後、ハブが終了コード ${String(hub.exit.code)} で終わった（グループ消滅=${gone.goneAt !== null ? 'あり' : 'なし'}、ポート=${ports.mcp}/${ports.ui}）`;
+    });
+    if (!ok5) return await finishStop();
+
+    io.out('次にすること：node src/hubgit/verify/m50-3-check.ts を流す');
+    return 0;
+  } catch (err) {
+    if (err instanceof StopError) {
+      reportStop50(err, io);
+      return 1;
+    }
+    throw err;
+  }
+
+  // 止まったときの案内。ハブは止めない（監督のプロセスなので、止める行を示すだけ）
+  async function finishStop(): Promise<number> {
+    const alive = ev.hubs.filter((h) => h.killedAt === null && h.exit === null && hubAlive(h));
+    if (alive.length > 0) {
+      for (const h of alive) {
+        io.err(
+          `試験用のハブ（PID ${h.pid}）が動いたままです。止めるときは、2本目の端末で Ctrl-C を押すか、node ${mainPath} stop --hub-dir ${paths.hubDir} を流してください`,
+        );
+      }
+    }
+    return 1;
+  }
+}
+
+const isEntrypoint = process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1];
+if (isEntrypoint) {
+  try {
+    process.exitCode = await runRun({
+      layoutFor: (round) => m50Layout('', M50_PORTS, round),
+      argv: process.argv.slice(2),
+      io: consoleIo(),
+    });
+  } catch (err) {
+    process.stderr.write(`${formatOutput(err instanceof Error ? err.message : '2本目の実行に失敗しました')}\n`);
+    process.exitCode = 2;
+  }
+}
