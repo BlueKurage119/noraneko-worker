@@ -24,7 +24,7 @@ import {
   makeTestConfig,
 } from './fakes.ts';
 
-describe('MCP 11本・権限・失効・独立性（A-05）', () => {
+describe('MCP 13本・権限・失効・独立性（A-05）', () => {
   it('A-05: 役割別一覧、既定値省略、担当の他チケット拒否、製造の判定拒否(DT-20不変)', async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-mcp-1-'));
     const clock = new FakeClock();
@@ -53,6 +53,7 @@ describe('MCP 11本・権限・失効・独立性（A-05）', () => {
         'post_contract',
         'post_message',
         'propose_roster',
+        'read_deliverable',
         'submit_approval_request',
         'wait_for_event',
       ]);
