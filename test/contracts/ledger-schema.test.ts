@@ -32,6 +32,9 @@ const EXPECTED_TABLES = [
   'idempotency',
   'operation_log',
   'wake_requests',
+  'launch_reservations',
+  'launch_end_unconfirmed',
+  'hub_runs',
 ];
 
 const EXPECTED_TRANSITIONS_COLS = [
@@ -84,11 +87,11 @@ const createLedgerDb = (): DatabaseSync => {
 };
 
 describe('台帳スキーマの検証（A-9・A-10・A-11）', () => {
-  it('A-9: LEDGER_DDL が SQLite で例外なく通り、18表（Issue 16 で DT-23 を足した）が作られる', () => {
+  it('A-9: LEDGER_DDL が SQLite で例外なく通り、21表が作られる', () => {
     const db = createLedgerDb();
     try {
       const versionRow = db.prepare('PRAGMA user_version;').get() as { user_version: number };
-      assert.equal(versionRow.user_version, 2);
+      assert.equal(versionRow.user_version, 3);
 
       const rows = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';")
@@ -397,6 +400,10 @@ describe('台帳スキーマの検証（A-9・A-10・A-11）', () => {
         all_required_ok: null,
         started_at: now,
         ended_at: null,
+        delivery_id: null,
+        interrupted_at: null,
+        end_confirmed_at: null,
+        end_confirmed_by_uid: null,
       };
       CheckRunRow.parse(validRun);
       CheckRunRow.parse({ ...validRun, all_required_ok: 0 });

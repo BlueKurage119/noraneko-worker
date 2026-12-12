@@ -17,7 +17,7 @@ import { RejectCategory } from './rejection.ts';
 import { TriggerOp } from './transitions.ts';
 
 // 台帳の版（3.1）
-export const USER_VERSION = 2;
+export const USER_VERSION = 3;
 
 const sqlList = (values: readonly string[]): string => values.map((v) => `'${v}'`).join(',');
 
@@ -110,6 +110,77 @@ const WAKE_REQUESTS_DDL: readonly string[] = [
   close_reason TEXT
 ) STRICT;`,
   `CREATE INDEX wake_requests_slot ON wake_requests(slot_id, created_at);`,
+];
+
+// 台帳の起動予約（Issue 50。2.1）
+export const LAUNCH_RESERVATION_STATUSES = ['waiting', 'launched', 'cancelled'] as const;
+
+const LAUNCH_RESERVATIONS_DDL: readonly string[] = [
+  `CREATE TABLE launch_reservations (
+  id               INTEGER PRIMARY KEY,
+  ticket_id        INTEGER NOT NULL REFERENCES tickets(id),
+  slot_id          INTEGER NOT NULL REFERENCES roster_slots(id),
+  phase            TEXT NOT NULL CHECK (phase IN (${sqlList(Phase.options)})),
+  roster_version   INTEGER NOT NULL CHECK (roster_version >= 1),
+  expected_max_gen INTEGER NOT NULL CHECK (expected_max_gen >= 0),
+  trigger_seq      INTEGER NOT NULL REFERENCES transitions(seq),
+  created_at       TEXT NOT NULL,
+  status           TEXT NOT NULL CHECK (status IN (${sqlList(LAUNCH_RESERVATION_STATUSES)})),
+  closed_at        TEXT,
+  close_reason     TEXT,
+  launch_id        INTEGER REFERENCES launches(id),
+  UNIQUE (slot_id, trigger_seq),
+  CHECK (
+    (status = 'waiting' AND closed_at IS NULL AND close_reason IS NULL AND launch_id IS NULL) OR
+    (status = 'launched' AND launch_id IS NOT NULL) OR
+    (status = 'cancelled' AND closed_at IS NOT NULL AND close_reason IS NOT NULL AND launch_id IS NULL)
+  )
+) STRICT;`,
+  `CREATE UNIQUE INDEX launch_reservations_one_waiting ON launch_reservations(slot_id) WHERE status = 'waiting';`,
+  `CREATE UNIQUE INDEX launch_reservations_launch ON launch_reservations(launch_id) WHERE launch_id IS NOT NULL;`,
+  `CREATE INDEX launch_reservations_scan ON launch_reservations(status, created_at, id);`,
+];
+
+// 起動の終了未確認（Issue 50。2.1）
+export const LAUNCH_END_UNCONFIRMED_REASONS = [
+  'hub_restart',
+  'legacy_boot_close',
+  'processes_remaining',
+  'cannot_verify',
+] as const;
+
+const LAUNCH_END_UNCONFIRMED_DDL: readonly string[] = [
+  `CREATE TABLE launch_end_unconfirmed (
+  launch_id        INTEGER PRIMARY KEY REFERENCES launches(id),
+  detected_at      TEXT NOT NULL,
+  reason           TEXT NOT NULL CHECK (reason IN (${sqlList(LAUNCH_END_UNCONFIRMED_REASONS)})),
+  remaining_count  INTEGER CHECK (remaining_count IS NULL OR remaining_count > 0),
+  confirmed_at     TEXT,
+  confirmed_by_uid INTEGER CHECK (confirmed_by_uid IS NULL OR confirmed_by_uid >= 0),
+  CHECK (
+    (confirmed_at IS NULL AND confirmed_by_uid IS NULL) OR
+    (confirmed_at IS NOT NULL AND confirmed_by_uid IS NOT NULL)
+  ),
+  CHECK (
+    (reason = 'processes_remaining' AND remaining_count IS NOT NULL) OR
+    (reason <> 'processes_remaining' AND remaining_count IS NULL)
+  )
+) STRICT;`,
+];
+
+// ハブの運転記録（Issue 50。2.1）
+const HUB_RUNS_DDL: readonly string[] = [
+  `CREATE TABLE hub_runs (
+  id                 TEXT PRIMARY KEY,
+  pid                INTEGER NOT NULL CHECK (pid > 0),
+  process_started_at TEXT NOT NULL,
+  started_at         TEXT NOT NULL,
+  drain_requested_at TEXT,
+  clean_exit_at      TEXT,
+  interrupted_at     TEXT,
+  CHECK (NOT (clean_exit_at IS NOT NULL AND interrupted_at IS NOT NULL))
+) STRICT;`,
+  `CREATE INDEX hub_runs_started ON hub_runs(started_at, id);`,
 ];
 
 // 台帳の CREATE 文（17表とインデックス。Issue 16 で DT-23 を足した）
@@ -349,13 +420,21 @@ export const LEDGER_DDL: readonly string[] = [
 
   // DT-13 check_runs・check_items
   `CREATE TABLE check_runs (
-  id              INTEGER PRIMARY KEY,
-  ticket_id       INTEGER NOT NULL REFERENCES tickets(id),
-  target_commit   TEXT NOT NULL,
-  os_user         TEXT NOT NULL,
-  all_required_ok INTEGER CHECK (all_required_ok IN (0, 1)),
-  started_at      TEXT NOT NULL,
-  ended_at        TEXT
+  id                   INTEGER PRIMARY KEY,
+  ticket_id            INTEGER NOT NULL REFERENCES tickets(id),
+  target_commit        TEXT NOT NULL,
+  os_user              TEXT NOT NULL,
+  all_required_ok      INTEGER CHECK (all_required_ok IN (0, 1)),
+  started_at           TEXT NOT NULL,
+  ended_at             TEXT,
+  delivery_id          INTEGER REFERENCES deliveries(id),
+  interrupted_at       TEXT,
+  end_confirmed_at     TEXT,
+  end_confirmed_by_uid INTEGER CHECK (end_confirmed_by_uid IS NULL OR end_confirmed_by_uid >= 0),
+  CHECK (
+    (end_confirmed_at IS NULL AND end_confirmed_by_uid IS NULL) OR
+    (end_confirmed_at IS NOT NULL AND end_confirmed_by_uid IS NOT NULL)
+  )
 ) STRICT;`,
 
   `CREATE TABLE check_items (
@@ -400,6 +479,9 @@ export const LEDGER_DDL: readonly string[] = [
   `CREATE INDEX operation_log_at ON operation_log(at);`,
 
   ...WAKE_REQUESTS_DDL,
+  ...LAUNCH_RESERVATIONS_DDL,
+  ...LAUNCH_END_UNCONFIRMED_DDL,
+  ...HUB_RUNS_DDL,
 ];
 
 // 版1の台帳を版2へ移す文（Issue 16。列の追加と DT-23 の作成。ledger.ts が1トランザクションで流す）
@@ -407,6 +489,17 @@ export const MIGRATION_V1_TO_V2_DDL: readonly string[] = [
   `ALTER TABLE launches ADD COLUMN purpose TEXT NOT NULL DEFAULT 'work' CHECK (purpose IN ('work','answer'));`,
   `ALTER TABLE posts ADD COLUMN reply_to_post_id INTEGER;`,
   ...WAKE_REQUESTS_DDL,
+];
+
+// 版2の台帳を版3へ移す文（Issue 50。2.1）
+export const MIGRATION_V2_TO_V3_DDL: readonly string[] = [
+  ...LAUNCH_RESERVATIONS_DDL,
+  ...LAUNCH_END_UNCONFIRMED_DDL,
+  ...HUB_RUNS_DDL,
+  `ALTER TABLE check_runs ADD COLUMN delivery_id INTEGER REFERENCES deliveries(id);`,
+  `ALTER TABLE check_runs ADD COLUMN interrupted_at TEXT;`,
+  `ALTER TABLE check_runs ADD COLUMN end_confirmed_at TEXT;`,
+  `ALTER TABLE check_runs ADD COLUMN end_confirmed_by_uid INTEGER CHECK (end_confirmed_by_uid IS NULL OR end_confirmed_by_uid >= 0) CHECK ((end_confirmed_at IS NULL AND end_confirmed_by_uid IS NULL) OR (end_confirmed_at IS NOT NULL AND end_confirmed_by_uid IS NOT NULL));`,
 ];
 
 // 各表の行の型（zod スキーマから導く）
@@ -670,6 +763,10 @@ export const CheckRunRow = z
     all_required_ok: SqliteBool.nullable(),
     started_at: IsoTime,
     ended_at: IsoTime.nullable(),
+    delivery_id: z.number().int().nullable(),
+    interrupted_at: IsoTime.nullable(),
+    end_confirmed_at: IsoTime.nullable(),
+    end_confirmed_by_uid: z.number().int().nonnegative().nullable(),
   })
   .strict();
 export type CheckRunRow = z.infer<typeof CheckRunRow>;
@@ -734,3 +831,46 @@ export const WakeRequestRow = z
   })
   .strict();
 export type WakeRequestRow = z.infer<typeof WakeRequestRow>;
+
+export const LaunchReservationRow = z
+  .object({
+    id: z.number().int(),
+    ticket_id: z.number().int(),
+    slot_id: z.number().int(),
+    phase: Phase,
+    roster_version: z.number().int().positive(),
+    expected_max_gen: z.number().int().nonnegative(),
+    trigger_seq: z.number().int().positive(),
+    created_at: IsoTime,
+    status: z.enum(LAUNCH_RESERVATION_STATUSES),
+    closed_at: IsoTime.nullable(),
+    close_reason: z.string().nullable(),
+    launch_id: z.number().int().nullable(),
+  })
+  .strict();
+export type LaunchReservationRow = z.infer<typeof LaunchReservationRow>;
+
+export const LaunchEndUnconfirmedRow = z
+  .object({
+    launch_id: z.number().int(),
+    detected_at: IsoTime,
+    reason: z.enum(LAUNCH_END_UNCONFIRMED_REASONS),
+    remaining_count: z.number().int().positive().nullable(),
+    confirmed_at: IsoTime.nullable(),
+    confirmed_by_uid: z.number().int().nonnegative().nullable(),
+  })
+  .strict();
+export type LaunchEndUnconfirmedRow = z.infer<typeof LaunchEndUnconfirmedRow>;
+
+export const HubRunRow = z
+  .object({
+    id: z.string(),
+    pid: z.number().int().positive(),
+    process_started_at: z.string(),
+    started_at: IsoTime,
+    drain_requested_at: IsoTime.nullable(),
+    clean_exit_at: IsoTime.nullable(),
+    interrupted_at: IsoTime.nullable(),
+  })
+  .strict();
+export type HubRunRow = z.infer<typeof HubRunRow>;

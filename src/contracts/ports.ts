@@ -43,11 +43,22 @@ import type {
 // 起動係の操作結果（6.5）
 export type LauncherResult<R> = { ok: true; result: R } | { ok: false; error: LauncherError };
 
+// launch-cli の失敗時にハブへ返す終了確認結果（Issue 50 の 2.3）
+export type LaunchStopOutcome =
+  | { status: 'stopped' }
+  | { status: 'remaining'; remaining_count: number }
+  | { status: 'unknown'; reason: string }
+  | { status: 'not_started' };
+
+export type LaunchCliPortResult =
+  | { ok: true; result: { exit: ExitFrame } }
+  | { ok: false; error: LauncherError; stop_outcome: LaunchStopOutcome };
+
 // ハブ側の起動係呼び出し口（Issue 3 が src/hubgit/ に実装する）
 export interface LauncherPort {
   createClone(req: CreateCloneRequest): Promise<LauncherResult<CreateCloneResult>>;
   writeFile(req: WriteFileRequestInput): Promise<LauncherResult<WriteFileResult>>;
-  launchCli(req: LaunchCliRequest, onFrame: (f: LaunchFrame) => void): Promise<LauncherResult<{ exit: ExitFrame }>>;
+  launchCli(req: LaunchCliRequest, onFrame: (f: LaunchFrame) => void): Promise<LaunchCliPortResult>;
   cloneStatus(req: CloneStatusRequest): Promise<LauncherResult<CloneStatusResult>>;
   makeDeliveryCommit(req: MakeDeliveryCommitRequest): Promise<LauncherResult<MakeDeliveryCommitResult>>;
   runChecks(req: RunChecksRequest): Promise<LauncherResult<RunChecksResult>>;

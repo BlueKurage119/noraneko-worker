@@ -89,6 +89,17 @@ export const PauseView = z
   .strict();
 export type PauseView = z.infer<typeof PauseView>;
 
+// 監督宛て通知の見え方（Issue 50 の 2.8）
+export const SupervisorNoticeView = z
+  .object({
+    post_id: z.number().int(),
+    thread_seq: z.number().int(),
+    at: z.string(),
+    external_index: z.number().int(),
+  })
+  .strict();
+export type SupervisorNoticeView = z.infer<typeof SupervisorNoticeView>;
+
 export const TicketDetailOutput = z
   .object({
     ticket: TicketSummaryView,
@@ -100,8 +111,9 @@ export const TicketDetailOutput = z
     approved_design_commit: Commit.nullable(),
     accepted_commit: Commit.nullable(),
     pause: PauseView.nullable(),
-    // 再起動の前のチケットで、再開の判子で凍結から外れていない（Issue 28 の 2.7）
+    // 互換用の凍結項目（Issue 50 で凍結を撤去したため常に false）
     frozen: z.boolean(),
+    supervisor_notices: z.array(SupervisorNoticeView).optional(),
   })
   .strict();
 export type TicketDetailOutput = z.infer<typeof TicketDetailOutput>;
