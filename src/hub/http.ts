@@ -257,6 +257,14 @@ export async function startMcpHttpServer(params: {
     url: `http://127.0.0.1:${actualPort}/mcp`,
     stopNewRequests() {
       acceptingNew = false;
+      // 常時の SSE 接続（GET）は、閉じるまで処理が戻らない。新規受付を止めた時点で閉じ、閉鎖を止めない
+      for (const entry of sessions.values()) {
+        try {
+          entry.transport.closeStandaloneSSEStream();
+        } catch {
+          // 既に閉じている
+        }
+      }
     },
     async waitForInFlight(timeoutMs?: number) {
       // 時間切れを省いた呼出しは、台帳を使う処理の完了まで待つ（計画停止の閉鎖。Issue 50 の 2.5 の 6）

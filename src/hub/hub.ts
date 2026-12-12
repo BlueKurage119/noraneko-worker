@@ -136,6 +136,7 @@ export function createHub(options: CreateHubOptions): HubInstance {
   let httpServer: McpHttpServer | null = null;
   let mergeTimer: ReturnType<typeof setInterval> | null = null;
   let eventsTimer: ReturnType<typeof setInterval> | null = null;
+  const toolCalls = new Set<Promise<unknown>>();
 
   try {
     // 1. 連鎖検証（空台帳は成功、不整合時は起動停止）
@@ -587,6 +588,14 @@ export function createHub(options: CreateHubOptions): HubInstance {
       isAcceptingRead,
       shouldSuspendDeadline,
       onChainCorruption,
+      trackToolCall: (p) => {
+        toolCalls.add(p);
+        const done = () => {
+          toolCalls.delete(p);
+        };
+        p.then(done, done);
+        return p;
+      },
     };
 
     const stamps = new HubStampService({
@@ -881,8 +890,11 @@ export function createHub(options: CreateHubOptions): HubInstance {
         await jobs.waitForActiveDrainTasks();
         await httpServer?.waitForInFlight();
         await hooks?.beforeServerClose?.();
-        // 待っている間に増えた台帳を使う処理がないことを、閉じる直前に確かめる
-        await jobs.waitForActiveDrainTasks();
+        // 待っている間に増えた台帳を使う処理（ジョブと MCP のツール処理）がないことを、閉じる直前に確かめる
+        do {
+          while (toolCalls.size > 0) await Promise.allSettled([...toolCalls]);
+          await jobs.waitForActiveDrainTasks();
+        } while (toolCalls.size > 0);
 
         // clean_exit_at を確定し、台帳・HTTP/MCP・PID ファイルを閉じる（旧 shutdown は呼ばない）
         closed = true;

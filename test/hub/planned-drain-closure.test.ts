@@ -4,9 +4,13 @@ import { createServer as createNetServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { WorkNo } from '../../src/contracts/common.ts';
 import { createHub, type HubInstance, hashToken, openLedgerReadOnly, serveUntilDrained } from '../../src/hub/index.ts';
 import {
+  COMMIT_DESIGN_1,
+  COMMIT_DESIGN_1_DELIV,
   callMcpTool,
   connectInMemoryMcp,
   createTestWorkerRuntime,
@@ -410,4 +414,130 @@ describe('Issue 50 C-07・C-08：稼働中の実シグナルと、期限後の�
       }
     });
   }
+});
+
+describe('Issue 50 A-P1-2：MCP の常時接続と、切断後のツール処理', () => {
+  it('常時の SSE 接続を残したままの計画停止でも、clean_exit_at まで進む', async () => {
+    const tmpDir = makeTempHubDir('nrk-sse-');
+    const git = new FakeHubGitPort();
+    const launcher = new FakeLauncherPort(git);
+    const hub = makeHub(tmpDir, launcher, git);
+    const port = await freePort();
+    await hub.startHttp(port);
+    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${ORCH_TOK}` } },
+    });
+    const client = new Client({ name: 'sse-test', version: '0.1.0' });
+    try {
+      await client.connect(transport);
+      // 常時の GET が張られるのを待つ
+      await sleep(300);
+      hub.requestDrain();
+      let closed = false;
+      const closing = hub.closeForDrain().then(() => {
+        closed = true;
+      });
+      await Promise.race([closing, sleep(5000)]);
+      assert.equal(closed, true, '接続を残したままでも閉じる');
+      const ro = openLedgerReadOnly(path.join(tmpDir, 'ledger.db'));
+      try {
+        const run = ro.prepare('SELECT clean_exit_at FROM hub_runs ORDER BY rowid DESC LIMIT 1').get() as {
+          clean_exit_at: string | null;
+        };
+        assert.ok(run.clean_exit_at !== null);
+      } finally {
+        ro.close();
+      }
+    } finally {
+      await client.close().catch(() => undefined);
+      await hub.close().catch(() => undefined);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('クライアントが切断しても、進行中のツール処理（Git 待ちの read_deliverable）が終わるまで閉じず、終わった後に台帳へ記録される', async () => {
+    const tmpDir = makeTempHubDir('nrk-tool-');
+    let release: () => void = () => undefined;
+    let entered = false;
+    class GatedGit extends FakeHubGitPort {
+      gate = false;
+      override async readFileAt(req: { repo_path: string; commit: typeof COMMIT_DESIGN_1; path: string }) {
+        if (this.gate) {
+          entered = true;
+          await new Promise<void>((r) => {
+            release = r;
+          });
+        }
+        return await super.readFileAt(req);
+      }
+    }
+    const git = new GatedGit();
+    const launcher = new FakeLauncherPort(git);
+    const hub = makeHub(tmpDir, launcher, git);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await postAndPropose(hub, 'closure_tool');
+      await waitUntil(() => launcher.launched.length === 1);
+      const rec = launcher.launched[0];
+      assert.ok(rec !== undefined);
+      const worker = await connectInMemoryMcp(hub, rec.token, ORCH_TOK);
+      await callMcpTool(worker.client, 'claim_contract', { idempotency_key: 'tool_claim_0001' });
+      launcher.setCloneHead(rec.clonePath, COMMIT_DESIGN_1);
+      launcher.nextDeliveryMap.set(COMMIT_DESIGN_1, COMMIT_DESIGN_1_DELIV);
+      git.files.set(`${COMMIT_DESIGN_1_DELIV}:docs/design.md`, '# 設計書\n');
+      const deliv = await callMcpTool(worker.client, 'submit_deliverable', {
+        idempotency_key: 'tool_deliv_0001',
+        target_commit: COMMIT_DESIGN_1,
+        report: { summary: 'D', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        design: { doc_path: 'docs/design.md' },
+      });
+      assert.equal(deliv.outcome, 'accepted', JSON.stringify(deliv));
+      await worker.close();
+      rec.resolveExit?.({ type: 'exit', code: 0, signal: null });
+      await hub.jobs.drainJobs();
+
+      const orch = await connectInMemoryMcp(hub, ORCH_TOK, ORCH_TOK);
+      const workNo = (hub.db.prepare('SELECT work_no FROM tickets').get() as { work_no: string }).work_no;
+      git.gate = true;
+      const pending = callMcpTool(orch.client, 'read_deliverable', {
+        work_no: workNo,
+        commit: COMMIT_DESIGN_1_DELIV,
+        path: 'docs/design.md',
+      }).catch(() => undefined);
+      await waitUntil(() => entered);
+      // クライアントが切断する。ツール処理は続いている
+      await orch.close();
+      hub.requestDrain();
+      let closed = false;
+      const closing = hub.closeForDrain().then(() => {
+        closed = true;
+      });
+      await sleep(400);
+      assert.equal(closed, false, '進行中のツール処理を待つ');
+
+      release();
+      await Promise.race([closing, sleep(5000)]);
+      assert.equal(closed, true);
+      await pending;
+      const ro = openLedgerReadOnly(path.join(tmpDir, 'ledger.db'));
+      try {
+        const n = (
+          ro.prepare("SELECT COUNT(*) AS n FROM operation_log WHERE operation = 'read_deliverable'").get() as {
+            n: number;
+          }
+        ).n;
+        assert.ok(n >= 1, 'ツール処理の記録が、閉じる前に台帳へ残る');
+      } finally {
+        ro.close();
+      }
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      release();
+      await hub.close().catch(() => undefined);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

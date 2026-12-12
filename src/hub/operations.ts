@@ -104,6 +104,8 @@ export interface OperationContext {
   isAcceptingRead?: () => boolean;
   shouldSuspendDeadline?: ShouldSuspendDeadlineFn;
   onChainCorruption: (err: ChainCorruptionError) => void;
+  // MCP のツール処理本体を、応答のストリームと別に最後まで追跡する（計画停止の閉鎖が完了を待つ）
+  trackToolCall?: <T>(p: Promise<T>) => Promise<T>;
 }
 
 // 回答のためだけの起動の識別子か（2.5.4。使える道具は get_board と種類 answer の post_message だけ）
