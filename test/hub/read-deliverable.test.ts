@@ -26,6 +26,7 @@ import {
   COMMIT_BUILD_2_DELIV,
   COMMIT_DESIGN_1,
   COMMIT_DESIGN_1_DELIV,
+  COMMIT_DESIGN_2,
   COMMIT_DESIGN_2_DELIV,
   callMcpTool,
   connectInMemoryMcp,
@@ -339,7 +340,7 @@ describe('Issue 18 AC-A2：受理された版を読む', () => {
       const paths = [`${'あ'.repeat(400)}/${'b'.repeat(700)}.md`, '日本語 の/設計 書.md', '改\n行/x y.md'];
       for (const p of paths) {
         assert.ok(p.length > 0);
-        r.git.files.set(`${COMMIT_DESIGN_1_DELIV}:${p}`, `本文:${p.length}\n`);
+        r.git.files.set(`${COMMIT_DESIGN_1_DELIV}:${p}`, `本文:${p.length}:${p.length * 7}\n`);
       }
       assert.ok((paths[0] ?? '').length > 1024);
       for (const p of paths) {
@@ -352,10 +353,109 @@ describe('Issue 18 AC-A2：受理された版を読む', () => {
         assert.equal(env.outcome, 'unchanged', JSON.stringify(env).slice(0, 300));
         if (env.outcome !== 'unchanged') return;
         assert.equal(env.external[0]?.source, `deliverable:${env.hub.delivery_id}:${COMMIT_DESIGN_1_DELIV}:${p}`);
+        assert.equal(
+          env.external[0]?.untrusted_text,
+          `本文:${p.length}:${p.length * 7}\n`,
+          '仕込んだ本文と一字一句等しい',
+        );
         const rows = opRows(r);
         assert.equal(rows.length, before + 1);
         assert.equal(rows.at(-1)?.detailObj?.path, p);
       }
+    } finally {
+      await r.stop();
+    }
+  });
+});
+
+describe('Issue 18 AC-A2 (d)・AC-A3 ①②：実際の差し戻しの後', () => {
+  it('AC-A2 (d)：設計承認の差し戻しと、新しい設計の納品を経た後も、前の設計の納品の版を読める。AC-A3 ①：current_target は最新の設計の納品コミット', async () => {
+    const r = await startRig();
+    try {
+      await deliverDesign(r);
+      const ar = await callMcpTool<{ request_id: number }>(r.orch.client, 'submit_approval_request', {
+        idempotency_key: r.key('ar'),
+        work_no: r.workNo,
+        design_commit: COMMIT_DESIGN_1_DELIV,
+        design_doc_path: DOC_PATH,
+        key_points: 'K1',
+        open_questions: [],
+        deferred_points: 'N1',
+      });
+      assert.equal(ar.outcome, 'accepted');
+      if (ar.outcome !== 'accepted') return;
+      const ret = await r.hub.stamps.submitDesignApproval(
+        {
+          decision: 'return',
+          idempotency_key: r.key('ret'),
+          work_no: r.workNo,
+          shown_target: {
+            design_commit: COMMIT_DESIGN_1_DELIV,
+            roster_version: 1,
+            approval_request_id: ar.hub.request_id,
+          },
+          reason: '設計を見直してください',
+        },
+        { session_ref: 's1' },
+      );
+      assert.equal(ret.outcome, 'accepted');
+      await r.hub.jobs.drainJobs();
+
+      // 2回目の設計（新しい起動）を納品する
+      const rec2 = r.launcher.launched[1];
+      assert.ok(rec2 !== undefined);
+      const conn = await connectInMemoryMcp(r.hub, rec2.token, r.orchToken);
+      try {
+        await callMcpTool(conn.client, 'claim_contract', { idempotency_key: r.key('claim') });
+        r.launcher.setCloneHead(rec2.clonePath, COMMIT_DESIGN_2);
+        r.launcher.nextDeliveryMap.set(COMMIT_DESIGN_2, COMMIT_DESIGN_2_DELIV);
+        r.git.files.set(`${COMMIT_DESIGN_2_DELIV}:${DOC_PATH}`, '# 設計書 第2版\n');
+        const res = await callMcpTool(conn.client, 'submit_deliverable', {
+          idempotency_key: r.key('deliv'),
+          target_commit: COMMIT_DESIGN_2,
+          report: { summary: 'D2', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+          design: { doc_path: DOC_PATH },
+        });
+        assert.equal(res.outcome, 'accepted');
+      } finally {
+        await conn.close();
+      }
+      await r.hub.jobs.drainJobs();
+
+      const rows = r.hub.db
+        .prepare(
+          "SELECT id, delivery_commit FROM deliveries WHERE kind = 'deliverable' AND phase = 'design' ORDER BY id",
+        )
+        .all() as Array<{ id: number; delivery_commit: string }>;
+      assert.deepEqual(
+        rows.map((x) => x.delivery_commit),
+        [COMMIT_DESIGN_1_DELIV, COMMIT_DESIGN_2_DELIV],
+      );
+      // 前の設計の納品の版も、新しい版も読める
+      const old = await callMcpTool<ReadDeliverableHubOutput>(
+        r.orch.client,
+        'read_deliverable',
+        readArgs(r, COMMIT_DESIGN_1_DELIV, DOC_PATH),
+      );
+      assert.equal(old.outcome, 'unchanged');
+      assert.equal(old.external[0]?.untrusted_text, DOC_TEXT);
+      if (old.outcome === 'unchanged') assert.equal(old.hub.delivery_id, rows[0]?.id);
+      const fresh = await callMcpTool<ReadDeliverableHubOutput>(
+        r.orch.client,
+        'read_deliverable',
+        readArgs(r, COMMIT_DESIGN_2_DELIV, DOC_PATH),
+      );
+      assert.equal(fresh.outcome, 'unchanged');
+      assert.equal(fresh.external[0]?.untrusted_text, '# 設計書 第2版\n');
+
+      // 設計の納品が複数あるとき、current_target は最新の設計の納品コミット
+      const bad = await callMcpTool(r.orch.client, 'read_deliverable', readArgs(r, COMMIT_BASE, DOC_PATH));
+      assertRejected(bad, 'target_mismatch', 'commit_not_accepted_delivery');
+      assert.deepEqual(bad.outcome === 'rejected' ? bad.rejection.current_target : null, {
+        kind: 'commit',
+        field: 'latest_design_delivery',
+        value: COMMIT_DESIGN_2_DELIV,
+      });
     } finally {
       await r.stop();
     }
@@ -403,6 +503,11 @@ describe('Issue 18 AC-A3：返さない版・相手', () => {
       r.git.files.set(`${COMMIT_DESIGN_2_DELIV}:${DOC_PATH}`, '# 別のチケット\n');
       const other = await callMcpTool(r.orch.client, 'read_deliverable', readArgs(r, COMMIT_DESIGN_2_DELIV, DOC_PATH));
       assertRejected(other, 'target_mismatch', 'commit_not_accepted_delivery');
+      assert.deepEqual(other.outcome === 'rejected' ? other.rejection.current_target : null, {
+        kind: 'commit',
+        field: 'latest_design_delivery',
+        value: COMMIT_DESIGN_1_DELIV,
+      });
       // 逆向き：2件目のチケットから、1件目の版は読めない
       const rev = await callMcpTool(r.orch.client, 'read_deliverable', {
         work_no: post2.hub.work_no,
@@ -423,6 +528,11 @@ describe('Issue 18 AC-A3：返さない版・相手', () => {
       r.git.files.set(`${COMMIT_BUILD_2_DELIV}:${DOC_PATH}`, '# 判定の版\n');
       const env = await callMcpTool(r.orch.client, 'read_deliverable', readArgs(r, COMMIT_BUILD_2_DELIV, DOC_PATH));
       assertRejected(env, 'target_mismatch', 'commit_not_accepted_delivery');
+      assert.deepEqual(env.outcome === 'rejected' ? env.rejection.current_target : null, {
+        kind: 'commit',
+        field: 'latest_design_delivery',
+        value: COMMIT_DESIGN_1_DELIV,
+      });
     } finally {
       await r.stop();
     }
@@ -504,10 +614,7 @@ describe('Issue 18 AC-A3：返さない版・相手', () => {
         const list = await aconn.client.request({ method: 'tools/list', params: {} }, ListToolsResultSchema);
         assert.ok(!list.tools.some((t) => t.name === 'read_deliverable'));
         const env = await callMcpTool(aconn.client, 'read_deliverable', readArgs(r, COMMIT_DESIGN_1_DELIV, DOC_PATH));
-        assert.equal(env.outcome, 'rejected');
-        assert.deepEqual(env.external, []);
-        // 作業の起動と回答の起動の役割・目的に依らず、本文は返らない
-        assert.ok(env.outcome === 'rejected' && env.rejection.category === 'forbidden');
+        assertRejected(env, 'forbidden', 'role_forbidden');
       } finally {
         await aconn.close();
       }
