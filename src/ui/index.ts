@@ -26,6 +26,7 @@ export interface StampUiOptions {
   port: number;
   passphrase: string;
   stampService: StampService;
+  isReady?: () => boolean;
   now?: () => number;
   randomBytes?: (size: number) => Uint8Array;
 }
@@ -34,6 +35,8 @@ export interface StampUiHandle {
   readonly host: string;
   readonly port: number;
   readonly origin: string;
+  stopNewRequests(): void;
+  waitForInFlight(timeoutMs?: number): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -344,8 +347,14 @@ export async function startStampUi(options: StampUiOptions): Promise<StampUiHand
 
   let actualPort = options.port;
   let actualHost = '127.0.0.1';
+  let acceptingNew = true;
+  const inFlight = new Set<Promise<void>>();
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (!acceptingNew || (options.isReady !== undefined && !options.isReady())) {
+      sendRejected(res, 503, 'not_accepting', 'hub_not_accepting', 'ハブは現在要求を受け付けていません');
+      return;
+    }
     // 1. Host 判定
     const hostValues = getRawHeaderValues(req.rawHeaders, 'host');
     if (hostValues.length !== 1) {
@@ -662,13 +671,18 @@ export async function startStampUi(options: StampUiOptions): Promise<StampUiHand
   };
 
   const server = createServer((req, res) => {
-    void handleRequest(req, res).catch(() => {
-      if (!res.headersSent) {
-        sendRejected(res, 503, 'transient', 'internal_error', '一時的な障害が発生しました');
-      } else if (!res.writableEnded) {
-        res.end();
-      }
-    });
+    const p = handleRequest(req, res)
+      .catch(() => {
+        if (!res.headersSent) {
+          sendRejected(res, 503, 'transient', 'internal_error', '一時的な障害が発生しました');
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      })
+      .finally(() => {
+        inFlight.delete(p);
+      });
+    inFlight.add(p);
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -698,7 +712,21 @@ export async function startStampUi(options: StampUiOptions): Promise<StampUiHand
     host: actualHost,
     port: actualPort,
     origin: `http://${actualHost}:${actualPort}`,
+    stopNewRequests() {
+      acceptingNew = false;
+    },
+    async waitForInFlight(timeoutMs = 5000) {
+      if (inFlight.size === 0) return;
+      await Promise.race([
+        Promise.allSettled([...inFlight]),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, timeoutMs);
+          t.unref();
+        }),
+      ]);
+    },
     close(): Promise<void> {
+      acceptingNew = false;
       if (closePromise === null) {
         closePromise = new Promise<void>((resolve, reject) => {
           server.close((err) => {

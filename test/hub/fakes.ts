@@ -607,7 +607,7 @@ export async function connectInMemoryMcp(
 ): Promise<{ client: Client; close: () => Promise<void> }> {
   const orchHash = hashToken(orchestratorToken);
   const server = hub.createMcpServer(() => {
-    const caller = authenticateBearerToken(hub.db, token, orchHash, hub.ctx.now());
+    const caller = authenticateBearerToken(hub.db, token, orchHash, hub.ctx.now(), hub.ctx.shouldSuspendDeadline);
     if (caller === null) {
       throw new Error('テスト用認証に失敗しました');
     }

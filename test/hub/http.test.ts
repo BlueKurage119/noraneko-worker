@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import os from 'node:os';
@@ -46,7 +46,7 @@ async function allocateFreePort(): Promise<number> {
 
 describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
   it('A-08: 実 HTTP の通し試験（401・403・SDK初期化と参照・別識別子セッション再利用403・0600・終了）', async () => {
-    const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'noraneko-http-a08-'));
+    const tmpHome = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'noraneko-http-a08-')));
     const mcpPort = await allocateFreePort();
     const uiPort = await allocateFreePort();
 
@@ -70,13 +70,13 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       workerRuntime: createTestWorkerRuntime(tmpHome),
       startPeriodicMergeCheck: false,
       startUi: async () => {
-        // 起動順：MCP待受け開始後に画面が起動すること
+        // 起動順：MCP待受け開始後に画面が起動すること（起動準備中は台帳を読まず 503 を返す。2.2 の 7）
         const probe = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: '{}',
         });
-        mcpStartedBeforeUi = probe.status === 401;
+        mcpStartedBeforeUi = probe.status === 503;
         return async () => {
           uiStopCalled = true;
           acceptingWhenUiStopped = handle.hub.isAccepting();
@@ -227,7 +227,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
   });
 
   it('A-08: 既存秘密ファイル再利用・権限不一致停止・連鎖不整合停止・再起動時の凍結とin_progress確定', async () => {
-    const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'noraneko-restart-a08-'));
+    const tmpHome = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'noraneko-restart-a08-')));
     try {
       // 1. 既存ファイルの再利用
       const secretFile = path.join(tmpHome, 'orchestrator-token');
@@ -442,7 +442,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
   });
 
   it('A-08: createHub 後の台帳付随ファイル再検査で例外が出た場合もハブと台帳を閉じて再送出する', async () => {
-    const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'noraneko-recheck-a08-'));
+    const tmpHome = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'noraneko-recheck-a08-')));
     try {
       chmodSync(tmpHome, 0o700);
       const configPath = path.join(tmpHome, 'hub-config.json');

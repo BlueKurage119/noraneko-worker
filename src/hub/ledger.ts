@@ -180,6 +180,39 @@ export function openLedger(
   }
 }
 
+// 既存の版3台帳だけを書込み用に開く（confirm-ended コマンド用。初期化や移行は行わない。2.6）
+export function openExistingLedgerV3(dbPath: string): DatabaseSync {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA foreign_keys = ON;');
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA journal_mode = WAL;');
+    const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+    const currentVersion = versionRow?.user_version ?? 0;
+    if (currentVersion !== USER_VERSION) {
+      throw new Error(
+        `台帳の版が版${USER_VERSION}ではありません（実際=${currentVersion}）。先にハブを起動して初期化・移行してください`,
+      );
+    }
+    return db;
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+}
+
+// 既存の台帳を読取り専用で開く（status・stop コマンド用。2.6）
+export function openLedgerReadOnly(dbPath: string): DatabaseSync {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 5000;');
+    return db;
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+}
+
 // 書込みトランザクション（BEGIN IMMEDIATE）を安全に実行する
 export function withImmediateTransaction<T>(db: DatabaseSync, fn: () => T): T {
   db.exec('BEGIN IMMEDIATE;');

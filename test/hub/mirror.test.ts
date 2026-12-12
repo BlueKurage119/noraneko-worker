@@ -64,7 +64,7 @@ async function waitFor(cond: () => boolean, timeoutMs = 5000): Promise<void> {
 
 describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）', () => {
   it('自動09: 起動時の照合で done・台帳外・形違い・他プロジェクトの参照を消し、自プロジェクトの進行中を残す', async () => {
-    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'nrk-auto09-hub-'));
+    const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'nrk-auto09-hub-')));
     try {
       const hubHome = path.join(tmpRoot, 'hub');
       mkdirSync(hubHome, { mode: 0o700 });
@@ -597,7 +597,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
   });
 
   it('自動13: ハブの起動を止める（設定不正・worker_runtime 欠落・verifyAccess 不合格・prepareMirror 失敗・照合失敗）', async () => {
-    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'nrk-auto13-hub-'));
+    const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'nrk-auto13-hub-')));
     try {
       // 1. validateHubConfig の mirror_path 検証
       const baseCfg = makeTestConfig();
@@ -908,7 +908,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
   });
 
   it('自動20: 起動を止める途中で startHttp・startUi が一度も呼ばれない（4つの場合）', async () => {
-    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'nrk-auto20-hub-'));
+    const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'nrk-auto20-hub-')));
     try {
       const runFailBoot = async (
         setup: (git: FakeHubGitPort, launcher: FakeLauncherPort) => void,
@@ -998,7 +998,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
   });
 
   it('自動21: worker_runtime を省けるのは git と workerRuntime の両方を差し込む起動だけ', async () => {
-    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'nrk-auto21-hub-'));
+    const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'nrk-auto21-hub-')));
     try {
       const prepareHome = async () => {
         const home = path.join(tmpRoot, `hub-${Math.random().toString(16).slice(2, 8)}`);

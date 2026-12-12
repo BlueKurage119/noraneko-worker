@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, createServer, type Socket } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -58,7 +58,7 @@ async function hangingSocket(port: number): Promise<Socket> {
 
 describe('止めるときに、つながったままの接続を切ってから終わる', () => {
   it('ハブの終了（startMain の close）：wait_for_event の長い待ち、つながったままの SSE、要求の途中で止まった接続が、MCP と画面の両方にあっても、時間内に終わり、台帳が閉じる', async () => {
-    const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'nrk-sdconn-'));
+    const tmpHome = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'nrk-sdconn-')));
     const mcpPort = await allocateFreePort();
     const uiPort = await allocateFreePort();
     const git = new FakeHubGitPort();

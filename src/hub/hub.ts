@@ -1,22 +1,54 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { type HubConfig, HubConfig as HubConfigSchema, type IsoTime, type Sha256Hex } from '../contracts/common.ts';
-import { type PauseReason, type Phase, phaseLabel, stateLabel } from '../contracts/domain.ts';
-import { CheckRunRow, LaunchRow, TicketRow } from '../contracts/ledger-schema.ts';
+import type { HubConfig, IsoTime, Sha256Hex, WorkNo } from '../contracts/common.ts';
+import { type CliKind, type PauseReason, type Phase, phaseLabel, stateLabel } from '../contracts/domain.ts';
+import {
+  AssigneeRow,
+  CheckRunRow,
+  HubRunRow,
+  LaunchRow,
+  RosterRow,
+  RosterSlotRow,
+  TicketRow,
+} from '../contracts/ledger-schema.ts';
 import type { HubGitPort, LauncherPort, StampService } from '../contracts/ports.ts';
-import type { AuthenticatedCaller, RandomBytesFn } from './auth.ts';
-import { type ChainCorruptionError, verifyApprovalChain } from './chain.ts';
+import {
+  type AuthenticatedCaller,
+  evaluateLaunchValidity,
+  type RandomBytesFn,
+  type ShouldSuspendDeadlineFn,
+} from './auth.ts';
+import { ChainCorruptionError, verifyApprovalChain } from './chain.ts';
+import {
+  type DrainCheckRunItem,
+  type DrainLaunchItem,
+  type DrainSnapshot,
+  type DrainUnconfirmedCheckItem,
+  type DrainUnconfirmedLaunchItem,
+  formatDrainSummary,
+  formatLiveDrainLogLine,
+  inspectOsProcess,
+  type KillGuideTarget,
+  type OsProcessInfo,
+  readHubPidFile,
+  removeOwnHubPidFile,
+  verifyRunningHubProcess,
+} from './control.ts';
 import { HubEvents } from './events.ts';
 import { cancelTicketPendingReservationsAndWakes, recordDeliveryFollowupFailed } from './followups.ts';
-import { type McpHttpServer, startMcpHttpServer } from './http.ts';
+import { type McpHttpServer, type ReservedMcpServer, startMcpHttpServer } from './http.ts';
 import { JobCoordinator, type WorkerRuntime } from './jobs.ts';
 import { openLedger, recordOperationLog, syncProjects, withImmediateTransaction } from './ledger.ts';
 import { createHubMcpServer } from './mcp.ts';
 import { makeRejectedEnvelope, type OperationContext } from './operations.ts';
+import { type UidLookupDeps, validateHubConfig } from './security.ts';
 import { HubStampService } from './stamps.ts';
 import { applyTransition, insertPost } from './state-machine.ts';
+
+export type HubRunState = 'starting' | 'running' | 'draining' | 'closed';
+
+export { validateHubConfig };
 
 function getOwnProcessStartedAt(pid: number): string {
   try {
@@ -29,47 +61,6 @@ function getOwnProcessStartedAt(pid: number): string {
     // テスト環境等で ps が使えない場合のフォールバック
   }
   return 'unknown';
-}
-
-const MIRROR_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-
-export function validateHubConfig(rawConfig: unknown): HubConfig {
-  const config = HubConfigSchema.parse(rawConfig);
-  if (config.mcp_port === config.ui_port) {
-    throw new Error(`mcp_port と ui_port が重複しています（${config.mcp_port}）`);
-  }
-  const projectNames = new Set<string>();
-  const mirrorPaths = new Set<string>();
-  for (const p of config.projects) {
-    if (projectNames.has(p.name)) {
-      throw new Error(`設定のプロジェクト名が重複しています: ${p.name}`);
-    }
-    projectNames.add(p.name);
-
-    if (!path.isAbsolute(p.mirror_path) || p.mirror_path.includes('\0') || p.mirror_path.endsWith('/')) {
-      throw new Error(`設定の mirror_path の形式が不正です: ${p.mirror_path}`);
-    }
-    if (path.normalize(p.mirror_path) !== p.mirror_path) {
-      throw new Error(`設定の mirror_path が正規のパスではありません: ${p.mirror_path}`);
-    }
-    const base = path.basename(p.mirror_path);
-    if (!base.endsWith('.git') || !MIRROR_NAME_PATTERN.test(base.slice(0, -4))) {
-      throw new Error(`設定の mirror_path の名前が不正です: ${p.mirror_path}`);
-    }
-    if (mirrorPaths.has(p.mirror_path)) {
-      throw new Error(`設定の mirror_path が重複しています: ${p.mirror_path}`);
-    }
-    mirrorPaths.add(p.mirror_path);
-  }
-  const modelKeys = new Set<string>();
-  for (const m of config.model_table) {
-    const key = `${m.cli}\n${m.model}`;
-    if (modelKeys.has(key)) {
-      throw new Error(`設定のモデル表の組が重複しています: (${m.cli}, ${m.model})`);
-    }
-    modelKeys.add(key);
-  }
-  return config;
 }
 
 export interface CreateHubOptions {
@@ -86,9 +77,21 @@ export interface CreateHubOptions {
   startPeriodicMergeCheck?: boolean;
   // 運転記録のプロセス開始時刻を明示指定する場合（省略時は OS から取得）
   processStartedAt?: string;
+  // 初期の運転状態（startMain からは 'starting'、既存の直接テストからは既定の 'running'）
+  initialRunState?: 'starting' | 'running';
+  // PID ファイルのパス（startMain が渡す）
+  hubPidPath?: string;
+  // テスト用差し替え
+  inspectProcess?: (pid: number) => OsProcessInfo | null;
+  uidDeps?: UidLookupDeps;
   // CLI の出力の保存で伏せる文字列（統括のトークン・合言葉）と、ハブのログへ1行書く関数
   redactStrings?: readonly string[];
   log?: (line: string) => void;
+}
+
+export interface DrainRequestResult {
+  snapshot: DrainSnapshot | null;
+  summary: string | null;
 }
 
 export interface HubInstance {
@@ -98,12 +101,17 @@ export interface HubInstance {
   readonly stamps: StampService;
   readonly ctx: OperationContext;
   readonly hubRunId: string;
+  readonly processStartedAt: string;
+  runState(): HubRunState;
+  enterRunning(): boolean;
   isAccepting(): boolean;
   stopAccepting(): void;
+  requestDrain(): DrainRequestResult;
+  closeForDrain(hooks?: { beforeServerClose?: () => Promise<void> }): Promise<void>;
   startPeriodicTasks(): void;
   stopPeriodicTasks(): void;
   createMcpServer(resolveCaller: () => AuthenticatedCaller): ReturnType<typeof createHubMcpServer>;
-  startHttp(port?: number): Promise<McpHttpServer>;
+  startHttp(port?: number, reservedServer?: ReservedMcpServer): Promise<McpHttpServer>;
   close(): Promise<void>;
 }
 
@@ -114,8 +122,17 @@ export function createHub(options: CreateHubOptions): HubInstance {
 
   const db = openLedger(options.dbPath, now);
 
-  let accepting = true;
+  let runState: HubRunState = options.initialRunState ?? 'running';
+  let forcedStopped = false;
   let closed = false;
+  let drainTargetLaunchIds = new Set<number>();
+  let drainTargetCheckRunIds = new Set<number>();
+  let deadlineSuspendedLaunchIds = new Set<number>();
+  let drainSnapshot: DrainSnapshot | null = null;
+  let lastLiveDrainKey: string | null = null;
+  let drainCompleteWaiters: Array<() => void> = [];
+  let drainClosePromise: Promise<void> | null = null;
+  let drainMonitorTimer: ReturnType<typeof setInterval> | null = null;
   let httpServer: McpHttpServer | null = null;
   let mergeTimer: ReturnType<typeof setInterval> | null = null;
   let eventsTimer: ReturnType<typeof setInterval> | null = null;
@@ -383,7 +400,7 @@ export function createHub(options: CreateHubOptions): HubInstance {
     }
 
     const onChainCorruption = (err: ChainCorruptionError) => {
-      accepting = false;
+      forcedStopped = true;
       try {
         withImmediateTransaction(db, () => {
           recordOperationLog(db, {
@@ -399,6 +416,133 @@ export function createHub(options: CreateHubOptions): HubInstance {
         });
       } catch {
         // 記録失敗時も受付停止は維持する
+      }
+    };
+
+    const isAcceptingOrchestratorOrSupervisor = () => !closed && !forcedStopped && runState === 'running';
+    const isAcceptingLaunch = (launchId: number) =>
+      !closed &&
+      !forcedStopped &&
+      (runState === 'running' || (runState === 'draining' && drainTargetLaunchIds.has(launchId)));
+    const isAcceptingRead = () => !closed && !forcedStopped && (runState === 'running' || runState === 'draining');
+    const shouldSuspendDeadline: ShouldSuspendDeadlineFn = (launchId: number) =>
+      !closed && !forcedStopped && runState === 'draining' && deadlineSuspendedLaunchIds.has(launchId);
+
+    const readLiveDrainTargets = (): {
+      launches: DrainLaunchItem[];
+      checkRuns: DrainCheckRunItem[];
+      key: string;
+    } => {
+      if (closed) {
+        return { launches: [], checkRuns: [], key: '' };
+      }
+      const launches: DrainLaunchItem[] = [];
+      for (const id of [...drainTargetLaunchIds].sort((a, b) => a - b)) {
+        const row = db
+          .prepare(
+            `SELECT l.id AS launch_id, t.work_no, l.ticket_id, l.slot_id, rs.phase, l.cli, l.started_at,
+                    l.revoked_at, l.ended_at, l.os_user, l.pgid, l.pg_started_at
+             FROM launches l
+             JOIN tickets t ON t.id = l.ticket_id
+             JOIN roster_slots rs ON rs.id = l.slot_id
+             WHERE l.id = ?`,
+          )
+          .get(id) as
+          | {
+              launch_id: number;
+              work_no: WorkNo;
+              ticket_id: number;
+              slot_id: number;
+              phase: Phase;
+              cli: CliKind;
+              started_at: IsoTime;
+              revoked_at: IsoTime | null;
+              ended_at: IsoTime | null;
+              os_user: string;
+              pgid: number | null;
+              pg_started_at: string | null;
+            }
+          | undefined;
+        const dbOpen = row !== undefined && row.ended_at === null;
+        const workPending = !jobs.isLaunchWorkFinished(id);
+        if (row !== undefined && (dbOpen || workPending)) {
+          launches.push({
+            launch_id: row.launch_id,
+            work_no: row.work_no,
+            ticket_id: row.ticket_id,
+            slot_id: row.slot_id,
+            phase: row.phase,
+            cli: row.cli,
+            started_at: row.started_at,
+            status: row.revoked_at === null ? 'active' : 'ending',
+            os_user: row.os_user,
+            pgid: row.pgid,
+            pg_started_at: row.pg_started_at,
+          });
+        }
+      }
+
+      const checkRuns: DrainCheckRunItem[] = [];
+      for (const id of [...drainTargetCheckRunIds].sort((a, b) => a - b)) {
+        const row = db
+          .prepare(
+            `SELECT cr.id AS check_run_id, t.work_no, cr.ticket_id, cr.delivery_id, cr.os_user, cr.started_at, cr.ended_at
+             FROM check_runs cr
+             JOIN tickets t ON t.id = cr.ticket_id
+             WHERE cr.id = ?`,
+          )
+          .get(id) as
+          | {
+              check_run_id: number;
+              work_no: WorkNo;
+              ticket_id: number;
+              delivery_id: number | null;
+              os_user: string;
+              started_at: IsoTime;
+              ended_at: IsoTime | null;
+            }
+          | undefined;
+        const dbOpen = row !== undefined && row.ended_at === null;
+        const workPending = !jobs.isCheckRunWorkFinished(id);
+        if (row !== undefined && row.delivery_id !== null && (dbOpen || workPending)) {
+          checkRuns.push({
+            check_run_id: row.check_run_id,
+            work_no: row.work_no,
+            ticket_id: row.ticket_id,
+            delivery_id: row.delivery_id,
+            os_user: row.os_user,
+            started_at: row.started_at,
+          });
+        }
+      }
+
+      const key = JSON.stringify({
+        l: launches.map((l) => [l.launch_id, l.status]),
+        c: checkRuns.map((c) => c.check_run_id),
+      });
+      return { launches, checkRuns, key };
+    };
+
+    const checkDrainProgress = () => {
+      if (runState !== 'draining' || closed) return;
+      let live: ReturnType<typeof readLiveDrainTargets>;
+      try {
+        live = readLiveDrainTargets();
+      } catch {
+        return;
+      }
+      if (lastLiveDrainKey !== null && live.key !== lastLiveDrainKey) {
+        lastLiveDrainKey = live.key;
+        options.log?.(formatLiveDrainLogLine(live.launches, live.checkRuns));
+      }
+      if (live.launches.length === 0 && live.checkRuns.length === 0) {
+        if (drainMonitorTimer !== null) {
+          clearInterval(drainMonitorTimer);
+          drainMonitorTimer = null;
+        }
+        const waiters = drainCompleteWaiters;
+        drainCompleteWaiters = [];
+        for (const w of waiters) w();
       }
     };
 
@@ -418,7 +562,12 @@ export function createHub(options: CreateHubOptions): HubInstance {
         return currentMcpUrl;
       },
       hubHomeDir: options.hubHomeDir,
-      isAccepting: () => accepting,
+      isAccepting: isAcceptingOrchestratorOrSupervisor,
+      canStartNewWork: isAcceptingOrchestratorOrSupervisor,
+      canRecordEndOrResult: isAcceptingRead,
+      canRunMergeCheck: isAcceptingOrchestratorOrSupervisor,
+      isDrainDeadlineSuspended: shouldSuspendDeadline,
+      onLaunchOrCheckStateChanged: checkDrainProgress,
       events,
       ...(options.redactStrings === undefined ? {} : { redactStrings: options.redactStrings }),
       ...(options.log === undefined ? {} : { log: options.log }),
@@ -432,7 +581,10 @@ export function createHub(options: CreateHubOptions): HubInstance {
       launcher: options.launcher,
       jobs,
       events,
-      isAccepting: () => accepting,
+      isAccepting: isAcceptingOrchestratorOrSupervisor,
+      isAcceptingLaunch,
+      isAcceptingRead,
+      shouldSuspendDeadline,
       onChainCorruption,
     };
 
@@ -443,12 +595,12 @@ export function createHub(options: CreateHubOptions): HubInstance {
       git: options.git,
       launcher: options.launcher,
       jobs,
-      isAccepting: () => accepting,
+      isAccepting: isAcceptingOrchestratorOrSupervisor,
       onChainCorruption,
     });
 
     const startPeriodicTasks = () => {
-      if (closed || mergeTimer !== null) return;
+      if (closed || runState !== 'running' || mergeTimer !== null) return;
       mergeTimer = setInterval(() => {
         void jobs.runMergeCheckOnce().catch(() => undefined);
       }, 5000);
@@ -475,11 +627,283 @@ export function createHub(options: CreateHubOptions): HubInstance {
         clearInterval(eventsTimer);
         eventsTimer = null;
       }
+      if (drainMonitorTimer !== null) {
+        clearInterval(drainMonitorTimer);
+        drainMonitorTimer = null;
+      }
     };
 
-    if (options.startPeriodicMergeCheck) {
+    if (runState === 'running' && options.startPeriodicMergeCheck) {
       startPeriodicTasks();
     }
+
+    const resolveKillGuideForOwnHub = (): KillGuideTarget => {
+      if (options.hubPidPath === undefined) {
+        return { verified: false, reason: 'PID ファイル（hub.pid）が未公開のため照合できません' };
+      }
+      const uid = options.uidDeps?.getuid !== undefined ? options.uidDeps.getuid() : process.getuid?.();
+      if (uid === undefined) {
+        return { verified: false, reason: '実行者の UID を取得できません' };
+      }
+      let pidData: ReturnType<typeof readHubPidFile>;
+      try {
+        pidData = readHubPidFile(options.hubPidPath, uid);
+      } catch (err) {
+        return {
+          verified: false,
+          reason: `hub.pid を照合できません（${err instanceof Error ? err.message : String(err)}）`,
+        };
+      }
+      const latestRaw = db.prepare('SELECT * FROM hub_runs ORDER BY rowid DESC LIMIT 1').get();
+      const latestRun = latestRaw === undefined ? undefined : HubRunRow.parse(latestRaw);
+      const verified = verifyRunningHubProcess({
+        pidData,
+        latestRun,
+        currentUid: uid,
+        inspectProcess: options.inspectProcess ?? inspectOsProcess,
+      });
+      if (!verified.ok) {
+        return { verified: false, reason: verified.reason };
+      }
+      if (verified.pid !== process.pid || verified.hubRunId !== hubRunId) {
+        return { verified: false, reason: 'hub.pid が自身の運転と一致しません' };
+      }
+      return { verified: true, pid: verified.pid };
+    };
+
+    const requestDrain = (): DrainRequestResult => {
+      if (closed) {
+        return { snapshot: drainSnapshot, summary: null };
+      }
+      if (runState === 'draining') {
+        const summary = drainSnapshot !== null ? formatDrainSummary(drainSnapshot, resolveKillGuideForOwnHub()) : null;
+        return { snapshot: drainSnapshot, summary };
+      }
+      if (forcedStopped) {
+        // 連鎖異常等で既に受付停止している場合は、既存の受付停止の理由を優先する（2.5 の 1）
+        runState = 'draining';
+        drainTargetLaunchIds = new Set();
+        drainTargetCheckRunIds = new Set();
+        deadlineSuspendedLaunchIds = new Set();
+        lastLiveDrainKey = JSON.stringify({ l: [], c: [] });
+        return { snapshot: null, summary: null };
+      }
+
+      try {
+        let builtSnapshot: DrainSnapshot | null = null;
+        const suspendedIds: number[] = [];
+        const targetLIds: number[] = [];
+        let targetCIds: number[] = [];
+
+        withImmediateTransaction(db, () => {
+          const chain = verifyApprovalChain(db);
+          if (!chain.ok) {
+            throw new ChainCorruptionError(chain.seq, chain.condition, '承認記録の連鎖検証に失敗しました');
+          }
+          const drainAt = now();
+          db.prepare(
+            'UPDATE hub_runs SET drain_requested_at = ? WHERE id = ? AND drain_requested_at IS NULL AND clean_exit_at IS NULL AND interrupted_at IS NULL',
+          ).run(drainAt, hubRunId);
+
+          const openLaunches = db
+            .prepare(
+              `SELECT l.*, t.work_no, rs.phase
+               FROM launches l
+               JOIN tickets t ON t.id = l.ticket_id
+               JOIN roster_slots rs ON rs.id = l.slot_id
+               WHERE l.ended_at IS NULL
+               ORDER BY l.id ASC`,
+            )
+            .all() as Array<
+            Record<string, unknown> & {
+              id: number;
+              work_no: WorkNo;
+              phase: Phase;
+            }
+          >;
+
+          const launchItems: DrainLaunchItem[] = [];
+          for (const raw of openLaunches) {
+            const { work_no, phase, ...launchCols } = raw;
+            const launch = LaunchRow.parse(launchCols);
+            launchItems.push({
+              launch_id: launch.id,
+              work_no,
+              ticket_id: launch.ticket_id,
+              slot_id: launch.slot_id,
+              phase,
+              cli: launch.cli,
+              started_at: launch.started_at,
+              status: launch.revoked_at === null ? 'active' : 'ending',
+              os_user: launch.os_user,
+              pgid: launch.pgid,
+              pg_started_at: launch.pg_started_at,
+            });
+            targetLIds.push(launch.id);
+
+            const assignee = AssigneeRow.parse(
+              db.prepare('SELECT * FROM assignees WHERE id = ?').get(launch.assignee_id),
+            );
+            const slot = RosterSlotRow.parse(db.prepare('SELECT * FROM roster_slots WHERE id = ?').get(launch.slot_id));
+            const roster = RosterRow.parse(db.prepare('SELECT * FROM rosters WHERE id = ?').get(slot.roster_id));
+            const validity = evaluateLaunchValidity(db, launch, assignee, slot, roster, drainAt);
+            if (validity.valid && Date.parse(drainAt) < Date.parse(launch.deadline_at)) {
+              suspendedIds.push(launch.id);
+            }
+          }
+
+          const openChecks = db
+            .prepare(
+              `SELECT cr.id AS check_run_id, t.work_no, cr.ticket_id, cr.delivery_id, cr.os_user, cr.started_at
+               FROM check_runs cr
+               JOIN tickets t ON t.id = cr.ticket_id
+               WHERE cr.delivery_id IS NOT NULL AND cr.ended_at IS NULL
+               ORDER BY cr.id ASC`,
+            )
+            .all() as unknown as DrainCheckRunItem[];
+          targetCIds = openChecks.map((c) => c.check_run_id);
+
+          const unconfirmedLaunches = db
+            .prepare(
+              `SELECT leu.launch_id, t.work_no, l.slot_id, rs.phase, leu.reason, leu.remaining_count,
+                      l.os_user, l.pgid, l.pg_started_at, l.started_at, c.path AS clone_path
+               FROM launch_end_unconfirmed leu
+               JOIN launches l ON l.id = leu.launch_id
+               JOIN tickets t ON t.id = l.ticket_id
+               JOIN roster_slots rs ON rs.id = l.slot_id
+               JOIN clones c ON c.id = l.clone_id
+               WHERE leu.confirmed_at IS NULL
+               ORDER BY leu.launch_id ASC`,
+            )
+            .all() as unknown as DrainUnconfirmedLaunchItem[];
+
+          const unconfirmedChecks = db
+            .prepare(
+              `SELECT cr.id AS check_run_id, t.work_no, cr.delivery_id, cr.os_user, cr.started_at, cr.interrupted_at
+               FROM check_runs cr
+               JOIN tickets t ON t.id = cr.ticket_id
+               WHERE cr.delivery_id IS NOT NULL AND cr.interrupted_at IS NOT NULL AND cr.end_confirmed_at IS NULL
+               ORDER BY cr.id ASC`,
+            )
+            .all() as unknown as DrainUnconfirmedCheckItem[];
+
+          builtSnapshot = {
+            hub_run_id: hubRunId,
+            pid: process.pid,
+            process_started_at: processStartedAt,
+            drain_requested_at: drainAt,
+            launches: launchItems,
+            check_runs: openChecks,
+            unconfirmed_launches: unconfirmedLaunches,
+            unconfirmed_check_runs: unconfirmedChecks,
+          };
+
+          recordOperationLog(db, {
+            at: drainAt,
+            callerKind: 'hub',
+            callerRef: 'hub',
+            operation: 'drain_requested',
+            target: `hub_run:${hubRunId}`,
+            result: 'accepted',
+            rejectCategory: null,
+            detail: builtSnapshot as unknown as Record<string, unknown>,
+          });
+        });
+
+        // 同じ同期区間で待機に切り替え、期限保留の集合を保持し、待機対象の期限タイマーを解除する（2.5 の 1・4）
+        runState = 'draining';
+        drainTargetLaunchIds = new Set(targetLIds);
+        drainTargetCheckRunIds = new Set(targetCIds);
+        deadlineSuspendedLaunchIds = new Set(suspendedIds);
+        drainSnapshot = builtSnapshot;
+        jobs.clearLaunchTimersForIds(suspendedIds);
+        if (mergeTimer !== null) {
+          clearInterval(mergeTimer);
+          mergeTimer = null;
+        }
+        const initialLive = readLiveDrainTargets();
+        lastLiveDrainKey = initialLive.key;
+
+        if (drainMonitorTimer === null && (initialLive.launches.length > 0 || initialLive.checkRuns.length > 0)) {
+          drainMonitorTimer = setInterval(() => {
+            checkDrainProgress();
+          }, 200);
+          drainMonitorTimer.unref();
+        }
+        if (builtSnapshot === null) {
+          return { snapshot: null, summary: null };
+        }
+        return {
+          snapshot: builtSnapshot,
+          summary: formatDrainSummary(builtSnapshot, resolveKillGuideForOwnHub()),
+        };
+      } catch (err) {
+        if (err instanceof ChainCorruptionError) {
+          onChainCorruption(err);
+        } else {
+          forcedStopped = true;
+        }
+        runState = 'draining';
+        drainTargetLaunchIds = new Set();
+        drainTargetCheckRunIds = new Set();
+        deadlineSuspendedLaunchIds = new Set();
+        lastLiveDrainKey = JSON.stringify({ l: [], c: [] });
+        return { snapshot: null, summary: null };
+      }
+    };
+
+    const closeForDrain = async (hooks?: { beforeServerClose?: () => Promise<void> }): Promise<void> => {
+      if (drainClosePromise !== null) {
+        return await drainClosePromise;
+      }
+      drainClosePromise = (async () => {
+        if (closed) return;
+        if (runState === 'starting' || runState === 'running') {
+          requestDrain();
+        }
+        const live = readLiveDrainTargets();
+        if (live.launches.length > 0 || live.checkRuns.length > 0) {
+          await new Promise<void>((resolve) => {
+            drainCompleteWaiters.push(resolve);
+            checkDrainProgress();
+          });
+        }
+
+        // 2.5 の 6：待つ担当と検査がなくなったら、新規要求を閉じ、イベント待ちを解放する
+        runState = 'closed';
+        httpServer?.stopNewRequests();
+        stopPeriodicTasks();
+        events.close();
+        jobs.clearAllLaunchTimers();
+
+        // 受け付けた要求や準備の後始末が台帳を使い終わるまで接続を保持する
+        await jobs.waitForActiveDrainTasks(5000);
+        await httpServer?.waitForInFlight(5000);
+        await hooks?.beforeServerClose?.();
+
+        // clean_exit_at を確定し、台帳・HTTP/MCP・PID ファイルを閉じる（旧 shutdown は呼ばない）
+        closed = true;
+        try {
+          withImmediateTransaction(db, () => {
+            db.prepare(
+              'UPDATE hub_runs SET clean_exit_at = ? WHERE id = ? AND clean_exit_at IS NULL AND interrupted_at IS NULL',
+            ).run(now(), hubRunId);
+          });
+        } catch {
+          // 記録できなかった場合は次の起動で異常終了として扱う（2.5 の 6）
+        }
+        if (httpServer !== null) {
+          await httpServer.close();
+          httpServer = null;
+        }
+        db.close();
+        if (options.hubPidPath !== undefined) {
+          const uid = options.uidDeps?.getuid !== undefined ? options.uidDeps.getuid() : process.getuid?.();
+          removeOwnHubPidFile(options.hubPidPath, hubRunId, process.pid, uid);
+        }
+      })();
+      return await drainClosePromise;
+    };
 
     return {
       db,
@@ -488,18 +912,35 @@ export function createHub(options: CreateHubOptions): HubInstance {
       stamps,
       ctx,
       hubRunId,
-      isAccepting: () => accepting,
-      stopAccepting: () => {
-        accepting = false;
+      processStartedAt,
+      runState: () => runState,
+      enterRunning: () => {
+        if (closed || forcedStopped || runState !== 'starting') {
+          return false;
+        }
+        runState = 'running';
+        if (options.startPeriodicMergeCheck) {
+          startPeriodicTasks();
+        }
+        jobs.notifyPeriodicScan();
+        return true;
       },
+      isAccepting: isAcceptingOrchestratorOrSupervisor,
+      stopAccepting: () => {
+        forcedStopped = true;
+      },
+      requestDrain,
+      closeForDrain,
       startPeriodicTasks,
       stopPeriodicTasks,
       createMcpServer: (resolveCaller) => createHubMcpServer(ctx, resolveCaller),
-      async startHttp(port = config.mcp_port): Promise<McpHttpServer> {
+      async startHttp(port = config.mcp_port, reservedServer?: ReservedMcpServer): Promise<McpHttpServer> {
         httpServer = await startMcpHttpServer({
           port,
           ctx,
           orchestratorTokenHash: options.orchestratorTokenHash,
+          ...(reservedServer !== undefined ? { reservedServer } : {}),
+          isReady: () => !closed && runState !== 'starting',
         });
         currentMcpUrl = httpServer.url;
         return httpServer;
@@ -507,7 +948,11 @@ export function createHub(options: CreateHubOptions): HubInstance {
       async close(): Promise<void> {
         if (closed) return;
         closed = true;
-        accepting = false;
+        runState = 'closed';
+        forcedStopped = true;
+        const waiters = drainCompleteWaiters;
+        drainCompleteWaiters = [];
+        for (const w of waiters) w();
         stopPeriodicTasks();
         events.close();
         await jobs.shutdown();
@@ -525,6 +970,10 @@ export function createHub(options: CreateHubOptions): HubInstance {
           httpServer = null;
         }
         db.close();
+        if (options.hubPidPath !== undefined) {
+          const uid = options.uidDeps?.getuid !== undefined ? options.uidDeps.getuid() : process.getuid?.();
+          removeOwnHubPidFile(options.hubPidPath, hubRunId, process.pid, uid);
+        }
       },
     };
   } catch (err) {

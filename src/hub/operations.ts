@@ -55,7 +55,12 @@ import {
 } from '../contracts/mcp-tools.ts';
 import type { HubGitPort, LauncherPort } from '../contracts/ports.ts';
 import type { RejectCategory } from '../contracts/rejection.ts';
-import { type AuthenticatedCaller, evaluateLaunchValidity, type LaunchCaller } from './auth.ts';
+import {
+  type AuthenticatedCaller,
+  evaluateLaunchValidity,
+  type LaunchCaller,
+  type ShouldSuspendDeadlineFn,
+} from './auth.ts';
 import { projectBoardThreadOrQueue, projectBoardTickets } from './board.ts';
 import { attachBriefToEnvelope, briefDetail } from './brief.ts';
 import { appendApprovalRecord, ChainCorruptionError, computeIdempotencyDigest } from './chain.ts';
@@ -95,6 +100,9 @@ export interface OperationContext {
   jobs: JobCoordinator;
   events: HubEvents;
   isAccepting: () => boolean;
+  isAcceptingLaunch?: (launchId: number) => boolean;
+  isAcceptingRead?: () => boolean;
+  shouldSuspendDeadline?: ShouldSuspendDeadlineFn;
   onChainCorruption: (err: ChainCorruptionError) => void;
 }
 
@@ -428,13 +436,20 @@ function executeIdempotentSync<T>(
   }
 }
 
-// 受付状態の判定を 1 箇所へ集約する（段階2の計画停止で運転状態ごとに分ける土台）
-function isHubAcceptingWork(ctx: OperationContext): boolean {
+// 受付状態の判定を主体別に分ける（Issue 50 の 2.5 の 3）
+function isHubAcceptingWork(ctx: OperationContext, caller: AuthenticatedCaller): boolean {
+  if (caller.kind === 'launch') {
+    return ctx.isAcceptingLaunch !== undefined ? ctx.isAcceptingLaunch(caller.launch.id) : ctx.isAccepting();
+  }
   return ctx.isAccepting();
 }
 
-function checkTicketAcceptable(ctx: OperationContext): Envelope<never> | null {
-  if (!isHubAcceptingWork(ctx)) {
+function isHubAcceptingRead(ctx: OperationContext): boolean {
+  return ctx.isAcceptingRead !== undefined ? ctx.isAcceptingRead() : ctx.isAccepting();
+}
+
+function checkTicketAcceptable(ctx: OperationContext, caller: AuthenticatedCaller): Envelope<never> | null {
+  if (!isHubAcceptingWork(ctx, caller)) {
     return makeRejectedEnvelope('not_accepting', 'hub_not_accepting', 'ハブは現在受付を停止しています');
   }
   return null;
@@ -449,7 +464,7 @@ export function handleRegister(
   const now = ctx.now();
   return withImmediateTransaction(ctx.db, () => {
     const ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
-    if (!isHubAcceptingWork(ctx)) {
+    if (!isHubAcceptingWork(ctx, caller)) {
       const env = makeRejectedEnvelope<RegisterHubOutput>(
         'not_accepting',
         'hub_not_accepting',
@@ -535,7 +550,7 @@ export async function handlePostContract(
       return idem;
     }
 
-    if (!isHubAcceptingWork(ctx)) {
+    if (!isHubAcceptingWork(ctx, caller)) {
       return recordAsyncPreReject<PostContractHubOutput>(
         ctx,
         caller,
@@ -641,7 +656,7 @@ export async function handlePostContract(
   const commitAt = ctx.now();
   try {
     return withImmediateTransaction(ctx.db, () => {
-      if (!isHubAcceptingWork(ctx)) {
+      if (!isHubAcceptingWork(ctx, caller)) {
         const rej = makeRejectedEnvelope<PostContractHubOutput>(
           'not_accepting',
           'hub_not_accepting',
@@ -784,7 +799,7 @@ export function handleProposeRoster(
         return makeRejectedEnvelope('precondition', 'ticket_not_found', `チケット ${input.work_no} が見つかりません`);
       }
       const ticket = TicketRow.parse(rawTicket);
-      const notAccepting = checkTicketAcceptable(ctx);
+      const notAccepting = checkTicketAcceptable(ctx, caller);
       if (notAccepting !== null) return notAccepting;
 
       if (ticket.state !== 'opened') {
@@ -948,7 +963,7 @@ export function handleClaimContract(
     `launch:${caller.launch.id}`,
     () => {
       const ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
-      const notAccepting = checkTicketAcceptable(ctx);
+      const notAccepting = checkTicketAcceptable(ctx, caller);
       if (notAccepting !== null) return notAccepting;
 
       const latestRoster = getLatestRosterWithSlots(ctx.db, ticket.id);
@@ -1091,7 +1106,7 @@ export async function handleSubmitDeliverable(
       );
 
     const ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
-    const notAccepting = checkTicketAcceptable(ctx);
+    const notAccepting = checkTicketAcceptable(ctx, caller);
     if (notAccepting !== null) {
       finishIdempotency(ctx.db, {
         callerKind: caller.callerKind,
@@ -1382,7 +1397,7 @@ export async function handleSubmitDeliverable(
       };
 
       const currentTicket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id));
-      const txNotAccepting = checkTicketAcceptable(ctx);
+      const txNotAccepting = checkTicketAcceptable(ctx, caller);
       if (txNotAccepting !== null) {
         finishIdempotency(ctx.db, {
           callerKind: caller.callerKind,
@@ -1424,6 +1439,7 @@ export async function handleSubmitDeliverable(
         currentSlot,
         currentRoster,
         commitAt,
+        ctx.shouldSuspendDeadline,
       );
       if (!validity.valid) {
         return finishTxReject('revoked', 'launch_revoked', '起動識別子は失効しています', {
@@ -1629,7 +1645,7 @@ export async function handleSubmitVerdict(
       );
 
     const ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
-    const notAccepting = checkTicketAcceptable(ctx);
+    const notAccepting = checkTicketAcceptable(ctx, caller);
     if (notAccepting !== null) {
       finishIdempotency(ctx.db, {
         callerKind: caller.callerKind,
@@ -1843,7 +1859,7 @@ export async function handleSubmitVerdict(
       };
 
       const currentTicket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id));
-      const txNotAccepting = checkTicketAcceptable(ctx);
+      const txNotAccepting = checkTicketAcceptable(ctx, caller);
       if (txNotAccepting !== null) {
         finishIdempotency(ctx.db, {
           callerKind: caller.callerKind,
@@ -1885,6 +1901,7 @@ export async function handleSubmitVerdict(
         currentSlot,
         currentRoster,
         commitAt,
+        ctx.shouldSuspendDeadline,
       );
       if (!validity.valid) {
         return finishTxReject('revoked', 'launch_revoked', '起動識別子は失効しています', {
@@ -2133,7 +2150,7 @@ export function handleDecideReturn(
         return makeRejectedEnvelope('precondition', 'ticket_not_found', `チケット ${input.work_no} が見つかりません`);
       }
       const ticket = TicketRow.parse(rawTicket);
-      const notAccepting = checkTicketAcceptable(ctx);
+      const notAccepting = checkTicketAcceptable(ctx, caller);
       if (notAccepting !== null) return notAccepting;
 
       if (ticket.state !== 'accepting') {
@@ -2314,7 +2331,7 @@ export function handlePostMessage(
         ticket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(caller.ticketId));
       }
 
-      const notAccepting = checkTicketAcceptable(ctx);
+      const notAccepting = checkTicketAcceptable(ctx, caller);
       if (notAccepting !== null) return notAccepting;
 
       const authorKind: AuthorKind = caller.kind === 'orchestrator' ? 'orchestrator' : 'assignee';
@@ -2461,7 +2478,7 @@ export async function handleWaitForEvent(
     rows = query();
     if (rows.length > 0) break;
     const remaining = deadline - Date.now();
-    if (remaining <= 0 || !isHubAcceptingWork(ctx)) {
+    if (remaining <= 0 || !isHubAcceptingRead(ctx)) {
       timedOut = true;
       break;
     }
@@ -2741,7 +2758,7 @@ export function handleSubmitApprovalRequest(
       return makeRejectedEnvelope('precondition', 'ticket_not_found', `チケット ${input.work_no} が見つかりません`);
     }
     const ticket = TicketRow.parse(rawTicket);
-    const notAccepting = checkTicketAcceptable(ctx);
+    const notAccepting = checkTicketAcceptable(ctx, caller);
     if (notAccepting !== null) return notAccepting;
 
     if (ticket.state !== 'designing') {
@@ -2981,7 +2998,7 @@ export async function handleDeclareMergeable(
       return finishReject('precondition', 'ticket_not_found', `チケット ${input.work_no} が見つかりません`);
     }
     const ticket = TicketRow.parse(rawTicket);
-    const notAccepting = checkTicketAcceptable(ctx);
+    const notAccepting = checkTicketAcceptable(ctx, caller);
     if (notAccepting !== null) {
       finishIdempotency(ctx.db, {
         callerKind: caller.callerKind,
@@ -3162,7 +3179,7 @@ export async function handleDeclareMergeable(
       };
 
       const currentTicket = TicketRow.parse(ctx.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id));
-      const txNotAccepting = checkTicketAcceptable(ctx);
+      const txNotAccepting = checkTicketAcceptable(ctx, caller);
       if (txNotAccepting !== null) {
         finishIdempotency(ctx.db, {
           callerKind: caller.callerKind,

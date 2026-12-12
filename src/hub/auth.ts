@@ -55,6 +55,9 @@ export interface LaunchCaller {
 
 export type AuthenticatedCaller = OrchestratorCaller | LaunchCaller;
 
+// 起動行の期限判定を計画停止中に保留するかどうかの判定関数（2.5 の 4）
+export type ShouldSuspendDeadlineFn = (launchId: number) => boolean;
+
 // 起動行が現在有効か（期限・世代・明示失効・枠の有効性）を判定する
 export function evaluateLaunchValidity(
   db: DatabaseSync,
@@ -63,11 +66,12 @@ export function evaluateLaunchValidity(
   slot: RosterSlotRow,
   roster: RosterRow,
   now: IsoTime,
+  shouldSuspendDeadline?: ShouldSuspendDeadlineFn,
 ): { valid: boolean; reason: string | null } {
   if (launch.revoked_at !== null) {
     return { valid: false, reason: launch.revoke_reason ?? 'revoked' };
   }
-  if (Date.parse(now) >= Date.parse(launch.deadline_at)) {
+  if (!(shouldSuspendDeadline?.(launch.id) ?? false) && Date.parse(now) >= Date.parse(launch.deadline_at)) {
     return { valid: false, reason: 'expired' };
   }
   const maxGenRow = db
@@ -110,6 +114,7 @@ export function authenticateBearerToken(
   bearerToken: string | undefined,
   orchestratorTokenHash: Sha256Hex,
   now: IsoTime,
+  shouldSuspendDeadline?: ShouldSuspendDeadlineFn,
 ): AuthenticatedCaller | null {
   if (bearerToken === undefined || bearerToken.length === 0) {
     return null;
@@ -139,7 +144,7 @@ export function authenticateBearerToken(
   const slot = RosterSlotRow.parse(db.prepare('SELECT * FROM roster_slots WHERE id = ?').get(launch.slot_id));
   const roster = RosterRow.parse(db.prepare('SELECT * FROM rosters WHERE id = ?').get(slot.roster_id));
 
-  const validity = evaluateLaunchValidity(db, launch, assignee, slot, roster, now);
+  const validity = evaluateLaunchValidity(db, launch, assignee, slot, roster, now, shouldSuspendDeadline);
 
   return {
     kind: 'launch',

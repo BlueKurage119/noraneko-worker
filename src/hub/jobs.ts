@@ -94,6 +94,11 @@ export interface JobsDeps {
   mcpUrl: string;
   hubHomeDir: string;
   isAccepting: () => boolean;
+  canStartNewWork?: () => boolean;
+  canRecordEndOrResult?: () => boolean;
+  canRunMergeCheck?: () => boolean;
+  isDrainDeadlineSuspended?: (launchId: number) => boolean;
+  onLaunchOrCheckStateChanged?: () => void;
   events: HubEvents;
   // 出力の保存で完全一致で伏せる文字列（統括のトークン・合言葉。Issue 33 の B）
   redactStrings?: readonly string[];
@@ -151,6 +156,8 @@ export class JobCoordinator {
   private readonly pendingKillReasons = new Map<number, 'delivered' | 'verdict' | 'timeout' | 'killed'>();
   private readonly requestedEndReasons = new Map<number, 'delivered' | 'verdict' | 'timeout' | 'killed'>();
   private readonly runningLaunchPromises = new Map<number, Promise<void>>();
+  private readonly activeLaunchIds = new Set<number>();
+  private readonly activeCheckRunIds = new Set<number>();
   private readonly launchTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private readonly deliveryIdReservations = new Map<string, number>();
   private maxReservedDeliveryId = 0;
@@ -168,17 +175,68 @@ export class JobCoordinator {
     this.deps = deps;
   }
 
-  // 2.5 で運転状態の区分を分けやすいよう受付判定を集約する（1段目では全て isAccepting() に委譲）
+  // 2.5 で運転状態の区分ごとに受付判定を分ける
   private canStartNewWork(): boolean {
-    return !this.stopped && this.deps.isAccepting();
+    return !this.stopped && (this.deps.canStartNewWork?.() ?? this.deps.isAccepting());
   }
 
   private canRecordEndOrResult(): boolean {
-    return !this.stopped && this.deps.isAccepting();
+    return !this.stopped && (this.deps.canRecordEndOrResult?.() ?? this.deps.isAccepting());
   }
 
   private canRunMergeCheck(): boolean {
-    return !this.stopped && this.deps.isAccepting();
+    return !this.stopped && (this.deps.canRunMergeCheck?.() ?? this.deps.isAccepting());
+  }
+
+  clearLaunchTimersForIds(launchIds: readonly number[]): void {
+    for (const id of launchIds) {
+      const timer = this.launchTimers.get(id);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        this.launchTimers.delete(id);
+      }
+    }
+  }
+
+  clearAllLaunchTimers(): void {
+    for (const timer of this.launchTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.launchTimers.clear();
+  }
+
+  isLaunchWorkFinished(launchId: number): boolean {
+    if (this.activeLaunchIds.has(launchId)) return false;
+    if (this.killInFlight.has(launchId)) return false;
+    if (this.stoppingLaunches.has(launchId)) return false;
+    return true;
+  }
+
+  isCheckRunWorkFinished(checkRunId: number): boolean {
+    return !this.activeCheckRunIds.has(checkRunId);
+  }
+
+  hasActiveDrainTasks(): boolean {
+    return (
+      this.activeTasks.size > 0 ||
+      this.runningLaunchPromises.size > 0 ||
+      this.processingSlots.size > 0 ||
+      this.processingFollowups.size > 0 ||
+      this.pendingBranchUpdates.size > 0 ||
+      this.mergeCheckRunning
+    );
+  }
+
+  async waitForActiveDrainTasks(timeoutMs = 5000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.hasActiveDrainTasks() && Date.now() < deadline) {
+      const pending: Promise<unknown>[] = [...this.activeTasks, ...this.runningLaunchPromises.values()];
+      if (pending.length === 0) {
+        await new Promise((r) => setTimeout(r, 10));
+      } else {
+        await Promise.race([Promise.allSettled(pending), new Promise((r) => setTimeout(r, 50))]);
+      }
+    }
   }
 
   // 起動の依頼票の中身（brief.json に書いたものと同じ文字列）。表に無ければ undefined
@@ -436,6 +494,7 @@ export class JobCoordinator {
       this.killInFlight.delete(launchId);
       this.stoppingLaunches.delete(launchId);
       this.notifyPeriodicScan();
+      this.deps.onLaunchOrCheckStateChanged?.();
     }
   }
 
@@ -588,6 +647,7 @@ export class JobCoordinator {
         other.revoke_reason === 'delivered' || other.revoke_reason === 'verdict' ? other.revoke_reason : 'killed';
       this.scheduleKillLaunch(other.id, killReason);
     }
+    this.deps.onLaunchOrCheckStateChanged?.();
   }
 
   // チケットの起動を止める（監督の一時停止・取消しの判子。Issue 28 の 2.6）。
@@ -965,59 +1025,65 @@ export class JobCoordinator {
         return;
       }
 
-      // 開始行確定直後の同じ同期区間で run-checks を呼ぶ（2.7 の 4）
-      let checksRes: Awaited<ReturnType<typeof runChecksAndSaveLogs>>;
+      this.activeCheckRunIds.add(runId);
       try {
-        checksRes = await runChecksAndSaveLogs({
-          launcher: this.deps.launcher,
-          logRoot: this.deps.hubHomeDir,
-          work_no: ticket.work_no,
-          os_user: this.deps.config.worker_user,
-          request: {
-            mirror_path: cfgProject.mirror_path,
-            target_commit: initial.delivery_commit,
-            commands: cfgProject.checks,
-            run_id: runId,
-          },
-        });
-      } catch {
-        this.recordCheckInfraFailure(runId, ticket.id, deliveryId, 'run_checks_failed', this.deps.now());
-        return;
-      }
-
-      const endAt = this.deps.now();
-      const allRequiredOk = checksRes.all_required_ok ? 1 : 0;
-
-      // 結果・内訳の保存、後処理の完了、必要な検収枠の予約（または見送り通知）を同じ確定に入れる（2.7 の 4・7）
-      let scheduledAccept = false;
-      withImmediateTransaction(this.deps.db, () => {
-        const insertItem = this.deps.db.prepare(
-          `INSERT INTO check_items (
-            run_id, idx, name, required, ok, exit_code, duration_ms, log_path, output_truncated
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        );
-        for (const it of checksRes.items) {
-          insertItem.run(
-            runId,
-            it.idx,
-            it.name,
-            it.required ? 1 : 0,
-            it.ok ? 1 : 0,
-            it.exit_code,
-            it.duration_ms,
-            it.log_path,
-            it.output_truncated ? 1 : 0,
-          );
+        // 開始行確定直後の同じ同期区間で run-checks を呼ぶ（2.7 の 4）
+        let checksRes: Awaited<ReturnType<typeof runChecksAndSaveLogs>>;
+        try {
+          checksRes = await runChecksAndSaveLogs({
+            launcher: this.deps.launcher,
+            logRoot: this.deps.hubHomeDir,
+            work_no: ticket.work_no,
+            os_user: this.deps.config.worker_user,
+            request: {
+              mirror_path: cfgProject.mirror_path,
+              target_commit: initial.delivery_commit,
+              commands: cfgProject.checks,
+              run_id: runId,
+            },
+          });
+        } catch {
+          this.recordCheckInfraFailure(runId, ticket.id, deliveryId, 'run_checks_failed', this.deps.now());
+          return;
         }
-        this.deps.db
-          .prepare('UPDATE check_runs SET all_required_ok = ?, ended_at = ? WHERE id = ?')
-          .run(allRequiredOk, endAt, runId);
 
-        scheduledAccept = this.finishBuildFollowupInTx(ticket.id, deliveryId, runId, endAt);
-      });
+        const endAt = this.deps.now();
+        const allRequiredOk = checksRes.all_required_ok ? 1 : 0;
 
-      if (scheduledAccept) {
-        this.notifyLaunchScanner();
+        // 結果・内訳の保存、後処理の完了、必要な検収枠の予約（または見送り通知）を同じ確定に入れる（2.7 の 4・7）
+        let scheduledAccept = false;
+        withImmediateTransaction(this.deps.db, () => {
+          const insertItem = this.deps.db.prepare(
+            `INSERT INTO check_items (
+              run_id, idx, name, required, ok, exit_code, duration_ms, log_path, output_truncated
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          );
+          for (const it of checksRes.items) {
+            insertItem.run(
+              runId,
+              it.idx,
+              it.name,
+              it.required ? 1 : 0,
+              it.ok ? 1 : 0,
+              it.exit_code,
+              it.duration_ms,
+              it.log_path,
+              it.output_truncated ? 1 : 0,
+            );
+          }
+          this.deps.db
+            .prepare('UPDATE check_runs SET all_required_ok = ?, ended_at = ? WHERE id = ?')
+            .run(allRequiredOk, endAt, runId);
+
+          scheduledAccept = this.finishBuildFollowupInTx(ticket.id, deliveryId, runId, endAt);
+        });
+
+        if (scheduledAccept) {
+          this.notifyLaunchScanner();
+        }
+      } finally {
+        this.activeCheckRunIds.delete(runId);
+        this.deps.onLaunchOrCheckStateChanged?.();
       }
     } finally {
       this.pendingBranchUpdates.delete(ticket.id);
@@ -1191,6 +1257,7 @@ export class JobCoordinator {
         other.revoke_reason === 'delivered' || other.revoke_reason === 'verdict' ? other.revoke_reason : 'killed';
       this.scheduleKillLaunch(other.id, killReason);
     }
+    this.deps.onLaunchOrCheckStateChanged?.();
   }
 
   private recordBuildChecksFailure(params: {
@@ -1245,6 +1312,7 @@ export class JobCoordinator {
         other.revoke_reason === 'delivered' || other.revoke_reason === 'verdict' ? other.revoke_reason : 'killed';
       this.scheduleKillLaunch(other.id, killReason);
     }
+    this.deps.onLaunchOrCheckStateChanged?.();
   }
 
   private recordCheckInfraFailure(
@@ -1300,6 +1368,7 @@ export class JobCoordinator {
         other.revoke_reason === 'delivered' || other.revoke_reason === 'verdict' ? other.revoke_reason : 'killed';
       this.scheduleKillLaunch(other.id, killReason);
     }
+    this.deps.onLaunchOrCheckStateChanged?.();
   }
 
   // 単体の検査実行入口（既存の結合試験等が検査ログ・写し送付を直接検証するときに使う）
@@ -1624,6 +1693,10 @@ export class JobCoordinator {
         const instrOk = await this.verifyBaseInstructions(ticket, project, cloneResult.clonePath);
         if (!instrOk) {
           closeAbortedReservation('verify_instructions_failed');
+          return;
+        }
+
+        if (!this.canStartNewWork()) {
           return;
         }
 
@@ -2520,6 +2593,7 @@ export class JobCoordinator {
       this.scheduleKillLaunch(other.id, killReason);
     }
     this.notifyPeriodicScan();
+    this.deps.onLaunchOrCheckStateChanged?.();
   }
 
   private supersedePendingWakes(slotId: number, reason: string): void {
@@ -2709,6 +2783,7 @@ export class JobCoordinator {
     slotId: number,
     req: Parameters<LauncherPort['launchCli']>[0],
   ): Promise<void> {
+    this.activeLaunchIds.add(launchId);
     const output = new LaunchOutputWriter({
       dir: path.join(this.deps.hubHomeDir, LAUNCH_OUTPUT_DIR_NAME),
       launchId,
@@ -2784,16 +2859,18 @@ export class JobCoordinator {
       this.briefs.delete(launchId);
       this.requestedEndReasons.delete(launchId);
       this.runningLaunchPromises.delete(slotId);
+      this.activeLaunchIds.delete(launchId);
       if (this.pendingKillReasons.has(launchId)) {
         this.pendingKillReasons.delete(launchId);
         this.stoppingLaunches.delete(launchId);
       }
       this.notifyPeriodicScan();
+      this.deps.onLaunchOrCheckStateChanged?.();
     }
   }
 
   private async handleLaunchTimeout(launchId: number): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || (this.deps.isDrainDeadlineSuspended?.(launchId) ?? false)) return;
     const now = this.deps.now();
     let shouldKill = false;
     withImmediateTransaction(this.deps.db, () => {
@@ -2887,6 +2964,7 @@ export class JobCoordinator {
     const now = this.deps.now();
     let movedToDone = false;
     withImmediateTransaction(this.deps.db, () => {
+      if (!this.canRunMergeCheck()) return;
       const current = TicketRow.parse(this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId));
       if (current.state !== 'awaiting_merge' || current.accepted_commit !== ticket.accepted_commit) {
         return;
