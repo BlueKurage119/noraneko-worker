@@ -25,8 +25,8 @@ const VALID_IDEM = 'idem-key-0001';
 const VALID_COMMIT = '0123456789abcdef0123456789abcdef01234567';
 const VALID_WORK_NO = 'NRK-0001234';
 
-describe('MCP 12本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
-  it('A-14: mcpTools が12件（Issue 16 で wait_for_event を足した）で、名前と toolRoles が設計書 5.3 と一致する', () => {
+describe('MCP 13本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
+  it('A-14: mcpTools が13件（Issue 16 で wait_for_event、Issue 18 で read_deliverable を足した）で、名前と toolRoles が設計書 5.3 と一致する', () => {
     const expectedRoles = {
       register: ['design', 'build', 'accept'],
       post_contract: ['orchestrator'],
@@ -40,9 +40,10 @@ describe('MCP 12本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
       submit_approval_request: ['orchestrator'],
       declare_mergeable: ['orchestrator'],
       wait_for_event: ['orchestrator'],
+      read_deliverable: ['orchestrator'],
     } as const;
 
-    assert.equal(mcpTools.length, 12);
+    assert.equal(mcpTools.length, 13);
     assert.deepEqual(
       mcpTools.map((t) => t.name),
       Object.keys(expectedRoles),
@@ -53,7 +54,7 @@ describe('MCP 12本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
     }
   });
 
-  it('A-15: 12ツールすべてについて正しい例が通り、誤った例が通らない', () => {
+  it('A-15: 13ツールすべてについて正しい例が通り、誤った例が通らない', () => {
     const validSamples: Record<string, unknown> = {
       register: { display_name: '設計担当A', tags: ['ts'], available: true },
       post_contract: {
@@ -132,6 +133,7 @@ describe('MCP 12本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
         target_commit: VALID_COMMIT,
       },
       wait_for_event: { after_event_id: 0, work_no: VALID_WORK_NO },
+      read_deliverable: { work_no: VALID_WORK_NO, commit: VALID_COMMIT, path: 'docs/design/sample.md' },
     };
 
     const invalidSamples: Record<string, unknown> = {
@@ -163,6 +165,7 @@ describe('MCP 12本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
       submit_approval_request: { idempotency_key: VALID_IDEM, work_no: VALID_WORK_NO },
       declare_mergeable: { idempotency_key: VALID_IDEM, work_no: 'invalid', target_commit: VALID_COMMIT },
       wait_for_event: { after_event_id: -1 },
+      read_deliverable: { work_no: VALID_WORK_NO, commit: VALID_COMMIT, path: '' },
     };
 
     for (const tool of mcpTools) {
@@ -187,8 +190,8 @@ describe('MCP 12本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
         // 定義にない項目は必ず拒否される（.strict()）
         assert.throws(() => tool.input.parse({ ...(valid as Record<string, unknown>), unknown_extra_key: 1 }));
 
-        // 状態変更ツールは idempotency_key なしを拒否する（読取りだけの register・wait_for_event は除く）
-        if (tool.name !== 'register' && tool.name !== 'wait_for_event') {
+        // 状態変更ツールは idempotency_key なしを拒否する（読取りだけの register・wait_for_event・read_deliverable は除く）
+        if (tool.name !== 'register' && tool.name !== 'wait_for_event' && tool.name !== 'read_deliverable') {
           const withoutIdem = { ...(valid as Record<string, unknown>) };
           delete withoutIdem.idempotency_key;
           assert.throws(() => tool.input.parse(withoutIdem));
@@ -260,7 +263,7 @@ describe('MCP 12本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
     assert.equal(boardCustomLimit.limit, 25);
   });
 
-  it('A-15: 12ツールすべての hubOutput スキーマが正常系を通し、余分な項目を拒む', () => {
+  it('A-15: 13ツールすべての hubOutput スキーマが正常系を通し、余分な項目を拒む', () => {
     const validHubOutputs: Record<string, unknown> = {
       register: {
         role: 'design',
@@ -355,6 +358,18 @@ describe('MCP 12本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
         timed_out: true,
         has_more: false,
       },
+      read_deliverable: {
+        work_no: VALID_WORK_NO,
+        commit: VALID_COMMIT,
+        phase: 'design',
+        delivery_id: 1,
+        bytes: 10,
+        returned_bytes: 10,
+        truncated: false,
+        sha256: 'a'.repeat(64),
+        external_index: 0,
+        notice: '固定の文',
+      },
     };
 
     for (const tool of mcpTools) {
@@ -379,7 +394,7 @@ describe('MCP 12本の取決めと SDK 連携（A-14・A-15・A-16）', () => {
     });
 
     const parsedListResult = ListToolsResultSchema.parse({ tools: listedTools });
-    assert.equal(parsedListResult.tools.length, 12);
+    assert.equal(parsedListResult.tools.length, 13);
 
     for (const entry of parsedListResult.tools) {
       assert.equal(entry.inputSchema.type, 'object', `${entry.name} の inputSchema.type が object ではありません`);

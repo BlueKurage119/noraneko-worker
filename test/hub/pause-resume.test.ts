@@ -1725,10 +1725,11 @@ describe('Issue 28 B-18: 統括からは使えない', () => {
         'post_contract',
         'post_message',
         'propose_roster',
+        'read_deliverable',
         'submit_approval_request',
         'wait_for_event',
       ]);
-      assert.equal(names.length, 8);
+      assert.equal(names.length, 9);
       for (const n of names) {
         assert.ok(!/resume|pause|cancel/.test(n), n);
       }

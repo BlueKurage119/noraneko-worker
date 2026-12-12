@@ -119,6 +119,8 @@ export interface HubGitPort {
   // ③ 完了判定（PR-212、試行時）の材料
   mergeEvidence(req: MergeEvidenceRequest): Promise<MergeEvidence>;
   readFileAt(req: { repo_path: string; commit: Commit; path: string }): Promise<string | null>;
+  // 通常ファイルの大きさ（バイト数）を、blob を読まずに引く。その版にパスが無ければ null。通常ファイルでなければ例外（Issue 18）
+  fileSizeAt(req: { repo_path: string; commit: Commit; path: string }): Promise<number | null>;
   // ④ 本線の写し（DD-51）
   prepareMirror(req: { repo_path: string }): Promise<{ created: boolean }>;
   sendToMirror(req: { repo_path: string; commit: Commit; ref: string }): Promise<SendToMirrorResult>;

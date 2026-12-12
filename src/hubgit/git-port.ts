@@ -956,6 +956,47 @@ export function createHubGitPort(options: {
       }
     },
 
+    // 通常ファイルの大きさ（バイト数）を、blob を読まずに引く。パスが無ければ null。通常ファイルでなければ例外（Issue 18）
+    async fileSizeAt(req) {
+      const { repoReal } = resolveRepo(req.repo_path);
+      if (!Commit.safeParse(req.commit).success || !RelPath.safeParse(req.path).success) {
+        throw new Error('fileSizeAt の引数が不正です');
+      }
+      await verifyCommitType(gitPath, repoReal, req.commit);
+
+      const lsOut = await runHubGitChecked(
+        gitPath,
+        repoReal,
+        ['--literal-pathspecs', 'ls-tree', '-l', '-z', '--full-tree', req.commit, '--', req.path],
+        'ツリーの読取りに失敗しました',
+      );
+      if (lsOut.length === 0) {
+        return null;
+      }
+      const entries = lsOut
+        .toString('utf8')
+        .split('\0')
+        .filter((e) => e.length > 0);
+      const exact = entries.find((entry) => {
+        const tabIdx = entry.indexOf('\t');
+        return tabIdx !== -1 && entry.slice(tabIdx + 1) === req.path;
+      });
+      if (exact === undefined) {
+        return null;
+      }
+      const tabIdx = exact.indexOf('\t');
+      // 形式：<モード> <種類> <oid> <大きさ（右寄せ。blob 以外は -）>
+      const meta = /^(\d+) (\S+) (\S+) +(\S+)$/.exec(exact.slice(0, tabIdx));
+      if (meta === null) {
+        throw new Error('ツリーの出力を解釈できません');
+      }
+      const [, mode, objType, , sizeText] = meta;
+      if (objType !== 'blob' || (mode !== '100644' && mode !== '100755') || !/^\d+$/.test(sizeText ?? '')) {
+        throw new Error('通常ファイル以外は読み取れません');
+      }
+      return Number(sizeText);
+    },
+
     async mergeEvidence(req: MergeEvidenceRequest): Promise<MergeEvidence> {
       const { repoReal } = resolveRepo(req.repo_path);
       if (!Commit.safeParse(req.accepted_commit).success) {
