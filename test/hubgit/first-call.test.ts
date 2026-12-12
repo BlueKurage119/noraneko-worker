@@ -505,35 +505,51 @@ describe('Issue 17 AC-A10：J-07 の組立てと控え', () => {
     assert.equal(direct[0]?.outputExists, true);
   });
 
-  it('AC-A10⑤：--check-login が、結果ファイルを作らず、1行（sudo で始まり、実行ファイルを単一引用符で囲む）を出して終了コード0。単一引用符があれば、行を出さず終了コード1', async () => {
+  it('AC-A10⑤：--check-login が、m12 の結果ファイルを作らず、試行の行（( umask 077; sudo で始まり、実行ファイルを単一引用符で囲む）を出す。単一引用符があれば、行を出さず終了コード1（Issue 45 の AC-6）', async () => {
     const area = makeArea();
     const { M12, FILES } = area.layout;
     mkdirSync(M12.installDir, { recursive: true });
     const writeConfig = (exe: string) =>
       writeFileSync(M12.launcherConfig, `${JSON.stringify({ clis: { claude: { executable: exe } } })}\n`);
     writeConfig('/usr/local/bin/claude');
+    // 監督が行を流した代わりに、記録（exit=0）を置く io
     const fake = fakeIo();
-    const code = await runPrepare({ layout: area.layout, argv: ['--check-login'], io: fake.io });
+    const base = fake.io;
+    const io: M12Io = {
+      ...base,
+      askEnter: async () => {
+        const last = [...fake.out].reverse().find((l) => l.startsWith('( umask 077; sudo '));
+        const m = /^.*>'([^']+)\/try-(\d+)\.exit'; printf/.exec(last ?? '');
+        if (m?.[1] !== undefined && m[2] !== undefined) {
+          writeFileSync(path.join(m[1], `try-${m[2]}.exit`), 'exit=0 at=2026-12-12T09:33:00Z\n');
+        }
+      },
+    };
+    const code = await runPrepare({ layout: area.layout, argv: ['--check-login'], io, home: area.home, now: NOW });
     assert.equal(code, 0);
     assert.ok(!existsSync(FILES.state), '結果ファイルを作らない');
-    const lines = fake.out.filter((l) => l.startsWith('sudo '));
+    const lines = fake.out.filter((l) => l.startsWith('( umask 077; sudo '));
     assert.equal(lines.length, 1);
-    assert.equal(
-      lines[0],
-      `sudo -u noraneko-worker -H /bin/sh -c 'cd / && "$1" -p "OK とだけ答えてください" >/dev/null 2>&1' sh '/usr/local/bin/claude'; printf 'claude_start_exit=%s\\n' "$?"`,
-    );
-    assert.equal(claudeStartCheckLine('u', "/a/b'c"), null);
+    assert.ok(lines[0]?.startsWith("( umask 077; sudo -u noraneko-worker -H /bin/sh -c '"));
+    assert.ok(lines[0]?.includes("sh '/usr/local/bin/claude' >'"));
+    assert.equal(claudeStartCheckLine('u', "/a/b'c", '/t', 1), null);
 
     writeConfig("/usr/local/bin/cl'aude");
     const quoted = fakeIo();
-    const code2 = await runPrepare({ layout: area.layout, argv: ['--check-login'], io: quoted.io });
+    const code2 = await runPrepare({
+      layout: area.layout,
+      argv: ['--check-login'],
+      io: quoted.io,
+      home: area.home,
+      now: NOW,
+    });
     assert.equal(code2, 1);
-    assert.ok(!quoted.out.some((l) => l.startsWith('sudo ')));
+    assert.ok(!quoted.out.some((l) => l.includes("sudo -u noraneko-worker -H /bin/sh -c 'cd / ||")));
     assert.ok(!existsSync(FILES.state));
 
     // ほかの引数とは一緒に指定できない
     await assert.rejects(
-      runPrepare({ layout: area.layout, argv: ['--check-login', '--reset'], io: fakeIo().io }),
+      runPrepare({ layout: area.layout, argv: ['--check-login', '--reset'], io: fakeIo().io, home: area.home }),
       /ほかの引数/,
     );
   });
