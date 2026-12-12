@@ -663,7 +663,7 @@ describe('Issue 18 AC-A6：台帳の記録', () => {
     const r = await startRig();
     try {
       await deliverDesign(r);
-      r.git.failReadWith = new Error('SECRET-GIT-OUTPUT /Users/someone/private');
+      r.git.failReadWith = new Error('SECRET-GIT-OUTPUT /private/path');
       const env = await callMcpTool(r.orch.client, 'read_deliverable', readArgs(r, COMMIT_DESIGN_1_DELIV, DOC_PATH));
       assertRejected(env, 'precondition', 'not_readable');
       assert.ok(!JSON.stringify(env).includes('SECRET-GIT-OUTPUT'));
