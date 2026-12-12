@@ -464,7 +464,12 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
     try {
       chmodSync(tmpHome, 0o700);
       const configPath = path.join(tmpHome, 'hub-config.json');
-      writeFileSync(configPath, JSON.stringify(makeTestConfig()), { mode: 0o600 });
+      // 通常運転の前にポートを確保する順序なので、ほかの試験と重ならない空きポートを使う（2.6）
+      const mcpPortRecheck = await allocateFreePort();
+      const uiPortRecheck = await allocateFreePort();
+      writeFileSync(configPath, JSON.stringify(makeTestConfig({ mcp_port: mcpPortRecheck, ui_port: uiPortRecheck })), {
+        mode: 0o600,
+      });
       chmodSync(configPath, 0o600);
 
       const fakeGit = new FakeHubGitPort();

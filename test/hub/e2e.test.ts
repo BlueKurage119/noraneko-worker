@@ -1863,13 +1863,13 @@ if (phase === 'design') {
         });
         assert.equal(approveRes.status, 200);
 
-        // 初回検収不合格を待つ
+        // 初回検収不合格を待つ（実プロセスの起動を2回通すので、単独でも約11秒かかる。全試験の並行実行でも収まるよう余裕を取る）
         await waitFor(() => {
           const v = handle.hub.db
             .prepare("SELECT COUNT(*) AS cnt FROM deliveries WHERE ticket_id = ? AND kind = 'verdict'")
             .get(ticketRow.id) as { cnt: number };
           return v.cnt >= 1;
-        });
+        }, 45000);
 
         // 初回判定が fail であることを確認し、decide_return で製造へ差し戻す
         const firstVerdict = handle.hub.db

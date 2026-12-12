@@ -10,6 +10,7 @@ import { type StampUiHandle, startStampUi } from '../ui/index.ts';
 import { generateTokenPair, hashToken, type RandomBytesFn } from './auth.ts';
 import {
   CliSyntaxError,
+  type CommandDeps,
   type OsProcessInfo,
   parseMainCliArgs,
   resolveHubHomeDir,
@@ -703,33 +704,39 @@ function isDirectExecution(): boolean {
   }
 }
 
-async function runDirectCli(argv: readonly string[]): Promise<void> {
+// 引数からコマンドを選んで流し、終了コード（成功 0、権限・対象・運転の失敗 1、構文誤り 2）を返す
+export async function runMainCli(
+  argv: readonly string[],
+  options: { commandDeps?: CommandDeps; serveOptions?: StartMainOptions } = {},
+): Promise<number> {
   let cmd: ReturnType<typeof parseMainCliArgs>;
   try {
     cmd = parseMainCliArgs(argv);
   } catch (err) {
     if (err instanceof CliSyntaxError) {
       console.error(err.message);
-      process.exitCode = 2;
-      return;
+      return 2;
     }
     throw err;
   }
 
   if (cmd.kind === 'stop') {
-    process.exitCode = await runStopCommand(cmd.hubDir);
-    return;
+    return await runStopCommand(cmd.hubDir, options.commandDeps);
   }
   if (cmd.kind === 'status') {
-    process.exitCode = await runStatusCommand(cmd.hubDir);
-    return;
+    return await runStatusCommand(cmd.hubDir, options.commandDeps);
   }
   if (cmd.kind === 'confirm-ended') {
-    process.exitCode = await runConfirmEndedCommand(cmd.hubDir, cmd.target);
-    return;
+    return await runConfirmEndedCommand(cmd.hubDir, cmd.target, options.commandDeps);
   }
+  return await serveUntilDrained({
+    hubDir: cmd.hubDir,
+    ...(options.serveOptions !== undefined ? { startOptions: options.serveOptions } : {}),
+  });
+}
 
-  process.exitCode = await serveUntilDrained({ hubDir: cmd.hubDir });
+async function runDirectCli(argv: readonly string[]): Promise<void> {
+  process.exitCode = await runMainCli(argv);
 }
 
 export interface ServeOptions {

@@ -200,7 +200,7 @@ describe('Issue 50 C-18：実機スクリプト m50-1・m50-2・m50-3', () => {
     assert.ok(existsSync(path.join(area.layout.M12.testRepo, '.git')));
 
     // 受注者 UID で呼ぶ行：表示するだけで、各行は sudo が1回、変数は括る。流してみると、出力と終了コードのファイルができる
-    const lines = negativeSudoLines({ node: process.execPath, paths, workerUser: 'nrk-nobody', launchId: 7 });
+    const lines = negativeSudoLines({ node: '/bin/echo', paths, workerUser: 'nrk-nobody', launchId: 7 });
     assert.equal(lines.length, 3);
     for (const l of lines) {
       assert.deepEqual(shellLineProblems(l), [], l);

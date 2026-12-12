@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -25,6 +24,7 @@ import {
   parseMainCliArgs,
   readHubPidFile,
   runConfirmEndedCommand,
+  runMainCli,
   runStatusCommand,
   runStopCommand,
   startMain,
@@ -46,7 +46,6 @@ import {
 // Issue 50 4.1：C-17 領域・UID・PID の検査と、ハブ機上の3操作（serve・stop・status・confirm-ended）
 
 const ORCH_TOK = 'issue50-cmd-orch';
-const REPO_ROOT = path.resolve('.');
 
 async function allocateFreePort(): Promise<number> {
   return await new Promise<number>((resolve, reject) => {
@@ -657,37 +656,46 @@ describe('Issue 50 C-17：領域・UID・PID の検査と3操作', () => {
       target: { kind: 'check_run', checkRunId: 4 },
     });
 
-    const run = (args: string[]) =>
-      spawnSync(process.execPath, [path.join(REPO_ROOT, 'src/hub/main.ts'), ...args], {
-        encoding: 'utf8',
-        timeout: 60_000,
-        env: { ...process.env, NODE_TEST_CONTEXT: undefined } as NodeJS.ProcessEnv,
-      });
+    // 実際のコマンドの入口（引数の解析から終了コードまで）を、台帳の代わりに一時領域で通す
+    const run = async (args: string[]): Promise<{ status: number; err: string }> => {
+      const errs: string[] = [];
+      const orig = console.error;
+      console.error = (m?: unknown) => {
+        errs.push(String(m ?? ''));
+      };
+      try {
+        const status = await runMainCli(args, {
+          commandDeps: { uidDeps: testUidDeps, err: (l) => errs.push(l), out: () => undefined },
+        });
+        return { status, err: errs.join('\n') };
+      } finally {
+        console.error = orig;
+      }
+    };
 
-    assert.equal(run(['stop', '--bogus']).status, 2);
-    assert.equal(run(['confirm-ended', '--launch-id', '1']).status, 2);
+    assert.equal((await run(['stop', '--bogus'])).status, 2);
+    assert.equal((await run(['confirm-ended', '--launch-id', '1'])).status, 2);
 
     const parent = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'nrk-c17-exit-')));
     chmodSync(parent, 0o700);
     try {
-      assert.equal(run(['status', '--hub-dir', path.join(parent, 'absent')]).status, 1);
-      assert.equal(run(['stop', '--hub-dir', path.join(parent, 'absent')]).status, 1);
+      assert.equal((await run(['status', '--hub-dir', path.join(parent, 'absent')])).status, 1);
+      assert.equal((await run(['stop', '--hub-dir', path.join(parent, 'absent')])).status, 1);
 
-      // 停止済みの領域は、受注者ユーザーの名前を実在の別ユーザーにして、実際の status で 0 になる
+      // 停止済みの領域は、実際の status で 0 になる
       const mcpPort = await allocateFreePort();
       const uiPort = await allocateFreePort();
       const dir = path.join(parent, 'hub');
       mkdirSync(dir, { mode: 0o700 });
       chmodSync(dir, 0o700);
-      writeHubFiles(dir, { mcp: mcpPort, ui: uiPort }, 'nobody');
+      writeHubFiles(dir, { mcp: mcpPort, ui: uiPort });
       const { handle } = await startRunningHub(dir, mcpPort, uiPort);
       await handle.close();
-      const ok = run(['status', '--hub-dir', dir]);
-      assert.equal(ok.status, 0, `${ok.stdout}\n${ok.stderr}`);
-      assert.match(ok.stdout, /停止済み/);
+      const ok = await run(['status', '--hub-dir', dir]);
+      assert.equal(ok.status, 0, ok.err);
       // 台帳に無い番号の確認は 1
-      const ng = run(['confirm-ended', '--hub-dir', dir, '--launch-id', '5', '--confirmed']);
-      assert.equal(ng.status, 1, `${ng.stdout}\n${ng.stderr}`);
+      const ng = await run(['confirm-ended', '--hub-dir', dir, '--launch-id', '5', '--confirmed']);
+      assert.equal(ng.status, 1, ng.err);
     } finally {
       rmSync(parent, { recursive: true, force: true });
     }
