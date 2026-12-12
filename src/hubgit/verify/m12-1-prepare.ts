@@ -6,6 +6,7 @@ import {
   backupTakeLine,
   buildOrchestratorInstructions,
   buildTryReport,
+  CHECK_LOGIN_PARENT,
   CHECK_LOGIN_PHRASES,
   type CheckLoginReport,
   checkHubStopped,
@@ -493,6 +494,13 @@ async function runCheckLogin(env: PrepareEnv): Promise<number> {
     return 1;
   }
   const home = env.home ?? supervisorHome();
+  // 結果の場所（監督のホームの下）のパスの検査は、フォルダーを作る前に行う
+  if (!isShellSafeValue(path.join(home, CHECK_LOGIN_PARENT))) {
+    io.out('L-1\t起動係の設定の claude の実行ファイル\t不合格');
+    io.err('止まった段：結果の場所のパスに単一引用符・改行・制御文字があるので、確かめの行を作れません');
+    io.err('次にすること：監督のホームのパスを確かめる');
+    return 1;
+  }
   const tryDir = createCheckLoginDir(home, env.now?.() ?? new Date());
   if (claudeStartCheckLine(worker, exe, tryDir, 1) === null) {
     io.out('L-1\t起動係の設定の claude の実行ファイル\t不合格');
@@ -500,6 +508,8 @@ async function runCheckLogin(env: PrepareEnv): Promise<number> {
     io.err('次にすること：監督のホームのパスを確かめる');
     return 1;
   }
+  // 監督がコピーして流す行（実行ファイルと結果の場所のパスが入る）は、伏せ字を通さずに出す
+  const rawIo: M12Io = { ...io, out: io.outRaw ?? io.out };
   const folder = path.basename(tryDir);
   const shown = (n: number, ext: string): string => homeRelative(path.join(tryDir, `try-${n}.${ext}`), home);
   io.out('のらねこ建設 Issue 45 の確認：受注者が claude を起こせるかの確かめ（結果ファイルは作りません）');
@@ -514,9 +524,9 @@ async function runCheckLogin(env: PrepareEnv): Promise<number> {
     io.out(
       n === 1
         ? '次の1行を、別の端末で流してください（このスクリプトは実行しません）。zsh と bash の両方で通ります。終了コード・時刻・標準エラーの末尾を、試行のフォルダーに残します。認証の中身は読みません。'
-        : '1回目が0ではなかったので、同じ行をもう1回、別の端末で流してください（初回は未ログイン扱いになることがあります。docs/setup/launcher-setup.md 1.3 節）。',
+        : '1回目が0ではなかったので、次に表示する2回目の行を、別の端末で流してください（1回目の行とは書く先が違います。初回は未ログイン扱いになることがあります。docs/setup/launcher-setup.md 1.3 節）。',
     );
-    showSudoBlock(io, [line]);
+    showSudoBlock(rawIo, [line]);
     await io.askEnter(`${n}回目の行を流す`);
     const record = readTryRecord(tryDir, n);
     if (record === null) {
@@ -589,14 +599,14 @@ async function runCheckLogin(env: PrepareEnv): Promise<number> {
       io.out(
         '認証の操作は監督が行います。ログインし直すときは次の1行を流し、claude が開いたら /login を打ってサインインし、済んだら claude を閉じて --check-login を流し直してください。',
       );
-      showSudoBlock(io, [again]);
+      showSudoBlock(rawIo, [again]);
     }
   } else {
     io.out('受注者として claude を起こし、1回応答させられました。');
   }
   // どの場合も、最後に、認証ファイルの有無だけを見る行を出す（中身は読まない。結果は受け取らない。記録は監督の申告による）
   io.out('受注者の認証ファイルの有無だけを見る行です（中身は読みません）。結果は監督の申告で記録します。');
-  showSudoBlock(io, [credentialsFileCheckLine(worker)]);
+  showSudoBlock(rawIo, [credentialsFileCheckLine(worker)]);
   return lastCode === 0 ? 0 : 1;
 }
 

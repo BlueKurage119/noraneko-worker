@@ -16,6 +16,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { runPrepare } from '../../src/hubgit/verify/m12-1-prepare.ts';
 import {
   CHECK_LOGIN_PARENT,
@@ -88,6 +89,63 @@ describe('Issue 45 AC-2：行の形', () => {
       credentialsFileCheckLine(WORKER),
       `sudo -u noraneko-worker -H /bin/sh -c 'cd && if [ -e .claude/.credentials.json ]; then echo "credentials_file=present"; else echo "credentials_file=absent"; fi'`,
     );
+  });
+});
+
+// ---- AC-2⑧⑨：実際の画面の出力経路（consoleIo。伏せ字を含む）を通す（子プロセス。HOME は偽のホーム） ----
+
+describe('Issue 45 AC-2⑧⑨：画面の出力経路を通した行', () => {
+  it('監督がコピーして流す4つの行は書かれたまま出て、ほかの文は伏せ字を通る', () => {
+    const root = tempRoot();
+    // 偽のホーム。os.homedir() がこの値を返す（子プロセスの HOME）。本物のホームの下には何も作らない
+    const home = path.join(tempRoot(), 'fake-home-i45');
+    mkdirSync(path.join(home, '.local', 'bin'), { recursive: true });
+    const exe = path.join(home, '.local', 'bin', 'claude');
+    const layout = m12Layout(root, { mcpPort: 47194, uiPort: 47195 });
+    mkdirSync(layout.M12.installDir, { recursive: true });
+    writeFileSync(layout.M12.launcherConfig, `${JSON.stringify({ clis: { claude: { executable: exe } } })}\n`);
+    const prepareUrl = pathToFileURL(path.resolve('src/hubgit/verify/m12-1-prepare.ts')).href;
+    const commonUrl = pathToFileURL(path.resolve('src/hubgit/verify/m12-common.ts')).href;
+    const script = `
+      import { writeFileSync } from 'node:fs';
+      import path from 'node:path';
+      const { runPrepare } = await import(${JSON.stringify(prepareUrl)});
+      const { consoleIo, m12Layout } = await import(${JSON.stringify(commonUrl)});
+      const home = process.env.NRK_T_HOME;
+      const layout = m12Layout(process.env.NRK_T_ROOT, { mcpPort: 47194, uiPort: 47195 });
+      const base = consoleIo();
+      base.out('probe ' + home + '/x');
+      let n = 0;
+      const io = { ...base, askEnter: async () => {
+        n += 1;
+        writeFileSync(path.join(home, '.noraneko-verify/check-login/20261212T093300Z/try-' + n + '.exit'), 'exit=1 at=2026-12-12T09:33:10Z\\n');
+      } };
+      process.exitCode = await runPrepare({ layout, argv: ['--check-login'], io, home, now: () => new Date('2026-12-12T09:33:00.000Z'), bootTime: () => '不明' });
+    `;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: home, NRK_T_HOME: home, NRK_T_ROOT: root },
+    });
+    assert.equal(r.status, 1, r.stderr);
+    const lines = r.stdout.split('\n');
+    const tryDir = path.join(home, CHECK_LOGIN_PARENT, '20261212T093300Z');
+    const expected = [
+      claudeStartCheckLine(WORKER, exe, tryDir, 1),
+      claudeStartCheckLine(WORKER, exe, tryDir, 2),
+      claudeLoginAgainLine(WORKER, exe),
+      credentialsFileCheckLine(WORKER),
+    ];
+    const picked = lines.filter((l) => l.startsWith('( umask 077; sudo ') || l.startsWith('sudo '));
+    assert.deepEqual(picked, expected, '純関数で作った行と一字一句等しい');
+    for (const l of picked) assert.ok(!l.includes('<HOME>'), '<HOME> が無い');
+    assert.ok(picked[0]?.includes(`sh '${exe}'`));
+    // ⑨：ほかの文は、伏せ字を通っている
+    assert.ok(lines.includes('probe <HOME>/x'), '伏せ字の処理が効いている');
+    const rest = lines.filter((l) => !picked.includes(l)).join('\n');
+    assert.ok(!rest.includes(home), '表・案内に偽のホームのパスが出ない');
+    assert.ok(!r.stderr.includes(home));
+    // 実際に作られたのは、偽のホームの下だけ
+    assert.ok(existsSync(path.join(tryDir, 'check-login.json')));
   });
 });
 
@@ -367,6 +425,15 @@ describe('Issue 45 AC-5：段と流し方', () => {
     return [...out].reverse().find((l) => l.startsWith('sudo ') || l.startsWith('( umask 077; sudo '));
   }
 
+  // ⑪：2回目の行の前の案内が「次に表示する2回目の行を流す」旨で、2回目の行の書く先が try-2.*
+  function assertSecondGuide(out: string[]): void {
+    const idx = out.findIndex((l) => l.startsWith('( umask 077; sudo ') && l.includes('/try-2.exit'));
+    assert.ok(idx > 0);
+    assert.ok(out[idx - 1]?.includes('次に表示する2回目の行を'), out[idx - 1]);
+    assert.ok(!out[idx - 1]?.includes('同じ行をもう1回'));
+    assert.ok(out[idx]?.includes('/try-2.ls') && out[idx]?.includes('/try-2.stderr'));
+  }
+
   it('①：1回目 exit=0', async () => {
     const area = makeArea();
     writeConfig(area.layout, '/opt/fake/bin/claude');
@@ -386,6 +453,7 @@ describe('Issue 45 AC-5：段と流し方', () => {
     assert.equal(d.code, 0);
     assert.equal(sudoLinesOf(d.out).length, 2);
     assert.ok(sudoLinesOf(d.out)[1]?.includes('/try-2.exit'));
+    assertSecondGuide(d.out);
     assert.ok(d.out.some((l) => /^L-2\t.*\t不合格/.test(l)));
     assert.ok(d.out.some((l) => /^L-3\t.*\t合格/.test(l)));
     assert.equal(lastSudoLine(d.out), CRED);
@@ -397,6 +465,7 @@ describe('Issue 45 AC-5：段と流し方', () => {
     const bad = exitPlacer('exit=1 at=2026-12-12T09:33:10Z\n');
     const d = await drive(area, [bad, bad]);
     assert.equal(d.code, 1);
+    assertSecondGuide(d.out);
     assert.ok(d.out.some((l) => /^L-2\t.*\t不合格/.test(l)));
     assert.ok(d.out.some((l) => /^L-3\t.*\t不合格/.test(l)));
     assert.ok(d.out.some((l) => l.includes('未ログインとは断定しない')));
@@ -483,5 +552,37 @@ describe('Issue 45 AC-5：段と流し方', () => {
     assert.equal(d.code, 1);
     const folder = tryFolders(area.home)[0] ?? '';
     assert.ok(!existsSync(path.join(checkLoginRoot(area.home), folder, 'try-1.exit')));
+  });
+
+  it('⑫：.exit の at が、形は合うが存在しない日時なら、未実行。正しい日時は受け取る', async () => {
+    for (const at of ['2026-02-30T10:00:00Z', '2026-12-12T25:00:00Z', '2026-13-01T00:00:00Z']) {
+      const area = makeArea();
+      writeConfig(area.layout, '/opt/fake/bin/claude');
+      const d = await drive(area, [exitPlacer(`exit=0 at=${at}\n`)]);
+      assert.equal(d.code, 1, at);
+      assert.equal(sudoLinesOf(d.out).length, 1, at);
+      assert.ok(
+        d.out.some((l) => /^L-2\t.*\t未実行（記録が無い又は形が違う）/.test(l)),
+        at,
+      );
+    }
+    const area = makeArea();
+    writeConfig(area.layout, '/opt/fake/bin/claude');
+    const d = await drive(area, [exitPlacer('exit=0 at=2026-12-12T02:33:00Z\n')]);
+    assert.equal(d.code, 0);
+  });
+
+  it('⑬：結果の場所のパスに許さない文字があれば、フォルダーを作らず L-1 不合格', async () => {
+    for (const name of ["fake'home", 'fake\nhome']) {
+      const area = makeArea();
+      const badHome = path.join(tempRoot(), name);
+      mkdirSync(badHome, { recursive: true });
+      writeConfig(area.layout, '/opt/fake/bin/claude');
+      const d = await drive({ ...area, home: badHome }, [exitPlacer(OK_EXIT)]);
+      assert.equal(d.code, 1);
+      assert.ok(d.out.some((l) => /^L-1\t.*\t不合格/.test(l)));
+      assert.equal(sudoLinesOf(d.out).length, 0);
+      assert.ok(!existsSync(path.join(badHome, '.noraneko-verify')), '親のフォルダーも作らない');
+    }
   });
 });

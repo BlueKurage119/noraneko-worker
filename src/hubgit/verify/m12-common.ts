@@ -599,6 +599,9 @@ export class StopError extends Error {
 // 入出力の口。各本の main は、これを渡されて動く（試験は、代役を渡す）
 export interface M12Io {
   out(text: string): void;
+  // 伏せ字（ホームの値の <HOME> への置換など）を通さずに出す。監督がコピーして流す行だけに使う（Issue 45。設計書 3.3.5）。
+  // 無い io（試験の代役など）では out で代える
+  outRaw?(text: string): void;
   err(text: string): void;
   askEnter(prompt: string): Promise<void>;
   askYesNo(question: string): Promise<boolean>;
@@ -607,6 +610,9 @@ export interface M12Io {
 export function consoleIo(): M12Io {
   return {
     out: emit,
+    outRaw: (text) => {
+      process.stdout.write(`${text}\n`);
+    },
     err: emitErr,
     askEnter: (prompt) => askEnter(prompt),
     askYesNo: (question) => askYesNo(question),
@@ -1194,7 +1200,11 @@ export function readTryRecord(tryDir: string, tryNo: number): TryRecord | null {
   const m = /^exit=(\d{1,3}) at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\n?$/.exec(text);
   if (m?.[1] === undefined || m[2] === undefined) return null;
   const exitCode = Number(m[1]);
-  return exitCode > 255 ? null : { exitCode, at: m[2] };
+  if (exitCode > 255) return null;
+  // at は UTC の日時として解釈し、同じ形に戻して一致するときだけ受け取る（存在しない日時は形が違う扱い）
+  const parsed = new Date(m[2]);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().replace(/\.000Z$/, 'Z') !== m[2]) return null;
+  return { exitCode, at: m[2] };
 }
 
 export const CHECK_LOGIN_PHRASES = [
