@@ -329,6 +329,35 @@ describe('Issue 50 C-18：実機スクリプト m50-1・m50-2・m50-3', () => {
     );
   });
 
+  it('C-18: コミットの無いリポジトリでも、この回の記録が無い・索引に物があるときは、続けずに止まる', async () => {
+    for (const variant of ['no-record', 'staged'] as const) {
+      const area = makeArea();
+      const first = makeIo(supervisorForPrepare(area));
+      assert.equal(
+        await runPrepare({
+          ...baseOptions(area, { agentsPath: path.join(area.root, 'no-such-AGENTS.md') }),
+          io: first.io,
+        }),
+        1,
+      );
+      const repo = area.layout.M12.testRepo;
+      if (variant === 'no-record') {
+        const statePath = area.layout.FILES.state;
+        const st = JSON.parse(readFileSync(statePath, 'utf8'));
+        assert.equal(st.repoInitPath, repo, 'git init の前に場所を記録している');
+        delete st.repoInitPath;
+        writeFileSync(statePath, JSON.stringify(st));
+      } else {
+        writeFileSync(path.join(repo, 'other.txt'), 'x\n');
+        assert.equal(spawnSync('git', ['-C', repo, 'add', 'other.txt']).status, 0);
+      }
+      const again = makeIo(supervisorForPrepare(area));
+      assert.equal(await runPrepare({ ...baseOptions(area), io: again.io }), 1, variant);
+      assert.match(again.out.join('\n'), /この回の物と照合できません/, variant);
+      assert.notEqual(spawnSync('git', ['-C', repo, 'rev-parse', '--verify', '-q', 'HEAD']).status, 0, variant);
+    }
+  });
+
   it('C-18: 既設の起動係がない・既存の領域がある・途中停止では、判定を成功扱いにせず、何も消さない', async () => {
     // 起動係がない：未実行の理由を出して止まる。sudo の行は出さない
     {

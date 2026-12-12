@@ -375,7 +375,16 @@ async function stage12(ctx: Ctx): Promise<void> {
     const first = runCommand('git', ['-C', M12.testRepo, 'log', '--format=%s', '-1']);
     if (first.code !== 0) {
       const head = runCommand('git', ['-C', M12.testRepo, 'rev-parse', '--verify', '-q', 'HEAD']);
-      if (ctx.fresh || head.code === 0) {
+      // この回が git init の直前に記録した場所で、根がその場所で、索引が空のときだけ続ける
+      const top = runCommand('git', ['-C', M12.testRepo, 'rev-parse', '--show-toplevel']);
+      const index = runCommand('git', ['-C', M12.testRepo, 'ls-files', '--cached']);
+      const ownInit =
+        ctx.state.repoInitPath === M12.testRepo &&
+        top.code === 0 &&
+        realpathSync(top.out.trim()) === realpathSync(M12.testRepo) &&
+        index.code === 0 &&
+        index.out.trim() === '';
+      if (ctx.fresh || head.code === 0 || !ownInit) {
         throw new StopError(
           '1-2',
           '試験用のリポジトリが既にあり、この回の物と照合できません',
@@ -400,6 +409,12 @@ async function stage12(ctx: Ctx): Promise<void> {
       io.out('試験用のリポジトリは、この回で作成済みの物を照合しました。続きから流します');
       needsCommit = false;
     }
+  }
+  if (needsInit) {
+    // git init の前に、この回で作る場所を結果ファイルへ残す（init の直後に中断しても、同じ回で続けられるように）
+    ctx.state.repoInitPath = M12.testRepo;
+    const sp = statePathOrNull(ctx);
+    if (sp !== null) writeState50(sp, ctx.state);
   }
   if (needsInit || needsCommit) {
     const cmds: string[][] = [

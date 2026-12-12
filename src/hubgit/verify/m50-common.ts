@@ -240,6 +240,9 @@ export type M50State = M12State & {
   workNoA: string | null;
   stageResults: Record<string, StageResult50>;
   evidence: M50Evidence;
+  // 試験用のリポジトリを git init する直前に記録する場所。git init の後・初期コミットの前に中断した回を、
+  // 同じ回の流し直しで続けるとき、この回で作った物かを照合する
+  repoInitPath?: string | null;
 };
 
 export function emptyEvidence(): M50Evidence {
