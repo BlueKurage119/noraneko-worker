@@ -189,6 +189,9 @@ describe('Issue 50 C-18：実機スクリプト m50-1・m50-2・m50-3', () => {
     assert.equal(statSync(paths.hubDir).mode & 0o777, 0o700);
     assert.equal(statSync(paths.negativeDir).mode & 0o777, 0o700);
     assert.equal(statSync(area.layout.FILES.config).mode & 0o777, 0o600);
+    // 担当の claude がハブの道具を使えるよう、許す一覧に mcp__hub がある（#45 の m12 と同じ扱い）
+    const written = JSON.parse(readFileSync(area.layout.FILES.config, 'utf8'));
+    assert.ok(written.worker_runtime.claude_allowed_tools.includes('mcp__hub'));
     assert.match(readFileSync(area.layout.FILES.instructions, 'utf8'), new RegExp(M50_CHILD_MARKER));
     assert.match(readFileSync(area.layout.FILES.instructions, 'utf8'), /少なくとも 90 秒/);
     // 実行用コピーは、ソースだけで、台帳・設定・認証情報を含まない

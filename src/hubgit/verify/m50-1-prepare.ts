@@ -411,7 +411,8 @@ async function stage12(ctx: Ctx): Promise<void> {
       path: Array.from(
         new Set([path.dirname(node), path.dirname(git), '/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin']),
       ),
-      claude_allowed_tools: ['Read', 'Edit', 'Write', 'Bash'],
+      // 担当の claude は、許す一覧に mcp__hub が無いとハブの道具を使えない（#45 の m12 と同じ扱い）。
+      claude_allowed_tools: ['Read', 'Edit', 'Write', 'Bash', 'mcp__hub'],
       agy_skip_permissions: true,
     },
   };
