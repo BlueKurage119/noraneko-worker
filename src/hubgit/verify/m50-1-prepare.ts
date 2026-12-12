@@ -368,38 +368,55 @@ async function stage12(ctx: Ctx): Promise<void> {
   const supervisor = os.userInfo().username;
   const repoGit = path.join(M12.testRepo, '.git');
   const repoExisted = existsSync(repoGit);
+  // git init の後、初期コミットの前に中断した回：コミットがまだ無い、この回の物は、続きから作る
+  let needsInit = !repoExisted;
+  let needsCommit = true;
   if (repoExisted) {
     const first = runCommand('git', ['-C', M12.testRepo, 'log', '--format=%s', '-1']);
-    const readme = path.join(M12.testRepo, 'README.md');
-    const ours =
-      !ctx.fresh &&
-      first.code === 0 &&
-      first.out.trim() === '初期コミット' &&
-      existsSync(readme) &&
-      readFileSync(readme, 'utf8').startsWith(README_FIRST_LINE);
-    if (!ours) {
-      throw new StopError(
-        '1-2',
-        '試験用のリポジトリが既にあり、この回の物と照合できません',
-        '中身を確かめ、監督が移すか消してから流し直す（このスクリプトは消さない）',
-      );
+    if (first.code !== 0) {
+      const head = runCommand('git', ['-C', M12.testRepo, 'rev-parse', '--verify', '-q', 'HEAD']);
+      if (ctx.fresh || head.code === 0) {
+        throw new StopError(
+          '1-2',
+          '試験用のリポジトリが既にあり、この回の物と照合できません',
+          '中身を確かめ、監督が移すか消してから流し直す（このスクリプトは消さない）',
+        );
+      }
+      io.out('試験用のリポジトリは git init の後で止まっていました。初期コミットから続けます');
+    } else {
+      const readme = path.join(M12.testRepo, 'README.md');
+      const ours =
+        !ctx.fresh &&
+        first.out.trim() === '初期コミット' &&
+        existsSync(readme) &&
+        readFileSync(readme, 'utf8').startsWith(README_FIRST_LINE);
+      if (!ours) {
+        throw new StopError(
+          '1-2',
+          '試験用のリポジトリが既にあり、この回の物と照合できません',
+          '中身を確かめ、監督が移すか消してから流し直す（このスクリプトは消さない）',
+        );
+      }
+      io.out('試験用のリポジトリは、この回で作成済みの物を照合しました。続きから流します');
+      needsCommit = false;
     }
-    io.out('試験用のリポジトリは、この回で作成済みの物を照合しました。続きから流します');
   }
-  if (!repoExisted) {
-    for (const a of [
-      ['init', '-b', 'main'],
+  if (needsInit || needsCommit) {
+    const cmds: string[][] = [
+      ...(needsInit ? [['init', '-b', 'main']] : []),
       ['config', 'user.name', supervisor],
       ['config', 'user.email', 'supervisor@example.invalid'],
-    ]) {
+    ];
+    for (const a of cmds) {
       if (runCommand('git', ['-C', M12.testRepo, ...a]).code !== 0)
         throw new StopError('1-2', `git ${a[0]} に失敗しました`, '試験用のリポジトリの場所の権限を点検する');
     }
+    needsInit = false;
   }
   const agents = env.agentsPath ?? path.resolve('AGENTS.md');
   if (!existsSync(agents))
     throw new StopError('1-2', 'リポジトリの根に AGENTS.md がありません', 'リポジトリの根で流す');
-  if (!repoExisted) {
+  if (needsCommit) {
     writeFileSync(path.join(M12.testRepo, 'AGENTS.md'), readFileSync(agents));
     writeFileSync(
       path.join(M12.testRepo, 'package.json'),

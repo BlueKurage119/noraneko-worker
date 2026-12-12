@@ -669,6 +669,21 @@ export async function runRun(env: Run50Env): Promise<number> {
             '1本目を --new-round で流して別の回にする',
           );
         }
+        // stop の直前に、観測した運転（hub.pid・運転識別子・OS の UID と開始時刻）と、stop が対象にする最新の運転が同じことを照合する
+        const idProblem = hubIdentityProblem(hub);
+        const latest = ledger.latestHubRun();
+        const mismatch =
+          idProblem ??
+          (latest === undefined || latest.id !== hub.hubRunId
+            ? '台帳の最新の運転が、観測したハブの運転ではありません'
+            : null);
+        if (mismatch !== null) {
+          throw new StopError(
+            '2-5',
+            `stop の前に、観測したハブと stop の対象が同じ運転か確かめられませんでした（${mismatch}）`,
+            'hub.pid と台帳を確かめ、必要なら別の回にする（stop は送っていません）',
+          );
+        }
         const res = await runMain(['stop', '--hub-dir', paths.hubDir]);
         ev.stopCode = res.code;
         ev.stopOutput = res.out;

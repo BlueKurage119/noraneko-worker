@@ -302,6 +302,33 @@ describe('Issue 50 C-18：実機スクリプト m50-1・m50-2・m50-3', () => {
     assert.match(retry.err.join('\n') + retry.out.join('\n'), /この回の物と照合できません/);
   });
 
+  it('C-18: git init の後・初期コミットの前に止まっても、同じ回の流し直しで初期コミットから続けられる', async () => {
+    const area = makeArea();
+    const first = makeIo(supervisorForPrepare(area));
+    // AGENTS.md が無く、git init の後で止まる
+    assert.equal(
+      await runPrepare({
+        ...baseOptions(area, { agentsPath: path.join(area.root, 'no-such-AGENTS.md') }),
+        io: first.io,
+      }),
+      1,
+    );
+    const repo = area.layout.M12.testRepo;
+    assert.ok(existsSync(path.join(repo, '.git')));
+    assert.notEqual(
+      spawnSync('git', ['-C', repo, 'rev-parse', '--verify', '-q', 'HEAD']).status,
+      0,
+      'まだコミットが無い',
+    );
+    const again = makeIo(supervisorForPrepare(area));
+    assert.equal(await runPrepare({ ...baseOptions(area), io: again.io }), 0, again.err.join('\n'));
+    assert.match(again.out.join('\n'), /初期コミットから続けます/);
+    assert.equal(
+      spawnSync('git', ['-C', repo, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).stdout.trim(),
+      '1',
+    );
+  });
+
   it('C-18: 既設の起動係がない・既存の領域がある・途中停止では、判定を成功扱いにせず、何も消さない', async () => {
     // 起動係がない：未実行の理由を出して止まる。sudo の行は出さない
     {
@@ -944,6 +971,32 @@ describe('Issue 50 C-18：2本目・3本目', () => {
       assert.equal(st.stageResults['2-2']?.status, '未実行');
       assert.deepEqual(rig.kills, [], '観測と食い違う担当のまま、強制終了を送らない');
     }
+  });
+
+  it('C-18: stop の直前に、hub.pid が観測した運転と違えば stop を呼ばず、段2-5 は不合格になる', async () => {
+    const rig = makeRig();
+    const opts = runOptions(rig);
+    // 段2-4 の再開の判子の後に、hub.pid が別の運転識別子へ変わる
+    const origEnter = rig.fake.io.askEnter;
+    rig.fake.io.askEnter = async (prompt: string) => {
+      await origEnter(prompt);
+      if (prompt.includes('再開の判子を押す')) {
+        writeFileSync(
+          m50Paths(rig.area.layout, 1).hubPid,
+          JSON.stringify({ pid: 9002, process_started_at: LSTART(2), hub_run_id: 'someone-else' }),
+          { mode: 0o600 },
+        );
+      }
+    };
+    assert.equal(await runRun(opts), 1);
+    const st = readState50(rig.area.layout.FILES.state) as M50State;
+    assert.equal(st.stageResults['2-5']?.status, '不合格');
+    assert.match(st.stageResults['2-5']?.summary ?? '', /stop の前に/);
+    assert.equal(
+      rig.mainCalls.some((a) => a[0] === 'stop'),
+      false,
+      'stop を呼ばない',
+    );
   });
 
   it('C-18: 3操作の拒否は具体的な権限の理由で判定し、起動番号は完全一致・稼働中の行で判定する', () => {
