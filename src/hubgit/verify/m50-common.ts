@@ -746,9 +746,17 @@ export function readNegative(paths: M50Paths, op: NegativeResult['op']): Negativ
   return { op, code, output };
 }
 
-// 拒否が、コマンド自身の応答として出ていること（読取りの失敗・ node の不在などを合格に数えない）
+// 拒否が、コマンド自身の応答として出ていること。事前検査の失敗の見出しだけでは足りず、権限拒否の具体的な理由を含むこと
+// （読取りの失敗・node の不在などの一般的な事前検査エラーを合格に数えない）
+export const NEGATIVE_REJECTION_HEAD = /(停止|状態照会|終了確認)の事前検査に失敗しました/;
 export const NEGATIVE_REJECTION_PATTERN =
-  /(所有者が現在のユーザーと一致しません|祖先ディレクトリの所有者が root または実行者ではありません|権限が不正です|(停止|状態照会|終了確認)の事前検査に失敗しました)/;
+  /(所有者が現在のユーザーと一致しません|祖先ディレクトリの所有者が root または実行者ではありません|権限が不正です)/;
+
+// 受付一覧の、その起動の行（起動番号は完全一致。#1 が #12 に当たらない）が、稼働中として出ているか
+export function drainListShowsRunning(output: string, launchId: number): boolean {
+  const re = new RegExp(`起動#${launchId}(?!\\d)`);
+  return output.split('\n').some((l) => re.test(l) && l.includes('状態=稼働中'));
+}
 
 export function judgeNegative(results: readonly NegativeResult[]): { ok: boolean; note: string } {
   const ops: NegativeResult['op'][] = ['stop', 'status', 'confirm-ended'];
@@ -758,7 +766,7 @@ export function judgeNegative(results: readonly NegativeResult[]): { ok: boolean
       return { ok: false, note: `${op} の出力又は終了コードが欠けています（出力欠落）` };
     }
     if (r.code !== 1) return { ok: false, note: `${op} の終了コードが 1 ではありません（${r.code}）` };
-    if (!NEGATIVE_REJECTION_PATTERN.test(r.output)) {
+    if (!NEGATIVE_REJECTION_HEAD.test(r.output) || !NEGATIVE_REJECTION_PATTERN.test(r.output)) {
       return { ok: false, note: `${op} の拒否が、コマンド自身の応答として出ていません（読取りの失敗などの可能性）` };
     }
     if (/Cannot find module|command not found|No such file or directory|EACCES|ERR_MODULE_NOT_FOUND/.test(r.output)) {
@@ -904,8 +912,8 @@ export function judgeJ03(ev: M50Evidence, ledger: LedgerView): Judgement {
   if (last === undefined || last.exit === null) return NOT_RUN('子ハブの終了の記録がありません');
   if (ev.build2 === null) return NOT_RUN('再開後の製造の観測がありません');
   if (ev.stopCode !== 0) return { status: '不合格', summary: `stop の終了コードが 0 ではありません（${ev.stopCode}）` };
-  if (!ev.stopOutput.includes(`起動#${ev.build2.launchId}`)) {
-    return { status: '不合格', summary: '受付時の一覧に、再開後の製造の起動が出ていません' };
+  if (!drainListShowsRunning(ev.stopOutput, ev.build2.launchId)) {
+    return { status: '不合格', summary: '受付時の一覧に、再開後の製造の起動が稼働中として出ていません' };
   }
   if (last.exit.code !== 0)
     return { status: '不合格', summary: `子ハブの終了コードが 0 ではありません（${last.exit.code}）` };

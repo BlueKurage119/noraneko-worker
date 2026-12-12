@@ -21,7 +21,9 @@ import { runPrepare } from '../../src/hubgit/verify/m50-1-prepare.ts';
 import { type HubProc, runRun } from '../../src/hubgit/verify/m50-2-run.ts';
 import { runCheck } from '../../src/hubgit/verify/m50-3-check.ts';
 import {
+  drainListShowsRunning,
   type HubRunLite,
+  judgeNegative,
   type LaunchLite,
   type LedgerCounts,
   type LedgerView,
@@ -471,6 +473,8 @@ interface Scenario {
   writeNegativeOutput: boolean;
   bumpLedgerOnNegative: boolean;
   hubLstartMismatch: boolean;
+  // 製造担当のグループに試験用の子（開始印のコマンド行）が見えない
+  noChild: boolean;
 }
 
 interface Rig {
@@ -519,6 +523,7 @@ function makeRig(scenarioOverride: Partial<Scenario> = {}): Rig {
     writeNegativeOutput: true,
     bumpLedgerOnNegative: false,
     hubLstartMismatch: false,
+    noChild: false,
     ...scenarioOverride,
   };
   const rig: Rig = {
@@ -539,7 +544,9 @@ function makeRig(scenarioOverride: Partial<Scenario> = {}): Rig {
       { pid: pgid, pgid, uid: WORKER_UID, lstart },
       { pid: pgid + 1, pgid, uid: WORKER_UID, lstart: LSTART(9) },
     );
-    os_.cmds.push({ pid: pgid + 1, command: `node -e setTimeout(()=>process.exit(0),150000) ${M50_CHILD_MARKER}` });
+    if (!scenario.noChild) {
+      os_.cmds.push({ pid: pgid + 1, command: `node -e setTimeout(()=>process.exit(0),150000) ${M50_CHILD_MARKER}` });
+    }
     ledger.launches.set(id, {
       id,
       pgid,
@@ -618,7 +625,12 @@ function runOptions(rig: Rig, extra: object = {}) {
       clean_exit_at: null,
       interrupted_at: null,
     });
-    writeFileSync(m50Paths(area.layout, 1).hubPid, 'x', { mode: 0o600 });
+    // 実物と同じ形の hub.pid（PID・OS の開始時刻・運転識別子）
+    writeFileSync(
+      m50Paths(area.layout, 1).hubPid,
+      JSON.stringify({ pid, process_started_at: LSTART(seq), hub_run_id: `run${seq}` }),
+      { mode: 0o600 },
+    );
     rig.spawned.push(pid);
     if (seq === 2) {
       // 起動し直したハブの起動時の照合：古い起動を終了未確認として閉じる
@@ -666,7 +678,7 @@ function runOptions(rig: Rig, extra: object = {}) {
       }, 20);
       return {
         code: 0,
-        out: `計画停止の待機に入りました\n待機中の担当（1件）：\n  NRK-0000001 起動#${open.id}\n急ぐときの止め方：\n  kill -KILL ${run.pid}`,
+        out: `計画停止の待機に入りました\n待機中の担当（1件）：\n  NRK-0000001 枠#2(製造) CLI=codex 起動#${open.id} 開始=2026 状態=稼働中\n急ぐときの止め方：\n  kill -KILL ${run.pid}`,
       };
     },
     sleepFn: async () => await new Promise<void>((r) => setTimeout(r, 1)),
@@ -821,5 +833,144 @@ describe('Issue 50 C-18：2本目・3本目', () => {
       assert.match(st.stageResults['2-2']?.summary ?? '', /同じプロセスとして見つかりません/);
       assert.ok(st.evidence.build1 !== null, '証拠は保持される');
     }
+  });
+
+  it('C-18: 観測の欠落を1件ずつ与えると、どれも合格にならず、強制終了を送らない（hub.pid の不一致・UID・子の欠落・子の再観測）', async () => {
+    // hub.pid の運転識別子が運転行と一致しない
+    {
+      const rig = makeRig();
+      const base = runOptions(rig);
+      const spawnHub = (seq: number, p: unknown) => {
+        const proc = base.spawnHub(seq);
+        void p;
+        writeFileSync(
+          m50Paths(rig.area.layout, 1).hubPid,
+          JSON.stringify({ pid: proc.pid, process_started_at: LSTART(seq), hub_run_id: 'other-run' }),
+          { mode: 0o600 },
+        );
+        return proc;
+      };
+      assert.equal(await runRun({ ...base, spawnHub }), 1);
+      const st = readState50(rig.area.layout.FILES.state) as M50State;
+      assert.equal(st.stageResults['2-1']?.status, '不合格');
+      assert.match(st.stageResults['2-1']?.summary ?? '', /hub\.pid/);
+      assert.deepEqual(rig.kills, []);
+    }
+    // hub.pid の PID が違う
+    {
+      const rig = makeRig();
+      const base = runOptions(rig);
+      const spawnHub = (seq: number) => {
+        const proc = base.spawnHub(seq);
+        writeFileSync(
+          m50Paths(rig.area.layout, 1).hubPid,
+          JSON.stringify({ pid: proc.pid + 1, process_started_at: LSTART(seq), hub_run_id: `run${seq}` }),
+          { mode: 0o600 },
+        );
+        return proc;
+      };
+      assert.equal(await runRun({ ...base, spawnHub }), 1);
+      assert.equal((readState50(rig.area.layout.FILES.state) as M50State).stageResults['2-1']?.status, '不合格');
+      assert.deepEqual(rig.kills, []);
+    }
+    // ハブの OS 上の UID が監督の UID ではない
+    {
+      const rig = makeRig();
+      const base = runOptions(rig);
+      const spawnHub = (seq: number) => {
+        const proc = base.spawnHub(seq);
+        rig.os.procs = rig.os.procs.map((x) => (x.pid === proc.pid ? { ...x, uid: SUP_UID + 7 } : x));
+        return proc;
+      };
+      assert.equal(await runRun({ ...base, spawnHub }), 1);
+      assert.equal((readState50(rig.area.layout.FILES.state) as M50State).stageResults['2-1']?.status, '不合格');
+      assert.deepEqual(rig.kills, []);
+    }
+    // 台帳の運転行が、観測の前に閉じている
+    {
+      const rig = makeRig();
+      const base = runOptions(rig);
+      const spawnHub = (seq: number) => {
+        const proc = base.spawnHub(seq);
+        const run = rig.ledger.hubRunByPid(proc.pid);
+        if (run) run.clean_exit_at = new Date().toISOString();
+        return proc;
+      };
+      assert.equal(await runRun({ ...base, spawnHub }), 1);
+      assert.equal((readState50(rig.area.layout.FILES.state) as M50State).stageResults['2-1']?.status, '不合格');
+      assert.deepEqual(rig.kills, []);
+    }
+    // 製造担当の子が見えない：強制終了を送らず未実行。観測は保存されるが、流し直しで飛ばさず、子が見えるまで取り直す
+    {
+      const rig = makeRig({ noChild: true });
+      assert.equal(await runRun(runOptions(rig, { limitScale: 0.0005 })), 1);
+      let st = readState50(rig.area.layout.FILES.state) as M50State;
+      assert.equal(st.stageResults['2-2']?.status, '未実行');
+      assert.equal(st.evidence.build1?.childSeen, false);
+      assert.deepEqual(rig.kills, []);
+      // 流し直し：子が見えないままなら、観測を飛ばして強制終了へ進まない
+      rig.newIo();
+      assert.equal(await runRun(runOptions(rig, { limitScale: 0.0005 })), 1);
+      assert.deepEqual(rig.kills, [], '子を観測していない記録のまま、強制終了へ進まない');
+      // 子が見えるようになれば、観測を取り直して通る
+      rig.os.cmds.push({ pid: 7002, command: `node -e setTimeout(()=>process.exit(0),150000) ${M50_CHILD_MARKER}` });
+      rig.newIo();
+      await runRun(runOptions(rig, { limitScale: 0.0005 }));
+      st = readState50(rig.area.layout.FILES.state) as M50State;
+      assert.equal(st.evidence.build1?.childSeen, true);
+      assert.deepEqual(rig.kills, [{ pid: 9001, signal: 'SIGKILL' }]);
+    }
+    // 強制終了の直前に、製造担当のリーダーの UID が受注者の UID でなくなった
+    {
+      const rig = makeRig();
+      const base = runOptions(rig);
+      const os_ = rig.os;
+      const origProcs = os_.listProcesses.bind(os_);
+      const origCmds = os_.listCommands.bind(os_);
+      let flipped = false;
+      // 1回目の観測（listCommands まで）が済んだ後は、リーダーの UID が受注者の UID でなくなる
+      os_.listCommands = () => {
+        const r = origCmds();
+        flipped = true;
+        return r;
+      };
+      os_.listProcesses = () => {
+        const list = origProcs();
+        return list !== null && flipped ? list.map((p) => (p.pid === 7001 ? { ...p, uid: WORKER_UID + 5 } : p)) : list;
+      };
+      void base;
+      assert.equal(await runRun(runOptions(rig, { limitScale: 0.0005 })), 1);
+      const st = readState50(rig.area.layout.FILES.state) as M50State;
+      assert.equal(st.stageResults['2-2']?.status, '未実行');
+      assert.deepEqual(rig.kills, [], '観測と食い違う担当のまま、強制終了を送らない');
+    }
+  });
+
+  it('C-18: 3操作の拒否は具体的な権限の理由で判定し、起動番号は完全一致・稼働中の行で判定する', () => {
+    const ok = {
+      code: 1,
+      output: '停止の事前検査に失敗しました: 祖先ディレクトリの所有者が root または実行者ではありません: /x\n',
+    };
+    const mk = (output: string | null, code: number | null = 1) =>
+      (['stop', 'status', 'confirm-ended'] as const).map((op) => ({ op, code, output }));
+    assert.equal(judgeNegative(mk(ok.output)).ok, true);
+    // 一般的な事前検査エラー（具体的な理由なし）・見出しなしの理由だけ・node の不在などは合格にならない
+    assert.equal(judgeNegative(mk('停止の事前検査に失敗しました: ENOENT: no such file\n')).ok, false);
+    assert.equal(judgeNegative(mk('状態照会の事前検査に失敗しました: 想定外のエラー\n')).ok, false);
+    assert.equal(judgeNegative(mk('権限が不正です（期待=700, 実際=755）: /x\n')).ok, false);
+    assert.equal(judgeNegative(mk(null)).ok, false);
+    assert.equal(judgeNegative(mk(ok.output, 0)).ok, false);
+    assert.equal(judgeNegative(mk(ok.output, null)).ok, false);
+    // 1つの操作だけ欠けても合格にならない
+    const partial = mk(ok.output);
+    partial[2] = { op: 'confirm-ended', code: 1, output: null };
+    assert.equal(judgeNegative(partial).ok, false);
+
+    const line = (id: number, state: string) => `  NRK-1 枠#2(製造) CLI=codex 起動#${id} 開始=t 状態=${state}`;
+    assert.equal(drainListShowsRunning(line(12, '稼働中'), 12), true);
+    assert.equal(drainListShowsRunning(line(12, '稼働中'), 1), false, '#1 が #12 に当たらない');
+    assert.equal(drainListShowsRunning(line(1, '稼働中'), 12), false);
+    assert.equal(drainListShowsRunning(line(12, '終了待ち'), 12), false, '稼働中でなければ通さない');
+    assert.equal(drainListShowsRunning(`${line(1, '終了待ち')}\n${line(12, '稼働中')}`, 1), false);
   });
 });

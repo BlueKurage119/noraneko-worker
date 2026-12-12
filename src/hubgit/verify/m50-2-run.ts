@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -240,6 +240,11 @@ export async function runRun(env: Run50Env): Promise<number> {
     if (ev.supervisorUid !== null && sample.uid !== ev.supervisorUid) {
       throw new StopError('2-1', 'ハブのプロセスの UID が監督の UID ではありません', '実行者を確かめ、2本目を流し直す');
     }
+    // hub.pid の中身（PID・開始時刻・運転識別子）と運転行、OS の UID・開始時刻を照合する。ファイルの存在だけでは通さない
+    const idProblem = hubIdentityProblem(obs);
+    if (idProblem !== null) {
+      throw new StopError('2-1', `ハブの照合に失敗しました（${idProblem}）`, 'hub.pid と台帳を確かめ、2本目を流し直す');
+    }
     return obs;
   }
 
@@ -247,6 +252,30 @@ export async function runRun(env: Run50Env): Promise<number> {
   function hubAlive(h: HubObservation): boolean {
     const s = sampleOf(os, h.pid);
     return s !== null && s.lstart === h.startedAt;
+  }
+
+  // 操作の直前の照合：hub.pid・台帳の運転行（閉じていない）・OS の UID と開始時刻が、観測したハブと一致するか。
+  // 一致しなければ、その理由を返す（null なら一致）
+  function hubIdentityProblem(h: HubObservation): string | null {
+    const s = sampleOf(os, h.pid);
+    if (s === null) return 'OS にそのプロセスが見えません';
+    if (s.lstart !== h.startedAt) return 'OS の開始時刻が観測と一致しません';
+    if (ev.supervisorUid === null || s.uid !== ev.supervisorUid) return 'OS の UID が監督の UID ではありません';
+    let rec: { pid?: unknown; process_started_at?: unknown; hub_run_id?: unknown };
+    try {
+      rec = JSON.parse(readFileSync(paths.hubPid, 'utf8')) as typeof rec;
+    } catch {
+      return 'hub.pid を読めません';
+    }
+    if (rec.pid !== h.pid || rec.process_started_at !== h.startedAt || rec.hub_run_id !== h.hubRunId) {
+      return 'hub.pid の PID・開始時刻・運転識別子が観測と一致しません';
+    }
+    const run = ledger.hubRunByPid(h.pid);
+    if (run === undefined || run.id !== h.hubRunId || run.process_started_at !== h.startedAt) {
+      return '台帳の運転行が観測と一致しません';
+    }
+    if (run.clean_exit_at !== null || run.interrupted_at !== null) return '台帳の運転行が既に閉じています';
+    return null;
   }
 
   async function portsRefused(): Promise<{ mcp: PortProbe; ui: PortProbe }> {
@@ -350,7 +379,8 @@ export async function runRun(env: Run50Env): Promise<number> {
       }
       const workNo = st.workNoA;
       // b. 設計の納品、設計承認の判子、製造の起動と試験用の子の出現
-      if (ev.build1 === null) {
+      // 観測が揃っていない記録（子が見えずに止まった物）は、流し直しで飛ばさず、取り直す
+      if (ev.build1 === null || ev.build1.osLeader === null || !ev.build1.childSeen) {
         const awaiting = await waitFor(
           '設計承認の依頼',
           limitMs(STAGE_LIMIT_MIN_50['2-design']),
@@ -399,12 +429,41 @@ export async function runRun(env: Run50Env): Promise<number> {
       }
       // c. 子ハブだけを強制終了（同じプロセスと確かめてから）
       if (hub1.killedAt === null) {
-        if (!hubAlive(hub1))
+        const idProblem = hubIdentityProblem(hub1);
+        if (idProblem !== null)
           throw new StopError(
             '2-2',
-            `強制終了の前に、ハブ（PID ${hub1.pid}）が同じプロセスとして見つかりません`,
+            `強制終了の前に、ハブ（PID ${hub1.pid}）が同じプロセスとして見つかりません（${idProblem}）`,
             '台帳とハブのログを確かめ、必要なら別の回にする',
           );
+        // 強制終了の前に、観測した製造担当（受注者 UID・PGID・開始時刻）と試験用の子が、いまも見えること
+        const b1 = ev.build1;
+        const nowObs =
+          b1 === null
+            ? null
+            : observeLaunchGroup(
+                os,
+                {
+                  launchId: b1.launchId,
+                  pgid: b1.ledgerPgid,
+                  pgStartedAt: b1.ledgerPgStartedAt,
+                  osUser: b1.ledgerOsUser,
+                },
+                now,
+              );
+        if (
+          nowObs === null ||
+          nowObs.osLeader === null ||
+          !nowObs.childSeen ||
+          nowObs.osLeader.lstart !== b1?.ledgerPgStartedAt ||
+          nowObs.osLeader.uid !== ev.workerUid
+        ) {
+          throw new NotRunStop(
+            '2-2',
+            '強制終了の前に、製造担当（受注者 UID）と試験用の子が、観測したとおりに見えません',
+            '製造担当の様子を確かめ、1本目を --new-round で流して別の回にする',
+          );
+        }
         killPid(hub1.pid, 'SIGKILL');
         hub1.killedAt = now().toISOString();
         save();
