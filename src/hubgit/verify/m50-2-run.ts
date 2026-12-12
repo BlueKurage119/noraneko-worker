@@ -381,13 +381,19 @@ export async function runRun(env: Run50Env): Promise<number> {
       // b. 設計の納品、設計承認の判子、製造の起動と試験用の子の出現
       // 観測が揃っていない記録（子が見えずに止まった物）は、流し直しで飛ばさず、取り直す
       if (ev.build1 === null || ev.build1.osLeader === null || !ev.build1.childSeen) {
+        // 判子が既に押されて製造が始まっていれば（流し直し）、判子を待たずに製造の観測へ進む
+        let approvedAlready = false;
         const awaiting = await waitFor(
           '設計承認の依頼',
           limitMs(STAGE_LIMIT_MIN_50['2-design']),
-          () => ledger.ticketState(workNo) === 'awaiting_design_approval',
+          () => {
+            if (ledger.ticketState(workNo) === 'awaiting_design_approval') return true;
+            approvedAlready = ledger.openLaunch(workNo, 'build') !== undefined;
+            return approvedAlready;
+          },
           () => `：状態=${ledger.ticketState(workNo) ?? '（なし）'}`,
         );
-        if (awaiting) {
+        if (awaiting && !approvedAlready) {
           // 判子の後は製造がすぐ始まる。Enter を待つ間に納品まで進まないよう、判子は台帳で気づく（監督の判断 2026-12-13、案1）
           io.out(
             `監督の操作：判子の画面で、作業番号 ${workNo} の設計書を読み、設計承認の判子を押す。押されたら、このスクリプトが台帳で気づいて先へ進みます（Enter は要りません）。判子の後は、製造の観測と子ハブの強制終了まで、このスクリプトが続けて行います`,
@@ -395,7 +401,11 @@ export async function runRun(env: Run50Env): Promise<number> {
           const stamped = await waitFor(
             '設計承認の判子',
             limitMs(STAGE_LIMIT_MIN_50['2-approval']),
-            () => ledger.ticketState(workNo) !== 'awaiting_design_approval',
+            () => {
+              // 台帳を読めない回（状態が無い）は、判子が押されたと数えない
+              const state = ledger.ticketState(workNo);
+              return state !== undefined && state !== 'awaiting_design_approval';
+            },
             () => `：状態=${ledger.ticketState(workNo) ?? '（なし）'}`,
           );
           if (!stamped)
@@ -427,10 +437,11 @@ export async function runRun(env: Run50Env): Promise<number> {
         // 起動が終わった（納品などで）ときは、上限まで待たずに止まる
         let launchEnded = false;
         const seen = await waitFor('試験用の子（開始印）の出現', limitMs(STAGE_LIMIT_MIN_50['2-build']), () => {
-          obs = observeLaunchGroup(os, l, now);
-          if (obs.osLeader !== null && obs.childSeen) return true;
+          // 起動の終わりを先に見る（終わった起動のプロセスが残っていても、それを根拠に強制終了しない）
           launchEnded = (ledger.launchById(l.launchId)?.ended_at ?? null) !== null;
-          return launchEnded;
+          if (launchEnded) return true;
+          obs = observeLaunchGroup(os, l, now);
+          return obs.osLeader !== null && obs.childSeen;
         });
         ev.build1 = obs;
         save();
@@ -471,6 +482,8 @@ export async function runRun(env: Run50Env): Promise<number> {
               );
         if (
           nowObs === null ||
+          b1 === null ||
+          (ledger.launchById(b1.launchId)?.ended_at ?? null) !== null ||
           nowObs.osLeader === null ||
           !nowObs.childSeen ||
           nowObs.osLeader.lstart !== b1?.ledgerPgStartedAt ||
@@ -660,16 +673,26 @@ export async function runRun(env: Run50Env): Promise<number> {
       }
       const l = { launchId: l2.id, pgid: l2.pgid, pgStartedAt: l2.pg_started_at, osUser: l2.os_user };
       let obs = observeLaunchGroup(os, l, now);
-      const seen = await waitFor('再開後の担当の観測', limitMs(STAGE_LIMIT_MIN_50['2-resume']), () => {
+      // 段2-5 の stop の前提：再開後の起動にも試験用の子が見えること（包みが働いている証拠）。起動が先に終われば未実行
+      let ended2 = false;
+      const seen = await waitFor('再開後の担当と試験用の子の観測', limitMs(STAGE_LIMIT_MIN_50['2-resume']), () => {
+        ended2 = (ledger.launchById(l.launchId)?.ended_at ?? null) !== null;
+        if (ended2) return true;
         obs = observeLaunchGroup(os, l, now);
-        return obs.osLeader !== null;
+        return obs.osLeader !== null && obs.childSeen;
       });
       ev.build2 = obs;
       save();
+      if (ended2)
+        throw new NotRunStop(
+          '2-4',
+          '再開後の担当が、試験用の子とともに観測される前に終わりました（stop の時点で稼働していることを確かめられません）',
+          '1本目を --new-round で流して別の回にする',
+        );
       if (!seen)
         throw new StopError(
           '2-4',
-          '再開後の新しい起動のグループを、OS で観測できませんでした',
+          '再開後の新しい起動のグループと試験用の子を、OS で観測できませんでした',
           '担当の様子を確かめ、2本目を流し直す',
         );
       return `起動 ${build1.launchId} の終了確認（UID ${ev.confirm?.confirmedByUid}）の後、再開し、新しい起動 ${l.launchId} を受注者 UID ${obs.osLeader?.uid} で観測した`;

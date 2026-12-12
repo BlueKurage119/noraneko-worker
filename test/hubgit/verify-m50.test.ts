@@ -8,8 +8,10 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -825,7 +827,7 @@ describe('Issue 50 C-18：2本目・3本目', () => {
     assert.equal(after.finished, true);
     // 片付けの案内は、包みにも触れる（控えを確かめられないこの代役では、戻す行も消す行も示さない）
     assert.match(text, /m50-codex-wrapper/);
-    assert.equal(text.includes(codexWrapperRemoveLine(m50Paths(rig.area.layout, 1))), false);
+    assert.equal(text.includes(codexWrapperRemoveLine(rig.area.layout, m50Paths(rig.area.layout, 1))), false);
     const results = readdirSync(rig.area.layout.M12.hubHome).filter((n) => n.startsWith('m50-result-r1-'));
     assert.equal(results.length, 1);
     // 流し直しても結果を上書きしない
@@ -1006,9 +1008,10 @@ describe('Issue 50 C-18：2本目・3本目', () => {
           }, 2500);
         }
       };
+      // 子の待ちの上限は 30分×0.01＝18秒。終わりを検知しなければ、10秒の内には止まらない
       const startedAt = Date.now();
-      assert.equal(await runRun(runOptions(rig)), 1);
-      assert.ok(Date.now() - startedAt < 20_000, '上限（30分）まで待たない');
+      assert.equal(await runRun(runOptions(rig, { limitScale: 0.01 })), 1);
+      assert.ok(Date.now() - startedAt < 10_000, '上限まで待たない');
       const st = readState50(rig.area.layout.FILES.state) as M50State;
       assert.equal(st.stageResults['2-2']?.status, '未実行');
       assert.deepEqual(rig.kills, []);
@@ -1151,10 +1154,32 @@ describe('Issue 50 C-18：2本目・3本目', () => {
     chmodSync(paths.codexWrapper, 0o775);
     assert.match(codexWrapperProblem(area.layout, paths, uid) ?? '', /0755 ではありません/);
     chmodSync(paths.codexWrapper, 0o755);
-    writeFileSync(paths.codexWrapper, codexWrapperContent('/usr/local/bin/node', '/bin/false'));
+    const node = realpathSync(process.execPath);
+    writeFileSync(paths.codexWrapper, codexWrapperContent(node, '/bin/false'));
     assert.match(codexWrapperProblem(area.layout, paths, uid) ?? '', /控え/);
+    writeFileSync(paths.codexWrapper, codexWrapperContent('/nonexistent/node', '/bin/true'));
+    assert.match(codexWrapperProblem(area.layout, paths, uid) ?? '', /Node.js/);
+    // 特殊ビット付き・シンボリックリンクは受け付けない
+    writeFileSync(paths.codexWrapper, codexWrapperContent(node, '/bin/true'));
+    assert.equal(codexWrapperProblem(area.layout, paths, uid), null);
+    chmodSync(paths.codexWrapper, 0o4755);
+    assert.match(codexWrapperProblem(area.layout, paths, uid) ?? '', /0755 ではありません/);
+    chmodSync(paths.codexWrapper, 0o755);
+    const real = `${paths.codexWrapper}.real`;
+    renameSync(paths.codexWrapper, real);
+    symlinkSync(real, paths.codexWrapper);
+    assert.match(codexWrapperProblem(area.layout, paths, uid) ?? '', /通常ファイルではありません/);
+    rmSync(paths.codexWrapper);
+    renameSync(real, paths.codexWrapper);
     writeFileSync(paths.codexWrapper, '#!/bin/sh\nexec /bin/true "$@"\n');
     assert.match(codexWrapperProblem(area.layout, paths, uid) ?? '', /決めた形ではありません/);
-    assert.equal(codexWrapperRemoveLine(paths), `sudo rm -f ${paths.codexWrapper}`);
+    // 消す行：設定がまだ包みを向いていれば消さずに失敗し、戻した後なら消す
+    const rm = codexWrapperRemoveLine(area.layout, paths);
+    assert.deepEqual(shellLineProblems(rm), [], rm);
+    assert.notEqual(spawnSync('/bin/sh', ['-c', rm.slice('sudo '.length)]).status, 0);
+    assert.ok(existsSync(paths.codexWrapper));
+    writeFileSync(M12.launcherConfig, JSON.stringify(cfg));
+    assert.equal(spawnSync('/bin/sh', ['-c', rm.slice('sudo '.length)]).status, 0);
+    assert.equal(existsSync(paths.codexWrapper), false);
   });
 });

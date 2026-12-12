@@ -1,5 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
+import {
+  accessSync,
+  existsSync,
+  constants as fsConstants,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+} from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { type ProcessInfo, parsePsOutput } from '../../launcher/process-group.ts';
@@ -748,9 +757,9 @@ export function codexWrapperSudoLines(layout: M12Layout, paths: M50Paths): strin
   ];
 }
 
-// 包みを消す行（3本目の戻しの行の後に流す）
-export function codexWrapperRemoveLine(paths: M50Paths): string {
-  return `sudo rm -f ${paths.codexWrapper}`;
+// 包みを消す行（3本目の戻しの行の後に流す）。設定がまだ包みを向いていれば（戻しに失敗した）、消さずに終了コード1で止まる
+export function codexWrapperRemoveLine(layout: M12Layout, paths: M50Paths): string {
+  return `sudo /bin/sh -c 'if grep -qF "$2" "$1"; then echo "not removed: the launcher config still points to the wrapper" >&2; exit 1; fi; rm -f "$2"' sh ${layout.M12.launcherConfig} ${paths.codexWrapper}`;
 }
 
 // 段1-2 の sudo の行の後の確かめ：設定が包みを向き、包みは root 所有の 0755 で、本物の codex（控えの値）を exec する
@@ -768,18 +777,25 @@ export function codexWrapperProblem(layout: M12Layout, paths: M50Paths, ownerUid
     return '起動係の設定か控えを読めません';
   }
   if (cfgExe !== paths.codexWrapper) return `起動係の設定の codex の実行口が包みを向いていません（${String(cfgExe)}）`;
-  let st: ReturnType<typeof statSync>;
+  let st: ReturnType<typeof lstatSync>;
   try {
-    st = statSync(paths.codexWrapper);
+    // 包みそのものを見る（シンボリックリンクをたどらない）
+    st = lstatSync(paths.codexWrapper);
   } catch {
     return `包み ${paths.codexWrapper} がありません`;
   }
   if (!st.isFile()) return `包み ${paths.codexWrapper} が通常ファイルではありません`;
   if (st.uid !== ownerUid) return `包み ${paths.codexWrapper} の持ち主が root ではありません`;
-  if ((st.mode & 0o777) !== 0o755)
-    return `包み ${paths.codexWrapper} の権限が 0755 ではありません（${(st.mode & 0o777).toString(8)}）`;
+  // 特殊ビット（setuid など）も含めて 0755 であること
+  if ((st.mode & 0o7777) !== 0o755)
+    return `包み ${paths.codexWrapper} の権限が 0755 ではありません（${(st.mode & 0o7777).toString(8)}）`;
   const parsed = parseCodexWrapper(readFileSync(paths.codexWrapper, 'utf8'));
   if (parsed === null) return `包み ${paths.codexWrapper} の中身が、決めた形ではありません`;
+  try {
+    accessSync(parsed.node, fsConstants.X_OK);
+  } catch {
+    return `包みが使う Node.js（${parsed.node}）を実行できません`;
+  }
   if (parsed.codex !== realExe) return '包みが exec する codex が、控え（書換え前の設定）の codex の実行口と違います';
   return null;
 }

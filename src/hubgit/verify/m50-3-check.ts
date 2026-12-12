@@ -226,7 +226,7 @@ export async function runCheck(env: Check50Env): Promise<number> {
     '片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で1行ずつ流してください。この回の起動係の設定の控えを戻す行だけを示します）：',
   );
   // 設定を控えへ戻すと codex の実行口も本物へ戻るので、その後に包みを消す
-  if (restorable) showSudoBlock(io, [backupRestoreLine(layout), codexWrapperRemoveLine(paths)]);
+  if (restorable) showSudoBlock(io, [backupRestoreLine(layout), codexWrapperRemoveLine(layout, paths)]);
   else
     io.out(
       `起動係の設定を戻す行と、包み（${paths.codexWrapper}）を消す行は示しません（設定が変わっている、又は控えを確かめられません。監督が確かめて戻し、設定が包みを向いていないことを確かめてから包みを消す）`,
