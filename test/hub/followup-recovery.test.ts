@@ -1450,3 +1450,66 @@ describe('Issue 50 C-12〜C-16：納品後処理の回復・移行・遷移停�
     }
   });
 });
+
+describe('Issue 50 レビュー2：run-checks の呼出し後に終了を確認できない失敗', () => {
+  for (const c of [
+    { name: 'internal の応答', code: 'internal', unconfirmed: true },
+    { name: '呼出しの例外', code: 'throw', unconfirmed: true },
+    { name: '生成前と確認できる拒否（precondition）', code: 'precondition', unconfirmed: false },
+  ] as const) {
+    it(`C-13: ${c.name}では、検査行の interrupted_at ${c.unconfirmed ? 'を記録し、確認までは同じ納品の再検査と再開を止める' : 'を記録しない'}`, async () => {
+      const env = await createRestartableEnv();
+      try {
+        const { workNo, buildLaunch } = await setupToBuildLaunch(env, `c13_rc_${c.code}`);
+        const connB = await connectInMemoryMcp(env.hub, buildLaunch.token, ORCH_TOK);
+        await callMcpTool(connB.client, 'claim_contract', { idempotency_key: nextKey(env, 'bc_rc') });
+        env.launcher.setCloneHead(buildLaunch.clonePath, COMMIT_DESIGN_1_DELIV);
+        env.launcher.nextDeliveryMap.set(COMMIT_DESIGN_1_DELIV, COMMIT_BUILD_1_DELIV);
+        env.launcher.runChecks = async () => {
+          if (c.code === 'throw') throw new Error('接続が切れました');
+          return { ok: false, error: { code: c.code, message: '試験用' } };
+        };
+        await callMcpTool(connB.client, 'submit_deliverable', {
+          idempotency_key: nextKey(env, 'bd_rc'),
+          target_commit: COMMIT_DESIGN_1_DELIV,
+          report: { summary: 'RC', refs: [], verification_done: [], not_verified: [], subagents_used: false },
+        });
+        await connB.close();
+        buildLaunch.resolveExit?.({ type: 'exit', code: 0, signal: null });
+        await env.hub.jobs.drainJobs();
+
+        const run = env.hub.db
+          .prepare(
+            `SELECT cr.id, cr.interrupted_at, cr.ended_at, cr.all_required_ok FROM check_runs cr
+             JOIN tickets t ON t.id = cr.ticket_id WHERE t.work_no = ?`,
+          )
+          .get(workNo) as {
+          id: number;
+          interrupted_at: string | null;
+          ended_at: string | null;
+          all_required_ok: number | null;
+        };
+        assert.ok(run.ended_at !== null);
+        assert.equal(run.all_required_ok, null);
+        assert.equal(run.interrupted_at !== null, c.unconfirmed);
+        const t = env.hub.db.prepare('SELECT state FROM tickets WHERE work_no = ?').get(workNo) as { state: string };
+        assert.equal(t.state, 'paused');
+        const stage = env.hub.db
+          .prepare("SELECT detail FROM operation_log WHERE operation = 'delivery_followup' AND result = 'rejected'")
+          .get() as { detail: string };
+        assert.equal(JSON.parse(stage.detail).stage, c.unconfirmed ? 'checks_interrupted' : 'checks');
+
+        if (c.unconfirmed) {
+          // 終了確認の前は再開できない（検査番号付きの checks_unfinished）
+          const res = await resumeTicket(env.hub, nextKey(env, 'resume_rc'), workNo);
+          assert.equal(res.outcome, 'rejected', JSON.stringify(res));
+          if (res.outcome === 'rejected') {
+            assert.equal(res.rejection.condition, 'checks_unfinished');
+          }
+        }
+      } finally {
+        await closeTestEnv(env);
+      }
+    });
+  }
+});

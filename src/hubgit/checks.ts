@@ -116,6 +116,15 @@ function writePrivateLogFile(targetPath: string, data: Buffer): void {
   }
 }
 
+// run-checks の呼出しの後に、検査プロセスの終了を確認できなかった失敗（呼出しの例外、internal の応答）。
+// 呼出しの前の検証エラーや、生成前と確認できる起動係の拒否は、この型にしない（設計 2.7 の 5）
+export class ChecksEndUnconfirmedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ChecksEndUnconfirmedError';
+  }
+}
+
 export async function runChecksAndSaveLogs(options: {
   launcher: LauncherPort;
   logRoot: string;
@@ -159,8 +168,17 @@ export async function runChecksAndSaveLogs(options: {
   }
   const req = parsedReq.data;
 
-  const res = await options.launcher.runChecks(req);
+  let res: Awaited<ReturnType<LauncherPort['runChecks']>>;
+  try {
+    res = await options.launcher.runChecks(req);
+  } catch {
+    throw new ChecksEndUnconfirmedError('run-checks の呼出しが例外で終わりました');
+  }
   if (!res.ok) {
+    // internal は検査の開始後にも返るので、終了を確認できない扱いにする。ほかの拒否は開始前の失敗
+    if (res.error.code === 'internal') {
+      throw new ChecksEndUnconfirmedError(`検査の実行に失敗しました: ${res.error.code}`);
+    }
     throw new Error(`検査の実行に失敗しました: ${res.error.code}`);
   }
 

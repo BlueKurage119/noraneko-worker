@@ -18,7 +18,12 @@ import {
   WakeRequestRow,
 } from '../contracts/ledger-schema.ts';
 import type { HubGitPort, LauncherPort, LaunchStopOutcome, MergeEvidence } from '../contracts/ports.ts';
-import { LAUNCH_OUTPUT_DIR_NAME, LaunchOutputWriter, runChecksAndSaveLogs } from '../hubgit/index.ts';
+import {
+  ChecksEndUnconfirmedError,
+  LAUNCH_OUTPUT_DIR_NAME,
+  LaunchOutputWriter,
+  runChecksAndSaveLogs,
+} from '../hubgit/index.ts';
 import { generateTokenPair, type RandomBytesFn } from './auth.ts';
 import { buildCheckRunViews } from './board.ts';
 import { sha256Hex } from './chain.ts';
@@ -1055,8 +1060,15 @@ export class JobCoordinator {
               run_id: runId,
             },
           });
-        } catch {
-          this.recordCheckInfraFailure(runId, ticket.id, deliveryId, 'run_checks_failed', this.deps.now());
+        } catch (err) {
+          this.recordCheckInfraFailure(
+            runId,
+            ticket.id,
+            deliveryId,
+            err instanceof ChecksEndUnconfirmedError ? 'run_checks_end_unconfirmed' : 'run_checks_failed',
+            this.deps.now(),
+            err instanceof ChecksEndUnconfirmedError,
+          );
           return;
         }
 
@@ -1334,10 +1346,15 @@ export class JobCoordinator {
     deliveryId: number,
     condition: string,
     endAt: IsoTime,
+    endUnconfirmed = false,
   ): void {
     let otherOpenLaunches: LaunchRow[] = [];
     withImmediateTransaction(this.deps.db, () => {
-      this.deps.db.prepare('UPDATE check_runs SET all_required_ok = NULL, ended_at = ? WHERE id = ?').run(endAt, runId);
+      // 呼出し後に終了を確認できない場合は、中断検査と同じに interrupted_at も記録する（設計 2.7 の 5）。
+      // 監督が confirm-ended で終了確認を記録するまで、同じ納品の再検査と再開を止める
+      this.deps.db
+        .prepare('UPDATE check_runs SET all_required_ok = NULL, ended_at = ?, interrupted_at = ? WHERE id = ?')
+        .run(endAt, endUnconfirmed ? endAt : null, runId);
       recordOperationLog(this.deps.db, {
         at: endAt,
         callerKind: 'hub',
@@ -1352,7 +1369,7 @@ export class JobCoordinator {
         deliveryId,
         ticketId,
         phase: 'build',
-        stage: 'checks',
+        stage: endUnconfirmed ? 'checks_interrupted' : 'checks',
         condition,
         checkRunId: runId,
         at: endAt,
@@ -1370,7 +1387,9 @@ export class JobCoordinator {
         authorKind: 'hub',
         authorRef: 'hub',
         to: ['orchestrator', 'supervisor'],
-        summary: `検査 #${runId} の実行基盤で失敗が発生したため一時停止しました（${condition}）`,
+        summary: endUnconfirmed
+          ? `検査 #${runId} の終了を確認できないため一時停止しました（${condition}）。ハブ機で検査プロセスの終了を確かめ、confirm-ended --check-run-id ${runId} で終了確認を記録してください`
+          : `検査 #${runId} の実行基盤で失敗が発生したため一時停止しました（${condition}）`,
         refs: [],
         at: endAt,
       });
