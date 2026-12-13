@@ -750,10 +750,15 @@ export function buildOrchestratorInstructions(
   ].join('\n');
 }
 
-// 統括を起動する1行（docs/setup/e2e-run.md 3.1 節と同じ形。認証の中身は表示しない）
+// 試験の統括に使うモデル（監督の要望 2026-12-13：試験では Opus 以下を明示し、既定のモデルに任せない）
+export const ORCHESTRATOR_MODEL = 'claude-opus-5-5';
+
+// 統括を起動する1行（docs/setup/e2e-run.md 3.1 節の形に、次の2つを足したもの。認証の中身は表示しない）。
+// 権限は既定のモードのまま、hub の MCP の道具だけを承認なしにする（--allowedTools mcp__hub。Bash などは承認を残す）。
+// モデルは ORCHESTRATOR_MODEL を明示する（監督の要望 2026-12-13。Issue 50 設計書 4.2）
 export function orchestratorLaunchLine(layout: M12Layout = DEFAULT_LAYOUT): string {
   const { M12, FILES } = layout;
-  return `cd ${M12.testRepo} && set +x && CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 NRK_ORCHESTRATOR_TOKEN="$(cat ${FILES.orchestratorToken})" claude --mcp-config ${FILES.orchestratorMcp} --strict-mcp-config --setting-sources user --permission-mode default`;
+  return `cd ${M12.testRepo} && set +x && CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 NRK_ORCHESTRATOR_TOKEN="$(cat ${FILES.orchestratorToken})" claude --mcp-config ${FILES.orchestratorMcp} --strict-mcp-config --setting-sources user --permission-mode default --allowedTools mcp__hub --model ${ORCHESTRATOR_MODEL}`;
 }
 
 // ---- 以降は、3本（と Issue 28 の確認スクリプト）が使う共通の部品（設計書 2.7） ----

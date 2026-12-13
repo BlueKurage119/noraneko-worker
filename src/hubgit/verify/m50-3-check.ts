@@ -36,7 +36,7 @@ import {
   type OsView,
   readState50,
   sampleOf,
-  workAreaMoveLines,
+  showWorkAreaMoveLines,
   workEvidenceRoot,
   writeState50,
 } from './m50-common.ts';
@@ -127,6 +127,8 @@ export async function runCheck(env: Check50Env): Promise<number> {
   beginStage(statePath, st, '3-2', now());
   const problems: string[] = [];
   const residual: string[] = [];
+  // ps を読めないときは、ハブが終わったとは数えない（作業領域を移す行も示さない）
+  if (os.listProcesses() === null) problems.push('ps を読めず、試験用のハブの終了を確かめられない');
   for (const h of ev.hubs) {
     const s = sampleOf(os, h.pid);
     if (s !== null && s.lstart === h.startedAt) {
@@ -228,7 +230,7 @@ export async function runCheck(env: Check50Env): Promise<number> {
   // 片付けの案内（表示だけ。以前の回の領域や共有の作業領域を消す行は示さない。作業領域の残りは移す）
   const restorable = backupRestorable(layout, st);
   io.out(
-    '片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で上から1行ずつ流してください。示すのは、この回の起動係の設定を戻す行、包みを消す行、作業領域の残りを移す行です。何かを消す行は示しません）：',
+    '片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で上から1行ずつ流してください。示すのは、この回の起動係の設定を戻す行、設定を戻した後に包みを消す行、作業領域の残りを移す行です。共有の作業領域や以前の回の領域を消す行は示しません）：',
   );
   // 設定を控えへ戻すと codex の実行口も本物へ戻るので、その後に包みを消す
   if (restorable) showSudoBlock(io, [backupRestoreLine(layout), codexWrapperRemoveLine(layout, paths)]);
@@ -244,7 +246,7 @@ export async function runCheck(env: Check50Env): Promise<number> {
       io.out(
         `共有の作業領域の残りを、消さずに証拠の置き場（${dest}）へ移す行です。上の一覧の名前が、この回の物だけであることを確かめてから流してください。普段のハブで動かしているチケットの物があれば、移さずに止めて、首席へ知らせてください。次の回の1本目は、残りがあると止まります：`,
       );
-      showSudoBlock(io, workAreaMoveLines(layout, dest));
+      showWorkAreaMoveLines(io, layout, dest, listing.names);
     } else {
       io.out(
         '終わっていない物があるので、作業領域の残りを移す行は示しません。止まったことを確かめてから、3本目を流し直してください',

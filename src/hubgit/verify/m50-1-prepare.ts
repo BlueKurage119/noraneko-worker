@@ -68,9 +68,12 @@ import {
 // 流し直しても、以前の回の結果・台帳・領域を消さない。済んだ段は飛ばし、未完了の段から続ける
 
 // 試験の編成：設計は Claude Code の default（Anthropic）、製造と検収は既定のまま
+// 設計は Claude Code。モデルは既定に任せず、Opus 以下を明示する（監督の要望 2026-12-13。既定は高価なモデルになりうる）。
+// 1本目の sudo の行が、起動係の設定の claude の models にこのモデルを足す
+export const M50_DESIGN_MODEL = 'claude-opus-5-5';
 export const M50_ROSTER: VerifyRoster = {
   ...DEFAULT_ROSTER,
-  design: { cli: 'claude', model: 'default', model_vendor: 'anthropic' },
+  design: { cli: 'claude', model: M50_DESIGN_MODEL, model_vendor: 'anthropic' },
 };
 
 const README_FIRST_LINE = '# m50 の試験用のリポジトリ';
@@ -338,6 +341,8 @@ async function stage12(ctx: Ctx): Promise<void> {
     ctx.archiveOnPersist = null;
   }
   ctx.persist = true;
+  // 前の回の結果に名前を付けた直後に、この回の結果を書く（この後で止まっても、回の番号を失わない）
+  writeState50(FILES.state, ctx.state);
   // 基の領域ができたので、段1-1 で確かめていなければ、ここで共有の作業領域の残りを確かめる（止まっても、この回の続きから流し直せる）
   await inspectWorkAreaOnce(ctx, '1-2');
 

@@ -1107,15 +1107,56 @@ export function workEvidenceRoot(layout: M12Layout): string {
   return path.join(path.dirname(layout.M12.workRoot), 'noraneko-work-evidence');
 }
 
-// 共有の clones・launches・checks の直下を、証拠の置き場 dest へ移す行（監督が1行ずつ流す）。
-// 移し先に同じ名前の物があれば mv は上書きせずに失敗するので、流し直しても証拠は壊れない
-export function workAreaMoveLines(layout: M12Layout, dest: string): string[] {
+// 移す行に載せられる名前（シェルの引用の中で展開されない文字だけ）
+const WORK_ITEM_SAFE = /^[A-Za-z0-9._-]+$/;
+
+// 共有の clones・launches・checks の直下のうち、一覧で確かめた物（names。作業の根からの名前）だけを、証拠の置き場 dest へ
+// 移す行（監督が1行ずつ流す）。一覧の後にできた物は移さない。1項目に1行で、移し先に同じ名前の物（ファイル・リンクを含む）が
+// あれば、移さずに失敗（終了コード1）する。証拠を上書きしない。載せられない名前は unsafe に返す（監督が手で移す）
+export function workAreaMoveLines(
+  layout: M12Layout,
+  dest: string,
+  names: readonly string[],
+): { lines: string[]; unsafe: string[] } {
   const root = layout.M12.workRoot;
-  const dirs = ['clones', 'launches', 'checks'] as const;
-  return [
-    `sudo mkdir -p ${dirs.map((d) => `${dest}/${d}`).join(' ')}`,
-    ...dirs.map((d) => `sudo find ${root}/${d} -mindepth 1 -maxdepth 1 -exec mv {} ${dest}/${d}/ \\;`),
-  ];
+  const dirs = ['clones', 'launches', 'checks'];
+  const items: Array<[string, string]> = [];
+  const unsafe: string[] = [];
+  for (const name of names) {
+    const [d, n] = name.split('/');
+    if (d === undefined || n === undefined || !dirs.includes(d)) {
+      if (!unsafe.includes(name)) unsafe.push(name);
+      continue;
+    }
+    if (!WORK_ITEM_SAFE.test(n) || n === '.' || n === '..') {
+      if (!unsafe.includes(`${d}/${n}`)) unsafe.push(`${d}/${n}`);
+      continue;
+    }
+    if (!items.some(([a, b]) => a === d && b === n)) items.push([d, n]);
+  }
+  if (items.length === 0) return { lines: [], unsafe };
+  const used = dirs.filter((d) => items.some(([a]) => a === d));
+  return {
+    lines: [
+      `sudo mkdir -p ${used.map((d) => `${dest}/${d}`).join(' ')}`,
+      ...items.map(
+        ([d, n]) =>
+          `sudo /bin/sh -c 'if [ -e "\${2}" ] || [ -L "\${2}" ]; then echo "not moved: \${2} already exists" >&2; exit 1; fi; mv "\${1}" "\${2}"' sh ${root}/${d}/${n} ${dest}/${d}/${n}`,
+      ),
+    ],
+    unsafe,
+  };
+}
+
+// 移す行を示す。載せられない名前があれば、その名前と、手で移すことを示す
+export function showWorkAreaMoveLines(io: M12Io, layout: M12Layout, dest: string, names: readonly string[]): void {
+  const { lines, unsafe } = workAreaMoveLines(layout, dest, names);
+  if (unsafe.length > 0) {
+    io.out(
+      `次の名前は、移す行に載せられません。中身を確かめ、監督が手で ${dest} の下へ移してください：${unsafe.join('、')}`,
+    );
+  }
+  if (lines.length > 0) showSudoBlock(io, lines);
 }
 
 // 一覧を取る1行を示して Enter を待ち、読む
@@ -1148,7 +1189,9 @@ export async function inspectWorkArea50(io: M12Io, layout: M12Layout, stage: str
   io.out(
     `中身を見る行で確かめてから、残りを消さずに証拠の置き場（${dest}）へ移してください。普段のハブで動かしているチケットの物があれば、移さずに止めて、首席へ知らせてください。`,
   );
-  showSudoBlock(io, [workAreaViewLine(layout), ...workAreaMoveLines(layout, dest)]);
+  showSudoBlock(io, [workAreaViewLine(layout)]);
+  io.out('移す行（上の一覧の名前だけを、1つずつ移します。移し先に同じ名前があれば、移さずに失敗します）：');
+  showWorkAreaMoveLines(io, layout, dest, listing.names);
   throw new StopError(stage, '共有の作業領域に残りがあります', '上の行で残りを移してから、1本目を流し直す');
 }
 

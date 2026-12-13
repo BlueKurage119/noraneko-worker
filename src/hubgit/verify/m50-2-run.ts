@@ -82,6 +82,9 @@ export interface Run50Env {
   nodePath?: string;
 }
 
+// hubIdentityProblem が、ps を読めなかったときに返す理由（止まったとは数えない）
+const PS_UNREADABLE = 'ps を読めず、確かめられません';
+
 function minimalEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const k of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR']) {
@@ -185,7 +188,7 @@ export async function runRun(env: Run50Env): Promise<number> {
     for (;;) {
       if (guard !== undefined && Date.now() - lastGuard >= guardMs) {
         lastGuard = Date.now();
-        requireLiveHub(guard.stage, guard.hub);
+        requireLiveHub(guard.stage, guard.hub, 'wait');
       }
       if (check()) return true;
       const t = Date.now();
@@ -274,11 +277,23 @@ export async function runRun(env: Run50Env): Promise<number> {
     }
   }
 
-  // 段の入口と待つ間の照合：最後に観測したハブが、同じ運転として動いていること。止まっていれば、この回は続けられない（r3）
-  // ps を読めない回は、止まったとは数えない（その段の観測が、読めないことを不合格として扱う）
-  function requireLiveHub(stage: string, hub: HubObservation | undefined): HubObservation {
-    if (hub !== undefined && os.listProcesses() === null) return hub;
+  // 段の入口と待つ間の照合：最後に観測したハブが、同じ運転として動いていること。止まっていれば、この回は続けられない（r3）。
+  // ps を読めない回は、止まったとは数えない。入口では、確かめられないまま先へ進まずに止まり（不合格。流し直せる）、
+  // 待つ間は、その回の照合を見送る（次の回で確かめる）
+  function requireLiveHub(
+    stage: string,
+    hub: HubObservation | undefined,
+    when: 'entry' | 'wait' = 'entry',
+  ): HubObservation {
     const problem = hub === undefined ? '観測したハブの記録がありません' : hubIdentityProblem(hub);
+    if (hub !== undefined && problem === PS_UNREADABLE) {
+      if (when === 'wait') return hub;
+      throw new StopError(
+        stage,
+        `ps を読めず、試験用のハブ（PID ${hub.pid}）が動いていることを確かめられません`,
+        'ps を読めるか確かめ、2本目を流し直す',
+      );
+    }
     if (hub === undefined || problem !== null) {
       throw new NotRunStop(
         stage,
@@ -298,7 +313,11 @@ export async function runRun(env: Run50Env): Promise<number> {
   // 操作の直前の照合：hub.pid・台帳の運転行（閉じていない）・OS の UID と開始時刻が、観測したハブと一致するか。
   // 一致しなければ、その理由を返す（null なら一致）
   function hubIdentityProblem(h: HubObservation): string | null {
-    const s = sampleOf(os, h.pid);
+    // ps は1回だけ読み、読めないことと、見えないことを分ける
+    const procs = os.listProcesses();
+    if (procs === null) return PS_UNREADABLE;
+    const p = procs.find((x) => x.pid === h.pid);
+    const s = p === undefined ? null : { uid: p.uid, lstart: p.lstart };
     if (s === null) return 'OS にそのプロセスが見えません';
     if (s.lstart !== h.startedAt) return 'OS の開始時刻が観測と一致しません';
     if (ev.supervisorUid === null || s.uid !== ev.supervisorUid) return 'OS の UID が監督の UID ではありません';
@@ -337,9 +356,12 @@ export async function runRun(env: Run50Env): Promise<number> {
         endStage(statePath, st, id, status, err.message, now());
         announceResult(io, id, status, err.message);
         reportStop50(err, io);
-        io.out(
-          '次にすること（流し直し）：node src/hubgit/verify/m50-2-run.ts（結果ファイルの証拠は保持され、済んだ段は飛ばして、この段から続けます）',
-        );
+        // 起動し直しの後に止まった回は、流し直しても合格まで通せないので、流し直しを勧めない（finishStop が打ち切りを示す）
+        if (ev.hubs.length < 2) {
+          io.out(
+            '次にすること（流し直し）：node src/hubgit/verify/m50-2-run.ts（結果ファイルの証拠は保持され、済んだ段は飛ばして、この段から続けます）',
+          );
+        }
         return false;
       }
       throw err;
@@ -701,6 +723,8 @@ export async function runRun(env: Run50Env): Promise<number> {
       if (ev.confirm === null) {
         const row = ledger.confirmation(build1.launchId);
         if (row === undefined) {
+          // グループの消滅を待つ間にハブが止まっていれば、終了の確認を案内しない
+          requireLiveHub('2-4', guard4.hub);
           io.out(
             '古いハブの終了と、その担当のグループの消滅を確かめました。ハブ機で、次の1行を流して、終了の確認を記録してください。',
           );
@@ -708,6 +732,7 @@ export async function runRun(env: Run50Env): Promise<number> {
             `  ${nodePath} ${mainPath} confirm-ended --hub-dir ${paths.hubDir} --launch-id ${build1.launchId} --confirmed`,
           );
           await io.askEnter('上の1行を、別の端末で流す');
+          requireLiveHub('2-4', guard4.hub);
         }
         const rec = ledger.confirmation(build1.launchId);
         if (rec === undefined)
@@ -900,31 +925,39 @@ export async function runRun(env: Run50Env): Promise<number> {
   // このスクリプトはハブの終わりを待たずに、ここで終わる（ハブを抱えたまま端末に居座らない。r3）
   async function finishStop(): Promise<number> {
     for (const p of procs.values()) p.release?.();
-    const alive = ev.hubs.filter((h) => h.killedAt === null && h.exit === null && hubAlive(h));
     io.err('2本目は、ここで終わりました（この端末で Ctrl+C を押す必要はありません）。');
     const stopLine = `node ${mainPath} stop --hub-dir ${paths.hubDir}`;
     // 起動し直したハブの終了コード（段2-5、J-03）は、そのハブを起こした2本目でしか観測できない。起動し直しの後に止まった回は、
-    // 流し直しても段2-5 が未実行になるので、打ち切って別の回にする
-    const restarted = ev.hubs.length >= 2 && !st.stageResults['2-5']?.status;
+    // どの段で止まっても、流し直して合格まで通すことはできないので、打ち切って別の回にする
+    const restarted = ev.hubs.length >= 2;
+    const open = ev.hubs.filter((h) => h.killedAt === null && h.exit === null);
+    const alive = open.filter((h) => h.startedAt !== null && hubAlive(h));
+    // 開始時刻を記録できなかったハブ（起動の照合の途中で止まった物）は、動いているかをこのスクリプトでは確かめられない
+    const unknown = open.filter((h) => h.startedAt === null);
     for (const h of alive) {
       io.err(
         `試験用のハブ（PID ${h.pid}）は、止めずに動かしたままです。ハブは別のプロセスグループで動いているので、この端末のキー操作はハブに届きません。`,
       );
-      if (restarted) {
-        io.err(
-          '・この回は、起動し直しの後に止まりました。起動し直したハブの終了コード（段2-5、J-03）は、そのハブを起こした2本目でしか観測できないため、流し直しても合格まで通せません。打ち切って、別の回にしてください：',
-        );
-        io.err(`  1. ${stopLine} を流す（ハブが計画停止に入り、担当の納品の後に終わります）`);
-        io.err('  2. ハブが終わってから、node src/hubgit/verify/m50-3-check.ts を流し、示される片付けの行を流す');
-        io.err('  3. node src/hubgit/verify/m50-1-prepare.ts --new-round から流す');
-      } else {
-        io.err(
-          '・流し直すとき：上の「次にすること」をしてから、node src/hubgit/verify/m50-2-run.ts を流す（同じ端末で構いません）。動いているハブを確かめて引き継ぎ、止まった段から続けます',
-        );
-        io.err(
-          `・この回を打ち切るとき：${stopLine} を流し、ハブが終わってから node src/hubgit/verify/m50-3-check.ts を流して、示される片付けの行を流す`,
-        );
-      }
+    }
+    for (const h of unknown) {
+      io.err(
+        `試験用のハブ（PID ${h.pid}）が動いているかを、このスクリプトは確かめられませんでした。ps -p ${h.pid} で確かめてください。`,
+      );
+    }
+    if (restarted) {
+      io.err(
+        'この回は、起動し直しの後に止まりました。起動し直したハブの終了コード（段2-5、J-03）は、そのハブを起こした2本目でしか観測できないため、流し直しても合格まで通せません（上の「次にすること」より、こちらを優先してください）。打ち切って、別の回にしてください：',
+      );
+      io.err(`  1. ハブが動いていれば、${stopLine} を流す（ハブが計画停止に入り、担当の納品の後に終わります）`);
+      io.err('  2. ハブが終わってから、node src/hubgit/verify/m50-3-check.ts を流し、示される片付けの行を流す');
+      io.err('  3. node src/hubgit/verify/m50-1-prepare.ts --new-round から流す');
+    } else if (alive.length > 0 || unknown.length > 0) {
+      io.err(
+        '・流し直すとき：上の「次にすること」をしてから、node src/hubgit/verify/m50-2-run.ts を流す（同じ端末で構いません）。動いているハブを確かめて引き継ぎ、止まった段から続けます',
+      );
+      io.err(
+        `・この回を打ち切るとき：ハブが動いていれば ${stopLine} を流し、ハブが終わってから node src/hubgit/verify/m50-3-check.ts を流して、示される片付けの行を流す`,
+      );
     }
     return 1;
   }
