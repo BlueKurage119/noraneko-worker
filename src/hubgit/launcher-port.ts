@@ -77,7 +77,7 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
 
   const executable = options.executable;
   const fixedArgs = [...options.fixedArgs];
-  // まだ戻っていない launch-cli の子（閉鎖のときに releaseOutstanding で切り離す）
+  // まだ戻っていない launch-cli の子と、その中で始めたグループ終了の要求の子（閉鎖のときに releaseOutstanding で切り離す）
   const outstandingLaunches = new Set<ReturnType<typeof spawn>>();
   let released = false;
   const releaseChild = (child: ReturnType<typeof spawn>) => {
@@ -92,6 +92,7 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
     op: Op,
     req: unknown,
     maxResponseBytes: number,
+    trackForRelease = false,
   ): Promise<LauncherResult<R>> {
     const parsedReq = LauncherRequest[op].safeParse(req);
     if (!parsedReq.success) {
@@ -108,6 +109,15 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
         stdio: ['pipe', 'pipe', 'ignore'],
         windowsHide: true,
       });
+      if (trackForRelease) {
+        outstandingLaunches.add(child);
+        child.on('close', () => {
+          outstandingLaunches.delete(child);
+        });
+        if (released) {
+          releaseChild(child);
+        }
+      }
 
       const stdoutChunks: Buffer[] = [];
       let totalBytes = 0;
@@ -294,6 +304,7 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
             'kill-process-group',
             target,
             DEFAULT_MAX_RESPONSE_BYTES,
+            true,
           )
             .then((killRes) => classifyKillResult(killRes))
             .catch((): LaunchStopOutcome => ({ status: 'unknown', reason: 'kill_port_exception' }))

@@ -591,73 +591,113 @@ describe('Issue 50 C-10：NDJSON の口と停止結果の記録', () => {
 
 // Issue 50 2.5 の 6：終了未確認のまま戻らない launch-cli の呼出しが、閉鎖の後もプロセスを止めないこと
 describe('Issue 50：閉鎖のときに戻らない launch-cli の呼出しを切り離す', () => {
-  function writeHangingStub(dir: string): { scriptPath: string; pidPath: string } {
-    const scriptPath = path.join(dir, 'hang-launcher.mjs');
-    const pidPath = path.join(dir, 'hang.pid');
+  // launch-cli は started を返して戻らない。garbage のときは、少し後に壊れた行を送る（口がグループ終了を要求する）。
+  // kill-process-group も戻らない。起こした子の PID は pids.txt に1行ずつ残す（後片付け用）
+  function writeHangingStub(dir: string, garbage: boolean): { scriptPath: string; pidsPath: string } {
+    const scriptPath = path.join(dir, `hang-launcher-${garbage ? 'garbage' : 'plain'}.mjs`);
+    const pidsPath = path.join(dir, 'pids.txt');
     writeFileSync(
       scriptPath,
       `#!/usr/bin/env node
-import { writeFileSync } from 'node:fs';
-writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));
+import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(pidsPath)}, String(process.pid) + '\\n');
+const op = process.argv[process.argv.length - 1];
 process.stdin.resume();
 process.stdin.on('end', () => {
-  process.stdout.write(JSON.stringify({ type: 'started', pgid: 999999, pg_started_at: 'Thu Jan  1 00:00:00 2026' }) + '\\n');
+  if (op === 'launch-cli') {
+    process.stdout.write(JSON.stringify({ type: 'started', pgid: 999999, pg_started_at: 'Thu Jan  1 00:00:00 2026' }) + '\\n');
+    ${garbage ? "setTimeout(() => process.stdout.write('not json\\n'), 300);" : ''}
+  }
   setInterval(() => {}, 1000);
 });
 `,
     );
     chmodSync(scriptPath, 0o755);
-    return { scriptPath, pidPath };
+    return { scriptPath, pidsPath };
   }
 
-  async function runDriver(dir: string, scriptPath: string, release: boolean): Promise<boolean> {
+  // 子の Node を起こし、口の launchCli を呼ぶ。started を受けたら印のファイルを書き、release なら切り離す。
+  // 時間内に終わったかと、終了コード・シグナルを返す
+  async function runDriver(
+    dir: string,
+    scriptPath: string,
+    release: boolean,
+    name: string,
+    holdMs = 0,
+  ): Promise<{ exited: boolean; code: number | null; signal: NodeJS.Signals | null; startedSeen: boolean }> {
     const { spawn } = await import('node:child_process');
+    const { existsSync } = await import('node:fs');
     const portUrl = new URL('../../src/hubgit/index.ts', import.meta.url).href;
-    const driverPath = path.join(dir, `driver-${release ? 'release' : 'keep'}.mjs`);
+    const driverPath = path.join(dir, `driver-${name}.mjs`);
+    const startedMark = path.join(dir, `started-${name}`);
     writeFileSync(
       driverPath,
-      `import { createLauncherPort } from ${JSON.stringify(portUrl)};
+      `import { writeFileSync } from 'node:fs';
+import { createLauncherPort } from ${JSON.stringify(portUrl)};
 const port = createLauncherPort({ executable: process.execPath, fixedArgs: [${JSON.stringify(scriptPath)}] });
 const req = ${JSON.stringify(makeCliReq(dir, 1))};
-let started = false;
-void port.launchCli(req, (f) => { if (f.type === 'started') started = true; });
-const t = setInterval(() => {
-  if (!started) return;
-  clearInterval(t);
-  ${release ? 'port.releaseOutstanding();' : ''}
-}, 20);
+void port.launchCli(req, (f) => {
+  if (f.type === 'started') {
+    writeFileSync(${JSON.stringify(startedMark)}, 'x');
+    ${release ? 'port.releaseOutstanding();' : ''}
+  }
+});
+${holdMs > 0 ? `setTimeout(() => {}, ${holdMs});` : ''}
 `,
     );
     const proc = spawn(process.execPath, [driverPath], { stdio: 'ignore' });
-    return await new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => {
-        proc.kill('SIGKILL');
-        resolve(false);
-      }, 3000);
-      proc.on('exit', () => {
-        clearTimeout(timer);
-        resolve(true);
-      });
-    });
+    const res = await new Promise<{ exited: boolean; code: number | null; signal: NodeJS.Signals | null }>(
+      (resolve) => {
+        const timer = setTimeout(() => {
+          proc.kill('SIGKILL');
+          resolve({ exited: false, code: null, signal: null });
+        }, 3000);
+        proc.on('exit', (code, signal) => {
+          clearTimeout(timer);
+          resolve({ exited: true, code, signal });
+        });
+      },
+    );
+    return { ...res, startedSeen: existsSync(startedMark) };
   }
 
   it('releaseOutstanding の後は、起動係が戻らなくてもプロセスが終わる。呼ばなければ終わらない', async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-release-'));
-    const stubPids: number[] = [];
+    let pidsPath: string | null = null;
     try {
-      const { scriptPath, pidPath } = writeHangingStub(dir);
-      const kept = await runDriver(dir, scriptPath, false);
-      stubPids.push(Number(readFileSync(pidPath, 'utf8')));
-      assert.equal(kept, false, '切り離さなければ、戻らない呼出しがプロセスを保つ（直しの前の状態）');
-      const exited = await runDriver(dir, scriptPath, true);
-      stubPids.push(Number(readFileSync(pidPath, 'utf8')));
-      assert.equal(exited, true, '切り離せば、プロセスは終わる');
+      const plain = writeHangingStub(dir, false);
+      const garbage = writeHangingStub(dir, true);
+      pidsPath = plain.pidsPath;
+
+      const kept = await runDriver(dir, plain.scriptPath, false, 'keep');
+      assert.equal(kept.startedSeen, true, 'started を受けてから待っている');
+      assert.equal(kept.exited, false, '切り離さなければ、戻らない呼出しがプロセスを保つ（直しの前の状態）');
+
+      const released = await runDriver(dir, plain.scriptPath, true, 'release');
+      assert.equal(released.startedSeen, true);
+      assert.deepEqual([released.exited, released.code, released.signal], [true, 0, null], '切り離せば、正常に終わる');
+
+      // 切り離した後に壊れた行が届き、口がグループ終了を要求して、その要求も戻らない場合
+      // （ほかの処理が1秒だけプロセスを保ち、その間に壊れた行が届く）
+      const late = await runDriver(dir, garbage.scriptPath, true, 'late', 1000);
+      assert.equal(late.startedSeen, true);
+      assert.deepEqual([late.exited, late.code, late.signal], [true, 0, null], '後から始めた終了の要求も切り離す');
     } finally {
-      for (const pid of stubPids) {
+      if (pidsPath !== null) {
+        let text = '';
         try {
-          process.kill(pid, 'SIGKILL');
+          text = readFileSync(pidsPath, 'utf8');
         } catch {
-          // 既に終わっている
+          // 子が起きていない
+        }
+        for (const line of text.split('\n')) {
+          const pid = Number(line);
+          if (!Number.isInteger(pid) || pid <= 0) continue;
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch {
+            // 既に終わっている
+          }
         }
       }
       rmSync(dir, { recursive: true, force: true });
