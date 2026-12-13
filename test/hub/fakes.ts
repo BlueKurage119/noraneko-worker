@@ -31,6 +31,7 @@ import type {
   FetchDeliveryRequest,
   FetchDeliveryResult,
   HubGitPort,
+  LaunchCliPortResult,
   LauncherPort,
   LauncherResult,
   MergeEvidence,
@@ -39,6 +40,7 @@ import type {
 } from '../../src/contracts/ports.ts';
 import type { HubInstance } from '../../src/hub/hub.ts';
 import { authenticateBearerToken, hashToken, type WorkerRuntime } from '../../src/hub/index.ts';
+import type { UidLookupDeps } from '../../src/hub/security.ts';
 
 export const COMMIT_BASE: Commit = '1111111111111111111111111111111111111111';
 export const COMMIT_DESIGN_1: Commit = '2222222222222222222222222222222222222222';
@@ -340,6 +342,8 @@ export class FakeLauncherPort implements LauncherPort {
   readonly deliveryCommits = new Map<string, { deliveryCommit: Commit; parents: Commit[]; trailer: string }>();
   readonly git: FakeHubGitPort;
   nextDeliveryMap = new Map<string, Commit>();
+  // releaseOutstanding が呼ばれた回数（閉鎖の確かめ用。Issue 50）
+  releaseOutstandingCalls = 0;
   checkItemsFailMode = false;
   checkOutputB64 = Buffer.from('ok\n', 'utf8').toString('base64');
   verifyInstructionsMismatch = false;
@@ -411,10 +415,7 @@ export class FakeLauncherPort implements LauncherPort {
     };
   }
 
-  async launchCli(
-    req: LaunchCliRequest,
-    onFrame: (f: LaunchFrame) => void,
-  ): Promise<LauncherResult<{ exit: ExitFrame }>> {
+  async launchCli(req: LaunchCliRequest, onFrame: (f: LaunchFrame) => void): Promise<LaunchCliPortResult> {
     this.calls.push({ port: 'launcher', op: 'launchCli', detail: { launch_id: req.launch_id, cli: req.cli } });
     const pgid = this.pgidSeq++;
     const pgStartedAt = 'Wed Dec 09 00:00:00 2026';
@@ -573,6 +574,10 @@ export class FakeLauncherPort implements LauncherPort {
     return { ok: true, result: { mismatches: [] } };
   }
 
+  releaseOutstanding(): void {
+    this.releaseOutstandingCalls += 1;
+  }
+
   async verifyAccess(req: VerifyAccessRequest): Promise<LauncherResult<VerifyAccessResult>> {
     this.calls.push({
       port: 'launcher',
@@ -609,7 +614,7 @@ export async function connectInMemoryMcp(
 ): Promise<{ client: Client; close: () => Promise<void> }> {
   const orchHash = hashToken(orchestratorToken);
   const server = hub.createMcpServer(() => {
-    const caller = authenticateBearerToken(hub.db, token, orchHash, hub.ctx.now());
+    const caller = authenticateBearerToken(hub.db, token, orchHash, hub.ctx.now(), hub.ctx.shouldSuspendDeadline);
     if (caller === null) {
       throw new Error('テスト用認証に失敗しました');
     }
@@ -635,3 +640,8 @@ export async function callMcpTool<T>(
   const res = await client.request({ method: 'tools/call', params: { name, arguments: args } }, CallToolResultSchema);
   return res.structuredContent as Envelope<T>;
 }
+
+// 受注者ユーザーが無い機械でも startMain の UID 検査が通るようにする代用。実行者とは別の UID を返す
+export const testUidDeps: UidLookupDeps = {
+  resolveUserUid: () => (process.getuid?.() ?? 0) + 1,
+};

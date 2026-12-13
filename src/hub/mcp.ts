@@ -131,7 +131,7 @@ export function createHubMcpServer(ctx: OperationContext, resolveCaller: () => A
     return { tools: visibleTools };
   });
 
-  server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  const handleCallTool = async (req: z.infer<typeof CallToolRequestSchema>) => {
     const caller = resolveCaller();
     const toolName = req.params.name;
     const rawArgs = req.params.arguments ?? {};
@@ -307,7 +307,10 @@ export function createHubMcpServer(ctx: OperationContext, resolveCaller: () => A
     }
 
     return toMcpToolResult(env, toolDef.hubOutput);
-  });
+  };
+  server.setRequestHandler(CallToolRequestSchema, (req) =>
+    ctx.trackToolCall !== undefined ? ctx.trackToolCall(handleCallTool(req)) : handleCallTool(req),
+  );
 
   return server;
 }

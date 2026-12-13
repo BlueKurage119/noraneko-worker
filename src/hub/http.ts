@@ -18,7 +18,61 @@ export interface McpHttpServer {
   readonly host: string;
   readonly port: number;
   readonly url: string;
+  stopNewRequests(): void;
+  waitForInFlight(timeoutMs?: number): Promise<void>;
   close(): Promise<void>;
+}
+
+export interface ReservedMcpServer {
+  readonly server: HttpServer;
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+  setHandler(handler: (req: IncomingMessage, res: ServerResponse) => void): void;
+  close(): Promise<void>;
+}
+
+// 起動準備中に MCP ポートを台帳の書換え前に確保し、準備中は台帳を読まず 503 を返す（2.2・2.6）
+export async function reserveMcpPort(port: number): Promise<ReservedMcpServer> {
+  let activeHandler: (req: IncomingMessage, res: ServerResponse) => void = (_req, res) => {
+    sendJsonError(res, 503, 'Hub is starting');
+  };
+  let actualHost = '127.0.0.1';
+  let actualPort = port;
+  const httpServer = createServer((req, res) => {
+    activeHandler(req, res);
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    httpServer.once('error', reject);
+    httpServer.listen(port, '127.0.0.1', () => {
+      httpServer.removeListener('error', reject);
+      const addr = httpServer.address();
+      if (addr !== null && typeof addr === 'object') {
+        actualHost = addr.address;
+        actualPort = addr.port;
+      }
+      resolve();
+    });
+  });
+
+  let closed = false;
+  return {
+    server: httpServer,
+    host: actualHost,
+    port: actualPort,
+    url: `http://127.0.0.1:${actualPort}/mcp`,
+    setHandler(handler) {
+      activeHandler = handler;
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      await new Promise<void>((resolve) => {
+        httpServer.close(() => resolve());
+      });
+    },
+  };
 }
 
 function sendJsonError(res: ServerResponse, status: number, message: string): void {
@@ -42,14 +96,23 @@ export async function startMcpHttpServer(params: {
   port: number;
   ctx: OperationContext;
   orchestratorTokenHash: Sha256Hex;
+  reservedServer?: ReservedMcpServer;
+  isReady?: () => boolean;
 }): Promise<McpHttpServer> {
-  const { port: requestedPort, ctx, orchestratorTokenHash } = params;
+  const { port: requestedPort, ctx, orchestratorTokenHash, reservedServer, isReady } = params;
   const sessions = new Map<string, SessionEntry>();
-  let actualHost = '127.0.0.1';
-  let actualPort = requestedPort;
+  let actualHost = reservedServer?.host ?? '127.0.0.1';
+  let actualPort = reservedServer?.port ?? requestedPort;
+  let acceptingNew = true;
+  const inFlight = new Set<Promise<void>>();
 
-  const httpServer: HttpServer = createServer(async (req, res) => {
+  const processRequest = async (req: IncomingMessage, res: ServerResponse) => {
     try {
+      if (!acceptingNew || (isReady !== undefined && !isReady())) {
+        sendJsonError(res, 503, 'Hub is not accepting requests');
+        return;
+      }
+
       const reqUrl = new URL(req.url ?? '/', `http://127.0.0.1:${actualPort}`);
       if (reqUrl.pathname !== '/mcp') {
         sendJsonError(res, 404, 'Not Found');
@@ -70,7 +133,13 @@ export async function startMcpHttpServer(params: {
 
       // 2. Bearer 認証
       const token = extractBearerToken(req);
-      const caller = authenticateBearerToken(ctx.db, token, orchestratorTokenHash, ctx.now());
+      const caller = authenticateBearerToken(
+        ctx.db,
+        token,
+        orchestratorTokenHash,
+        ctx.now(),
+        ctx.shouldSuspendDeadline,
+      );
       if (caller === null) {
         try {
           recordOperationLog(ctx.db, {
@@ -153,26 +222,70 @@ export async function startMcpHttpServer(params: {
     } catch {
       sendJsonError(res, 500, 'Internal Server Error');
     }
-  });
+  };
 
-  await new Promise<void>((resolve, reject) => {
-    httpServer.once('error', reject);
-    httpServer.listen(requestedPort, '127.0.0.1', () => {
-      httpServer.removeListener('error', reject);
-      const addr = httpServer.address();
-      if (addr !== null && typeof addr === 'object') {
-        actualHost = addr.address;
-        actualPort = addr.port;
-      }
-      resolve();
+  const trackedHandler = (req: IncomingMessage, res: ServerResponse) => {
+    const p = processRequest(req, res).finally(() => {
+      inFlight.delete(p);
     });
-  });
+    inFlight.add(p);
+  };
+
+  let httpServer: HttpServer;
+  if (reservedServer !== undefined) {
+    httpServer = reservedServer.server;
+    reservedServer.setHandler(trackedHandler);
+  } else {
+    httpServer = createServer(trackedHandler);
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once('error', reject);
+      httpServer.listen(requestedPort, '127.0.0.1', () => {
+        httpServer.removeListener('error', reject);
+        const addr = httpServer.address();
+        if (addr !== null && typeof addr === 'object') {
+          actualHost = addr.address;
+          actualPort = addr.port;
+        }
+        resolve();
+      });
+    });
+  }
 
   return {
     host: actualHost,
     port: actualPort,
     url: `http://127.0.0.1:${actualPort}/mcp`,
+    stopNewRequests() {
+      acceptingNew = false;
+      // 常時の SSE 接続（GET）は、閉じるまで処理が戻らない。新規受付を止めた時点で閉じ、閉鎖を止めない
+      for (const entry of sessions.values()) {
+        try {
+          entry.transport.closeStandaloneSSEStream();
+        } catch {
+          // 既に閉じている
+        }
+      }
+    },
+    async waitForInFlight(timeoutMs?: number) {
+      // 時間切れを省いた呼出しは、台帳を使う処理の完了まで待つ（計画停止の閉鎖。Issue 50 の 2.5 の 6）
+      while (inFlight.size > 0) {
+        const settled = Promise.allSettled([...inFlight]);
+        if (timeoutMs === undefined) {
+          await settled;
+        } else {
+          await Promise.race([
+            settled,
+            new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, timeoutMs);
+              t.unref();
+            }),
+          ]);
+          return;
+        }
+      }
+    },
     async close() {
+      acceptingNew = false;
       for (const entry of sessions.values()) {
         await entry.transport.close().catch(() => undefined);
         await entry.closeServer().catch(() => undefined);

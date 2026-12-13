@@ -4,7 +4,6 @@ import { type Phase, type PostKind, phaseLabel, postKindLabel, stateLabel } from
 import {
   AssigneeRow,
   PostRow,
-  type RosterRow,
   type RosterSlotRow,
   type TicketRow,
   WakeRequestRow,
@@ -12,7 +11,6 @@ import {
 import type { PostMessageTo } from '../contracts/mcp-tools.ts';
 import type { HubEvents } from './events.ts';
 import { insertSupervisorNotice } from './events.ts';
-import type { LaunchReservation } from './jobs.ts';
 import { getLatestRosterWithSlots } from './roster.ts';
 
 // 担当を起こす仕事の計画（2.3、2.4）。投稿を記録したトランザクションの中で呼ぶ。
@@ -90,16 +88,18 @@ export function unansweredQuestionsOfAssignee(db: DatabaseSync, ticketId: number
   );
 }
 
-// その枠に「出すべき成果」があるか（2.6.1 の2〜4。1の種別は呼出し側で見る）
+// その枠に「出すべき成果」があるか（2.6.1 の2〜4。No.22 だけでは番は変わらない（Issue 50 の 2.4.1））
 export function slotOwesDeliverable(
   db: DatabaseSync,
   ticket: TicketRow,
   slot: Pick<RosterSlotRow, 'id' | 'phase'>,
 ): boolean {
   if (!PHASE_STATES[slot.phase].includes(ticket.state)) return false;
-  const arrived = db
-    .prepare('SELECT MAX(at) AS at FROM transitions WHERE ticket_id = ? AND to_state = ?')
-    .get(ticket.id, ticket.state) as { at: string | null };
+  const arrived = (db
+    .prepare(
+      'SELECT at FROM transitions WHERE ticket_id = ? AND to_state = ? AND transition_no <> 22 ORDER BY seq DESC LIMIT 1',
+    )
+    .get(ticket.id, ticket.state) as { at: string } | undefined) ?? { at: null };
   const kind = slot.phase === 'accept' ? 'verdict' : 'deliverable';
   const delivered = db
     .prepare(
@@ -176,27 +176,6 @@ export function getWakeRequest(db: DatabaseSync, id: number): WakeRequestRow | n
   return raw === undefined ? null : WakeRequestRow.parse(raw);
 }
 
-// 起動の予約（wake による）を作る。種別は、その枠に出すべき成果があれば work、なければ answer（2.5.1）
-export function buildWakeReservation(
-  db: DatabaseSync,
-  ticket: TicketRow,
-  roster: RosterRow,
-  slot: RosterSlotRow,
-  wakeRequestIds: number[],
-): LaunchReservation {
-  return {
-    ticketId: ticket.id,
-    workNo: ticket.work_no,
-    phase: slot.phase,
-    rosterVersion: roster.version,
-    slotId: slot.id,
-    expectedMaxGen: slotMaxGeneration(db, slot.id),
-    triggerSeq: ticket.last_transition_seq,
-    purpose: slotOwesDeliverable(db, ticket, slot) ? 'work' : 'answer',
-    wakeRequestIds,
-  };
-}
-
 export interface WakePostInfo {
   postId: number;
   threadSeq: number;
@@ -210,13 +189,13 @@ export interface WakePostInfo {
 
 const ROLE_PHASES: readonly Phase[] = ['design', 'build', 'accept'];
 
-// 投稿を記録した後に、起こす相手を決め、台帳に仕事を書き、予約を返す（確定の後に呼出し側が積む）
-export function planWake(ctx: WakeContext, ticket: TicketRow, post: WakePostInfo): LaunchReservation[] {
+// 投稿を記録した後に、起こす相手を決め、台帳に pending として書く（確定の後に走査を促す。Issue 50 の 2.4.1・2.8）
+export function planWake(ctx: WakeContext, ticket: TicketRow, post: WakePostInfo): number[] {
   const { db, config, events } = ctx;
   const at = ctx.now();
   const latest = getLatestRosterWithSlots(db, ticket.id);
   const reasons: string[] = [];
-  const reservations: LaunchReservation[] = [];
+  const wakeIds: number[] = [];
 
   interface Target {
     slot: RosterSlotRow;
@@ -229,7 +208,7 @@ export function planWake(ctx: WakeContext, ticket: TicketRow, post: WakePostInfo
     if (!post.to.includes(phase)) continue;
     const slot = latest?.slots.find((s) => s.phase === phase);
     if (slot === undefined) {
-      reasons.push(`宛先 ${phaseLabel[phase]} の枠が編成にありません`);
+      reasons.push(`宛先 ${phaseLabel[phase]} の枠が最新の編成にないため起動を予約しませんでした`);
       continue;
     }
     if (post.authorSlotId === slot.id) continue;
@@ -245,7 +224,7 @@ export function planWake(ctx: WakeContext, ticket: TicketRow, post: WakePostInfo
         const asg = db.prepare('SELECT * FROM assignees WHERE id = ?').get(Number(q.author_ref));
         const slot = asg === undefined ? undefined : latest?.slots.find((s) => s.id === AssigneeRow.parse(asg).slot_id);
         if (slot === undefined) {
-          reasons.push('質問をした担当の枠が最新の編成にありません');
+          reasons.push('質問をした担当の枠が最新の編成にないため起動を予約しませんでした');
         } else if (post.authorSlotId !== slot.id) {
           targets.set(slot.id, { slot, cause: 'answer' });
         }
@@ -277,11 +256,15 @@ export function planWake(ctx: WakeContext, ticket: TicketRow, post: WakePostInfo
     const label = phaseLabel[slot.phase];
     if (!workable) {
       insertRow.run(ticket.id, slot.id, cause, post.postId, 'undeliverable', at, at, 'ticket_not_workable');
-      reasons.push(`チケットが「${stateLabel[ticket.state]}」のため、${label}の担当を起こせません`);
+      reasons.push(
+        `対象の枠 ${label}（枠 #${slot.id}）について、状態が「${stateLabel[ticket.state]}（${ticket.state}）」のため起動を予約しませんでした`,
+      );
       continue;
     }
     if (latest === null || findTenureAssignee(db, slot.id) === null) {
-      reasons.push(`宛先 ${label} には在任中の担当（起動記録のある担当）がいないため、起こせません`);
+      reasons.push(
+        `宛先 ${label}（枠 #${slot.id}）には在任中の担当（起動記録のある担当）がいないため起動を予約しませんでした`,
+      );
       continue;
     }
     if (countRecentWakes(db, slot.id, sinceIso) >= config.wake_limit.count) {
@@ -291,11 +274,8 @@ export function planWake(ctx: WakeContext, ticket: TicketRow, post: WakePostInfo
       );
       continue;
     }
-    const status = slotHasOpenLaunch(db, slot.id) ? 'pending' : 'reserved';
-    const res = insertRow.run(ticket.id, slot.id, cause, post.postId, status, at, null, null);
-    if (status === 'reserved') {
-      reservations.push(buildWakeReservation(db, ticket, latest.roster, slot, [Number(res.lastInsertRowid)]));
-    }
+    const res = insertRow.run(ticket.id, slot.id, cause, post.postId, 'pending', at, null, null);
+    wakeIds.push(Number(res.lastInsertRowid));
   }
 
   if (reasons.length > 0) {
@@ -305,7 +285,7 @@ export function planWake(ctx: WakeContext, ticket: TicketRow, post: WakePostInfo
       at,
     });
   }
-  return reservations;
+  return wakeIds;
 }
 
 // 起動記録が終わった枠の、起動中に届いた仕事（pending）を取り出す（2.6.2 の1・5）

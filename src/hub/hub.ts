@@ -1,58 +1,66 @@
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { type HubConfig, HubConfig as HubConfigSchema, type IsoTime, type Sha256Hex } from '../contracts/common.ts';
+import type { HubConfig, IsoTime, Sha256Hex, WorkNo } from '../contracts/common.ts';
+import { type CliKind, type PauseReason, type Phase, phaseLabel, stateLabel } from '../contracts/domain.ts';
+import {
+  AssigneeRow,
+  CheckRunRow,
+  HubRunRow,
+  LaunchRow,
+  RosterRow,
+  RosterSlotRow,
+  TicketRow,
+} from '../contracts/ledger-schema.ts';
 import type { HubGitPort, LauncherPort, StampService } from '../contracts/ports.ts';
-import type { AuthenticatedCaller, RandomBytesFn } from './auth.ts';
-import { type ChainCorruptionError, verifyApprovalChain } from './chain.ts';
+import {
+  type AuthenticatedCaller,
+  evaluateLaunchValidity,
+  type RandomBytesFn,
+  type ShouldSuspendDeadlineFn,
+} from './auth.ts';
+import { ChainCorruptionError, verifyApprovalChain } from './chain.ts';
+import {
+  type DrainCheckRunItem,
+  type DrainLaunchItem,
+  type DrainSnapshot,
+  type DrainUnconfirmedCheckItem,
+  type DrainUnconfirmedLaunchItem,
+  formatDrainSummary,
+  formatLiveDrainLogLine,
+  inspectOsProcess,
+  type KillGuideTarget,
+  type OsProcessInfo,
+  readHubPidFile,
+  removeOwnHubPidFile,
+  verifyRunningHubProcess,
+} from './control.ts';
 import { HubEvents } from './events.ts';
-import type { FreezeInfo } from './freeze.ts';
-import { type McpHttpServer, startMcpHttpServer } from './http.ts';
+import { cancelTicketPendingReservationsAndWakes, recordDeliveryFollowupFailed } from './followups.ts';
+import { type McpHttpServer, type ReservedMcpServer, startMcpHttpServer } from './http.ts';
 import { JobCoordinator, type WorkerRuntime } from './jobs.ts';
 import { openLedger, recordOperationLog, syncProjects, withImmediateTransaction } from './ledger.ts';
 import { createHubMcpServer } from './mcp.ts';
 import { makeRejectedEnvelope, type OperationContext } from './operations.ts';
+import { type UidLookupDeps, validateHubConfig } from './security.ts';
 import { HubStampService } from './stamps.ts';
+import { applyTransition, insertPost } from './state-machine.ts';
 
-const MIRROR_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+export type HubRunState = 'starting' | 'running' | 'draining' | 'closed';
 
-export function validateHubConfig(rawConfig: unknown): HubConfig {
-  const config = HubConfigSchema.parse(rawConfig);
-  if (config.mcp_port === config.ui_port) {
-    throw new Error(`mcp_port と ui_port が重複しています（${config.mcp_port}）`);
-  }
-  const projectNames = new Set<string>();
-  const mirrorPaths = new Set<string>();
-  for (const p of config.projects) {
-    if (projectNames.has(p.name)) {
-      throw new Error(`設定のプロジェクト名が重複しています: ${p.name}`);
-    }
-    projectNames.add(p.name);
+export { validateHubConfig };
 
-    if (!path.isAbsolute(p.mirror_path) || p.mirror_path.includes('\0') || p.mirror_path.endsWith('/')) {
-      throw new Error(`設定の mirror_path の形式が不正です: ${p.mirror_path}`);
-    }
-    if (path.normalize(p.mirror_path) !== p.mirror_path) {
-      throw new Error(`設定の mirror_path が正規のパスではありません: ${p.mirror_path}`);
-    }
-    const base = path.basename(p.mirror_path);
-    if (!base.endsWith('.git') || !MIRROR_NAME_PATTERN.test(base.slice(0, -4))) {
-      throw new Error(`設定の mirror_path の名前が不正です: ${p.mirror_path}`);
-    }
-    if (mirrorPaths.has(p.mirror_path)) {
-      throw new Error(`設定の mirror_path が重複しています: ${p.mirror_path}`);
-    }
-    mirrorPaths.add(p.mirror_path);
+function getOwnProcessStartedAt(pid: number): string {
+  try {
+    const out = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
+      env: { PATH: '/bin:/usr/bin', LC_ALL: 'C', TZ: 'UTC' },
+      encoding: 'utf8',
+    }).trim();
+    if (out.length > 0) return out;
+  } catch {
+    // テスト環境等で ps が使えない場合のフォールバック
   }
-  const modelKeys = new Set<string>();
-  for (const m of config.model_table) {
-    const key = `${m.cli}\n${m.model}`;
-    if (modelKeys.has(key)) {
-      throw new Error(`設定のモデル表の組が重複しています: (${m.cli}, ${m.model})`);
-    }
-    modelKeys.add(key);
-  }
-  return config;
+  return 'unknown';
 }
 
 export interface CreateHubOptions {
@@ -67,9 +75,23 @@ export interface CreateHubOptions {
   now?: () => IsoTime;
   rng?: RandomBytesFn;
   startPeriodicMergeCheck?: boolean;
+  // 運転記録のプロセス開始時刻を明示指定する場合（省略時は OS から取得）
+  processStartedAt?: string;
+  // 初期の運転状態（startMain からは 'starting'、既存の直接テストからは既定の 'running'）
+  initialRunState?: 'starting' | 'running';
+  // PID ファイルのパス（startMain が渡す）
+  hubPidPath?: string;
+  // テスト用差し替え
+  inspectProcess?: (pid: number) => OsProcessInfo | null;
+  uidDeps?: UidLookupDeps;
   // CLI の出力の保存で伏せる文字列（統括のトークン・合言葉）と、ハブのログへ1行書く関数
   redactStrings?: readonly string[];
   log?: (line: string) => void;
+}
+
+export interface DrainRequestResult {
+  snapshot: DrainSnapshot | null;
+  summary: string | null;
 }
 
 export interface HubInstance {
@@ -78,14 +100,18 @@ export interface HubInstance {
   readonly jobs: JobCoordinator;
   readonly stamps: StampService;
   readonly ctx: OperationContext;
-  readonly minAcceptTicketWorkSeq: number;
-  readonly freeze: FreezeInfo;
+  readonly hubRunId: string;
+  readonly processStartedAt: string;
+  runState(): HubRunState;
+  enterRunning(): boolean;
   isAccepting(): boolean;
   stopAccepting(): void;
+  requestDrain(): DrainRequestResult;
+  closeForDrain(hooks?: { beforeServerClose?: () => Promise<void> }): Promise<void>;
   startPeriodicTasks(): void;
   stopPeriodicTasks(): void;
   createMcpServer(resolveCaller: () => AuthenticatedCaller): ReturnType<typeof createHubMcpServer>;
-  startHttp(port?: number): Promise<McpHttpServer>;
+  startHttp(port?: number, reservedServer?: ReservedMcpServer): Promise<McpHttpServer>;
   close(): Promise<void>;
 }
 
@@ -94,13 +120,23 @@ export function createHub(options: CreateHubOptions): HubInstance {
   const now: () => IsoTime = options.now ?? (() => new Date().toISOString() as IsoTime);
   const rng: RandomBytesFn = options.rng ?? randomBytes;
 
-  const db = openLedger(options.dbPath);
+  const db = openLedger(options.dbPath, now);
 
-  let accepting = true;
+  let runState: HubRunState = options.initialRunState ?? 'running';
+  let forcedStopped = false;
   let closed = false;
+  let drainTargetLaunchIds = new Set<number>();
+  let drainTargetCheckRunIds = new Set<number>();
+  let deadlineSuspendedLaunchIds = new Set<number>();
+  let drainSnapshot: DrainSnapshot | null = null;
+  let lastLiveDrainKey: string | null = null;
+  let drainCompleteWaiters: Array<() => void> = [];
+  let drainClosePromise: Promise<void> | null = null;
+  let drainMonitorTimer: ReturnType<typeof setInterval> | null = null;
   let httpServer: McpHttpServer | null = null;
   let mergeTimer: ReturnType<typeof setInterval> | null = null;
   let eventsTimer: ReturnType<typeof setInterval> | null = null;
+  const toolCalls = new Set<Promise<unknown>>();
 
   try {
     // 1. 連鎖検証（空台帳は成功、不整合時は起動停止）
@@ -113,23 +149,46 @@ export function createHub(options: CreateHubOptions): HubInstance {
     const bootAt = now();
     syncProjects(db, config.projects, bootAt);
 
-    // 3. 起動時最大作業通番の保持 & 旧起動失効 & 旧 in_progress の確定
-    const freeze = withImmediateTransaction(db, (): FreezeInfo => {
-      const seqRow = db.prepare('SELECT COALESCE(MAX(work_seq), 0) AS max_seq FROM tickets').get() as {
-        max_seq: number;
-      };
-      const transitionRow = db.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM transitions').get() as {
-        max_seq: number;
-      };
+    const hubRunId = rng(16).toString('hex');
+    const processStartedAt = options.processStartedAt ?? getOwnProcessStartedAt(process.pid);
+    const bootSummaryLogs: string[] = [];
 
-      // 終了を記録していない起動記録を、閉じる前に操作記録へ残す（Issue 28 の 2.7.3。再開を拒否し続ける印）
+    // 3. 起動時の照合を1トランザクションで行う（Issue 50 の 2.2）
+    withImmediateTransaction(db, () => {
+      // 2.2 の 5：旧 reserved の整合性確認（launch_id や closed_at がある不整合行は起動を拒否）
+      const invalidReserved = db
+        .prepare(
+          "SELECT id FROM wake_requests WHERE status = 'reserved' AND (launch_id IS NOT NULL OR closed_at IS NOT NULL) LIMIT 1",
+        )
+        .get();
+      if (invalidReserved !== undefined) {
+        throw new Error(
+          '不整合な wake_requests（reserved なのに launch_id または closed_at がある行）が存在するため起動を停止します',
+        );
+      }
+
+      // 前回の未閉鎖の運転を中断として記録し、今回の hub_runs を作る（2.1・2.2 の 1）
+      db.prepare('UPDATE hub_runs SET interrupted_at = ? WHERE clean_exit_at IS NULL AND interrupted_at IS NULL').run(
+        bootAt,
+      );
+      db.prepare(
+        `INSERT INTO hub_runs (id, pid, process_started_at, started_at, drain_requested_at, clean_exit_at, interrupted_at)
+         VALUES (?, ?, ?, ?, NULL, NULL, NULL)`,
+      ).run(hubRunId, process.pid, processStartedAt, bootAt);
+
+      // 対象1：ended_at IS NULL の起動
       const unended = db
-        .prepare('SELECT id, ticket_id, revoke_reason FROM launches WHERE ended_at IS NULL')
-        .all() as Array<{
-        id: number;
-        ticket_id: number;
-        revoke_reason: string | null;
-      }>;
+        .prepare('SELECT * FROM launches WHERE ended_at IS NULL ORDER BY id ASC')
+        .all()
+        .map((r) => LaunchRow.parse(r));
+
+      const insertUnconfirmedStmt = db.prepare(
+        `INSERT INTO launch_end_unconfirmed (
+           launch_id, detected_at, reason, remaining_count, confirmed_at, confirmed_by_uid
+         ) VALUES (?, ?, 'hub_restart', NULL, NULL, NULL)
+         ON CONFLICT(launch_id) DO NOTHING`,
+      );
+
       for (const l of unended) {
         recordOperationLog(db, {
           at: bootAt,
@@ -141,9 +200,10 @@ export function createHub(options: CreateHubOptions): HubInstance {
           rejectCategory: null,
           detail: { ticket_id: l.ticket_id, revoke_reason: l.revoke_reason },
         });
+        insertUnconfirmedStmt.run(l.id, bootAt);
       }
 
-      // 未失効の旧起動を hub_restart で失効させる
+      // 前の運転の起動は、終了済みを含め未失効なら失効させ、未終了を閉じる（2.2 の 2）
       db.prepare(
         `UPDATE launches
          SET revoked_at = COALESCE(revoked_at, ?),
@@ -153,12 +213,180 @@ export function createHub(options: CreateHubOptions): HubInstance {
          WHERE revoked_at IS NULL OR ended_at IS NULL`,
       ).run(bootAt, bootAt);
 
-      // 待ち行列はメモリにだけあるので、予約中の仕事は引き継がない。再起動の扱い（表8-1）に任せる（Issue 16。2.4.1）
-      db.prepare(
-        `UPDATE wake_requests
-         SET status = 'superseded', closed_at = ?, close_reason = 'hub_restart'
-         WHERE status IN ('pending', 'reserved')`,
-      ).run(bootAt);
+      // 対象2：2.1 の移行行（ledger_v3_migration があり ledger_v3_recovery がないときに限り適用）
+      const hasMigration =
+        db.prepare("SELECT 1 FROM operation_log WHERE operation = 'ledger_v3_migration' LIMIT 1").get() !== undefined;
+      const hasRecovery =
+        db.prepare("SELECT 1 FROM operation_log WHERE operation = 'ledger_v3_recovery' LIMIT 1").get() !== undefined;
+      const applyLegacyRecovery = hasMigration && !hasRecovery;
+
+      const legacyTargets = applyLegacyRecovery
+        ? db
+            .prepare(
+              `SELECT l.* FROM launch_end_unconfirmed leu
+               JOIN launches l ON l.id = leu.launch_id
+               WHERE leu.reason = 'legacy_boot_close' AND leu.confirmed_at IS NULL
+               ORDER BY l.id ASC`,
+            )
+            .all()
+            .map((r) => LaunchRow.parse(r))
+        : [];
+
+      // 対象3：新版の中断検査（delivery_id IS NOT NULL AND ended_at IS NULL）
+      const interruptedChecks = db
+        .prepare('SELECT * FROM check_runs WHERE ended_at IS NULL AND delivery_id IS NOT NULL ORDER BY id ASC')
+        .all()
+        .map((r) => CheckRunRow.parse(r));
+
+      for (const c of interruptedChecks) {
+        db.prepare('UPDATE check_runs SET interrupted_at = ?, ended_at = ?, all_required_ok = NULL WHERE id = ?').run(
+          bootAt,
+          bootAt,
+          c.id,
+        );
+        if (c.delivery_id !== null) {
+          recordDeliveryFollowupFailed(db, {
+            deliveryId: c.delivery_id,
+            ticketId: c.ticket_id,
+            phase: 'build',
+            stage: 'checks_interrupted',
+            condition: 'checks_interrupted_on_restart',
+            checkRunId: c.id,
+            at: bootAt,
+          });
+        }
+      }
+
+      // 対象をチケット単位にまとめる（2.2 の 3・4）
+      interface TicketTargetInfo {
+        launchDescriptions: string[];
+        checkDescriptions: string[];
+      }
+      const targetsByTicket = new Map<number, TicketTargetInfo>();
+      const ensureTarget = (ticketId: number): TicketTargetInfo => {
+        let info = targetsByTicket.get(ticketId);
+        if (info === undefined) {
+          info = { launchDescriptions: [], checkDescriptions: [] };
+          targetsByTicket.set(ticketId, info);
+        }
+        return info;
+      };
+      const phaseOfSlot = (slotId: number): Phase | null => {
+        const row = db.prepare('SELECT phase FROM roster_slots WHERE id = ?').get(slotId) as
+          | { phase: Phase }
+          | undefined;
+        return row?.phase ?? null;
+      };
+      const seenLaunchIds = new Set<number>();
+      for (const l of [...unended, ...legacyTargets]) {
+        if (seenLaunchIds.has(l.id)) continue;
+        seenLaunchIds.add(l.id);
+        const phase = phaseOfSlot(l.slot_id);
+        const phaseTxt = phase !== null ? `/${phaseLabel[phase]}` : '';
+        ensureTarget(l.ticket_id).launchDescriptions.push(`枠 #${l.slot_id}${phaseTxt} 起動 #${l.id}`);
+      }
+      for (const c of interruptedChecks) {
+        ensureTarget(c.ticket_id).checkDescriptions.push(`検査 #${c.id}`);
+      }
+
+      const sortedTicketIds = [...targetsByTicket.keys()].sort((a, b) => a - b);
+      for (const ticketId of sortedTicketIds) {
+        const targetInfo = targetsByTicket.get(ticketId);
+        if (targetInfo === undefined) continue;
+        const rawTicket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId);
+        if (rawTicket === undefined) continue;
+        const ticket = TicketRow.parse(rawTicket);
+        // 既に一時停止中なら、停止前の状態（paused_from_state）を載せる。no 通知の「停止前の状態」に paused を出さない
+        const prevState = ticket.state === 'paused' ? (ticket.paused_from_state ?? ticket.state) : ticket.state;
+
+        if (ticket.state !== 'done' && ticket.state !== 'cancelled') {
+          if (ticket.state !== 'paused') {
+            applyTransition(db, {
+              ticketId: ticket.id,
+              transitionNo: 20,
+              operation: 'hub_pause',
+              actor: 'hub',
+              toState: 'paused',
+              actorKind: 'hub',
+              actorRef: 'hub',
+              evidenceKind: null,
+              evidenceRef: null,
+              at: bootAt,
+              pauseReasons: ['hub_restart'],
+            });
+          } else {
+            const reasons = JSON.parse(ticket.pause_reasons_json) as PauseReason[];
+            if (!reasons.includes('hub_restart')) {
+              const nextReasons: PauseReason[] = [...reasons, 'hub_restart'];
+              db.prepare('UPDATE tickets SET pause_reasons_json = ?, updated_at = ? WHERE id = ?').run(
+                JSON.stringify(nextReasons),
+                bootAt,
+                ticket.id,
+              );
+              recordOperationLog(db, {
+                at: bootAt,
+                callerKind: 'hub',
+                callerRef: 'hub',
+                operation: 'pause_reason_added',
+                target: ticket.work_no,
+                result: 'accepted',
+                rejectCategory: null,
+                detail: {
+                  ticket_id: ticket.id,
+                  reason: 'hub_restart',
+                  from_paused: {
+                    paused_from_state: ticket.paused_from_state,
+                    pause_reasons: reasons,
+                  },
+                  to_paused: {
+                    paused_from_state: ticket.paused_from_state,
+                    pause_reasons: nextReasons,
+                  },
+                },
+              });
+            }
+          }
+        }
+
+        // 対象チケットの待ちの予約を同じ確定で ticket_not_workable として閉じる（2.2 の 4）
+        cancelTicketPendingReservationsAndWakes(db, ticket.id, bootAt, 'ticket_not_workable');
+
+        const targetParts = [...targetInfo.launchDescriptions, ...targetInfo.checkDescriptions];
+        const summary = `作業番号 ${ticket.work_no}：ハブの再起動に伴う照合対象があるため確認が必要です（停止前の状態：${stateLabel[prevState]}（${prevState}）、対象：${targetParts.join('、')}）。ハブ機でプロセスの終了を確かめ、confirm-ended で終了確認を記録してください`;
+
+        // 監督・統括宛ての通知（1チケットにつき1件。既存の attention と重複せず確実に両方へ届ける）
+        insertPost(db, {
+          ticketId: ticket.id,
+          kind: 'notice',
+          authorKind: 'hub',
+          authorRef: 'hub',
+          to: ['orchestrator', 'supervisor'],
+          summary,
+          refs: [],
+          at: bootAt,
+        });
+
+        bootSummaryLogs.push(`${ticket.work_no}: ${targetParts.join(', ')}`);
+      }
+
+      if (applyLegacyRecovery) {
+        recordOperationLog(db, {
+          at: bootAt,
+          callerKind: 'hub',
+          callerRef: 'hub',
+          operation: 'ledger_v3_recovery',
+          target: null,
+          result: 'accepted',
+          rejectCategory: null,
+          detail: {
+            legacy_launch_count: legacyTargets.length,
+            ticket_count: sortedTicketIds.length,
+          },
+        });
+      }
+
+      // 2.2 の 5：残った旧 reserved（launch_id と終了時刻を持たない行）を pending にそろえる
+      db.prepare("UPDATE wake_requests SET status = 'pending' WHERE status = 'reserved'").run();
 
       // 旧プロセスの in_progress を元の主体・操作・キー・要約値を維持して rejected (not_accepting) で確定する
       const interruptedEnv = makeRejectedEnvelope('not_accepting', 'hub_restarted', 'ハブの再起動により中断されました');
@@ -167,13 +395,14 @@ export function createHub(options: CreateHubOptions): HubInstance {
          SET status = 'rejected', response_json = ?, finished_at = ?
          WHERE status = 'in_progress'`,
       ).run(JSON.stringify(interruptedEnv), bootAt);
-
-      return { minAcceptTicketWorkSeq: seqRow.max_seq, bootTransitionSeq: transitionRow.max_seq };
     });
-    const minAcceptTicketWorkSeq = freeze.minAcceptTicketWorkSeq;
+
+    if (bootSummaryLogs.length > 0) {
+      options.log?.(`起動時照合の対象: ${bootSummaryLogs.join(' / ')}`);
+    }
 
     const onChainCorruption = (err: ChainCorruptionError) => {
-      accepting = false;
+      forcedStopped = true;
       try {
         withImmediateTransaction(db, () => {
           recordOperationLog(db, {
@@ -189,6 +418,133 @@ export function createHub(options: CreateHubOptions): HubInstance {
         });
       } catch {
         // 記録失敗時も受付停止は維持する
+      }
+    };
+
+    const isAcceptingOrchestratorOrSupervisor = () => !closed && !forcedStopped && runState === 'running';
+    const isAcceptingLaunch = (launchId: number) =>
+      !closed &&
+      !forcedStopped &&
+      (runState === 'running' || (runState === 'draining' && drainTargetLaunchIds.has(launchId)));
+    const isAcceptingRead = () => !closed && !forcedStopped && (runState === 'running' || runState === 'draining');
+    const shouldSuspendDeadline: ShouldSuspendDeadlineFn = (launchId: number) =>
+      !closed && !forcedStopped && runState === 'draining' && deadlineSuspendedLaunchIds.has(launchId);
+
+    const readLiveDrainTargets = (): {
+      launches: DrainLaunchItem[];
+      checkRuns: DrainCheckRunItem[];
+      key: string;
+    } => {
+      if (closed) {
+        return { launches: [], checkRuns: [], key: '' };
+      }
+      const launches: DrainLaunchItem[] = [];
+      for (const id of [...drainTargetLaunchIds].sort((a, b) => a - b)) {
+        const row = db
+          .prepare(
+            `SELECT l.id AS launch_id, t.work_no, l.ticket_id, l.slot_id, rs.phase, l.cli, l.started_at,
+                    l.revoked_at, l.ended_at, l.os_user, l.pgid, l.pg_started_at
+             FROM launches l
+             JOIN tickets t ON t.id = l.ticket_id
+             JOIN roster_slots rs ON rs.id = l.slot_id
+             WHERE l.id = ?`,
+          )
+          .get(id) as
+          | {
+              launch_id: number;
+              work_no: WorkNo;
+              ticket_id: number;
+              slot_id: number;
+              phase: Phase;
+              cli: CliKind;
+              started_at: IsoTime;
+              revoked_at: IsoTime | null;
+              ended_at: IsoTime | null;
+              os_user: string;
+              pgid: number | null;
+              pg_started_at: string | null;
+            }
+          | undefined;
+        const dbOpen = row !== undefined && row.ended_at === null;
+        const workPending = !jobs.isLaunchWorkFinished(id);
+        if (row !== undefined && (dbOpen || workPending)) {
+          launches.push({
+            launch_id: row.launch_id,
+            work_no: row.work_no,
+            ticket_id: row.ticket_id,
+            slot_id: row.slot_id,
+            phase: row.phase,
+            cli: row.cli,
+            started_at: row.started_at,
+            status: row.revoked_at === null ? 'active' : 'ending',
+            os_user: row.os_user,
+            pgid: row.pgid,
+            pg_started_at: row.pg_started_at,
+          });
+        }
+      }
+
+      const checkRuns: DrainCheckRunItem[] = [];
+      for (const id of [...drainTargetCheckRunIds].sort((a, b) => a - b)) {
+        const row = db
+          .prepare(
+            `SELECT cr.id AS check_run_id, t.work_no, cr.ticket_id, cr.delivery_id, cr.os_user, cr.started_at, cr.ended_at
+             FROM check_runs cr
+             JOIN tickets t ON t.id = cr.ticket_id
+             WHERE cr.id = ?`,
+          )
+          .get(id) as
+          | {
+              check_run_id: number;
+              work_no: WorkNo;
+              ticket_id: number;
+              delivery_id: number | null;
+              os_user: string;
+              started_at: IsoTime;
+              ended_at: IsoTime | null;
+            }
+          | undefined;
+        const dbOpen = row !== undefined && row.ended_at === null;
+        const workPending = !jobs.isCheckRunWorkFinished(id);
+        if (row !== undefined && row.delivery_id !== null && (dbOpen || workPending)) {
+          checkRuns.push({
+            check_run_id: row.check_run_id,
+            work_no: row.work_no,
+            ticket_id: row.ticket_id,
+            delivery_id: row.delivery_id,
+            os_user: row.os_user,
+            started_at: row.started_at,
+          });
+        }
+      }
+
+      const key = JSON.stringify({
+        l: launches.map((l) => [l.launch_id, l.status]),
+        c: checkRuns.map((c) => c.check_run_id),
+      });
+      return { launches, checkRuns, key };
+    };
+
+    const checkDrainProgress = () => {
+      if (runState !== 'draining' || closed) return;
+      let live: ReturnType<typeof readLiveDrainTargets>;
+      try {
+        live = readLiveDrainTargets();
+      } catch {
+        return;
+      }
+      if (lastLiveDrainKey !== null && live.key !== lastLiveDrainKey) {
+        lastLiveDrainKey = live.key;
+        options.log?.(formatLiveDrainLogLine(live.launches, live.checkRuns));
+      }
+      if (live.launches.length === 0 && live.checkRuns.length === 0) {
+        if (drainMonitorTimer !== null) {
+          clearInterval(drainMonitorTimer);
+          drainMonitorTimer = null;
+        }
+        const waiters = drainCompleteWaiters;
+        drainCompleteWaiters = [];
+        for (const w of waiters) w();
       }
     };
 
@@ -208,8 +564,12 @@ export function createHub(options: CreateHubOptions): HubInstance {
         return currentMcpUrl;
       },
       hubHomeDir: options.hubHomeDir,
-      freeze,
-      isAccepting: () => accepting,
+      isAccepting: isAcceptingOrchestratorOrSupervisor,
+      canStartNewWork: isAcceptingOrchestratorOrSupervisor,
+      canRecordEndOrResult: isAcceptingRead,
+      canRunMergeCheck: isAcceptingOrchestratorOrSupervisor,
+      isDrainDeadlineSuspended: shouldSuspendDeadline,
+      onLaunchOrCheckStateChanged: checkDrainProgress,
       events,
       ...(options.redactStrings === undefined ? {} : { redactStrings: options.redactStrings }),
       ...(options.log === undefined ? {} : { log: options.log }),
@@ -223,9 +583,19 @@ export function createHub(options: CreateHubOptions): HubInstance {
       launcher: options.launcher,
       jobs,
       events,
-      freeze,
-      isAccepting: () => accepting,
+      isAccepting: isAcceptingOrchestratorOrSupervisor,
+      isAcceptingLaunch,
+      isAcceptingRead,
+      shouldSuspendDeadline,
       onChainCorruption,
+      trackToolCall: (p) => {
+        toolCalls.add(p);
+        const done = () => {
+          toolCalls.delete(p);
+        };
+        p.then(done, done);
+        return p;
+      },
     };
 
     const stamps = new HubStampService({
@@ -235,26 +605,27 @@ export function createHub(options: CreateHubOptions): HubInstance {
       git: options.git,
       launcher: options.launcher,
       jobs,
-      freeze,
-      isAccepting: () => accepting,
+      isAccepting: isAcceptingOrchestratorOrSupervisor,
       onChainCorruption,
     });
 
     const startPeriodicTasks = () => {
-      if (closed || mergeTimer !== null) return;
+      if (closed || runState !== 'running' || mergeTimer !== null) return;
       mergeTimer = setInterval(() => {
         void jobs.runMergeCheckOnce().catch(() => undefined);
       }, 5000);
       mergeTimer.unref();
-      // 統括が受け取らなかった判子待ち・一時停止の通知を、期限が来たら監督へ出す（2.2）
+      // 統括が受け取らなかった判子待ち・一時停止の通知と、台帳の予約・納品後処理の周期走査（1秒間隔）
       eventsTimer = setInterval(() => {
         try {
           events.flushPending();
         } catch {
           // 台帳が閉じられた後などは、次の周期に任せる
         }
+        jobs.notifyPeriodicScan();
       }, 1000);
       eventsTimer.unref();
+      jobs.notifyPeriodicScan();
     };
 
     const stopPeriodicTasks = () => {
@@ -266,11 +637,291 @@ export function createHub(options: CreateHubOptions): HubInstance {
         clearInterval(eventsTimer);
         eventsTimer = null;
       }
+      if (drainMonitorTimer !== null) {
+        clearInterval(drainMonitorTimer);
+        drainMonitorTimer = null;
+      }
     };
 
-    if (options.startPeriodicMergeCheck) {
+    if (runState === 'running' && options.startPeriodicMergeCheck) {
       startPeriodicTasks();
     }
+
+    const resolveKillGuideForOwnHub = (): KillGuideTarget => {
+      if (options.hubPidPath === undefined) {
+        return { verified: false, reason: 'PID ファイル（hub.pid）が未公開のため照合できません' };
+      }
+      const uid = options.uidDeps?.getuid !== undefined ? options.uidDeps.getuid() : process.getuid?.();
+      if (uid === undefined) {
+        return { verified: false, reason: '実行者の UID を取得できません' };
+      }
+      let pidData: ReturnType<typeof readHubPidFile>;
+      try {
+        pidData = readHubPidFile(options.hubPidPath, uid);
+      } catch (err) {
+        return {
+          verified: false,
+          reason: `hub.pid を照合できません（${err instanceof Error ? err.message : String(err)}）`,
+        };
+      }
+      const latestRaw = db.prepare('SELECT * FROM hub_runs ORDER BY rowid DESC LIMIT 1').get();
+      const latestRun = latestRaw === undefined ? undefined : HubRunRow.parse(latestRaw);
+      const verified = verifyRunningHubProcess({
+        pidData,
+        latestRun,
+        currentUid: uid,
+        inspectProcess: options.inspectProcess ?? inspectOsProcess,
+      });
+      if (!verified.ok) {
+        return { verified: false, reason: verified.reason };
+      }
+      if (verified.pid !== process.pid || verified.hubRunId !== hubRunId) {
+        return { verified: false, reason: 'hub.pid が自身の運転と一致しません' };
+      }
+      return { verified: true, pid: verified.pid };
+    };
+
+    const requestDrain = (): DrainRequestResult => {
+      if (closed) {
+        return { snapshot: drainSnapshot, summary: null };
+      }
+      if (runState === 'draining') {
+        const summary = drainSnapshot !== null ? formatDrainSummary(drainSnapshot, resolveKillGuideForOwnHub()) : null;
+        return { snapshot: drainSnapshot, summary };
+      }
+      if (forcedStopped) {
+        // 連鎖異常等で既に受付停止している場合は、既存の受付停止の理由を優先する（2.5 の 1）
+        runState = 'draining';
+        drainTargetLaunchIds = new Set();
+        drainTargetCheckRunIds = new Set();
+        deadlineSuspendedLaunchIds = new Set();
+        lastLiveDrainKey = JSON.stringify({ l: [], c: [] });
+        return { snapshot: null, summary: null };
+      }
+
+      try {
+        let builtSnapshot: DrainSnapshot | null = null;
+        const suspendedIds: number[] = [];
+        const targetLIds: number[] = [];
+        let targetCIds: number[] = [];
+
+        withImmediateTransaction(db, () => {
+          const chain = verifyApprovalChain(db);
+          if (!chain.ok) {
+            throw new ChainCorruptionError(chain.seq, chain.condition, '承認記録の連鎖検証に失敗しました');
+          }
+          const drainAt = now();
+          db.prepare(
+            'UPDATE hub_runs SET drain_requested_at = ? WHERE id = ? AND drain_requested_at IS NULL AND clean_exit_at IS NULL AND interrupted_at IS NULL',
+          ).run(drainAt, hubRunId);
+
+          const openLaunches = db
+            .prepare(
+              `SELECT l.*, t.work_no, rs.phase
+               FROM launches l
+               JOIN tickets t ON t.id = l.ticket_id
+               JOIN roster_slots rs ON rs.id = l.slot_id
+               WHERE l.ended_at IS NULL
+               ORDER BY l.id ASC`,
+            )
+            .all() as Array<
+            Record<string, unknown> & {
+              id: number;
+              work_no: WorkNo;
+              phase: Phase;
+            }
+          >;
+
+          const launchItems: DrainLaunchItem[] = [];
+          for (const raw of openLaunches) {
+            const { work_no, phase, ...launchCols } = raw;
+            const launch = LaunchRow.parse(launchCols);
+            launchItems.push({
+              launch_id: launch.id,
+              work_no,
+              ticket_id: launch.ticket_id,
+              slot_id: launch.slot_id,
+              phase,
+              cli: launch.cli,
+              started_at: launch.started_at,
+              status: launch.revoked_at === null ? 'active' : 'ending',
+              os_user: launch.os_user,
+              pgid: launch.pgid,
+              pg_started_at: launch.pg_started_at,
+            });
+            targetLIds.push(launch.id);
+
+            const assignee = AssigneeRow.parse(
+              db.prepare('SELECT * FROM assignees WHERE id = ?').get(launch.assignee_id),
+            );
+            const slot = RosterSlotRow.parse(db.prepare('SELECT * FROM roster_slots WHERE id = ?').get(launch.slot_id));
+            const roster = RosterRow.parse(db.prepare('SELECT * FROM rosters WHERE id = ?').get(slot.roster_id));
+            const validity = evaluateLaunchValidity(db, launch, assignee, slot, roster, drainAt);
+            if (validity.valid && Date.parse(drainAt) < Date.parse(launch.deadline_at)) {
+              suspendedIds.push(launch.id);
+            }
+          }
+
+          const openChecks = db
+            .prepare(
+              `SELECT cr.id AS check_run_id, t.work_no, cr.ticket_id, cr.delivery_id, cr.os_user, cr.started_at
+               FROM check_runs cr
+               JOIN tickets t ON t.id = cr.ticket_id
+               WHERE cr.delivery_id IS NOT NULL AND cr.ended_at IS NULL
+               ORDER BY cr.id ASC`,
+            )
+            .all() as unknown as DrainCheckRunItem[];
+          targetCIds = openChecks.map((c) => c.check_run_id);
+
+          const unconfirmedLaunches = db
+            .prepare(
+              `SELECT leu.launch_id, t.work_no, l.slot_id, rs.phase, leu.reason, leu.remaining_count,
+                      l.os_user, l.pgid, l.pg_started_at, l.started_at, c.path AS clone_path
+               FROM launch_end_unconfirmed leu
+               JOIN launches l ON l.id = leu.launch_id
+               JOIN tickets t ON t.id = l.ticket_id
+               JOIN roster_slots rs ON rs.id = l.slot_id
+               JOIN clones c ON c.id = l.clone_id
+               WHERE leu.confirmed_at IS NULL
+               ORDER BY leu.launch_id ASC`,
+            )
+            .all() as unknown as DrainUnconfirmedLaunchItem[];
+
+          const unconfirmedChecks = db
+            .prepare(
+              `SELECT cr.id AS check_run_id, t.work_no, cr.delivery_id, cr.os_user, cr.started_at, cr.interrupted_at
+               FROM check_runs cr
+               JOIN tickets t ON t.id = cr.ticket_id
+               WHERE cr.delivery_id IS NOT NULL AND cr.interrupted_at IS NOT NULL AND cr.end_confirmed_at IS NULL
+               ORDER BY cr.id ASC`,
+            )
+            .all() as unknown as DrainUnconfirmedCheckItem[];
+
+          builtSnapshot = {
+            hub_run_id: hubRunId,
+            pid: process.pid,
+            process_started_at: processStartedAt,
+            drain_requested_at: drainAt,
+            launches: launchItems,
+            check_runs: openChecks,
+            unconfirmed_launches: unconfirmedLaunches,
+            unconfirmed_check_runs: unconfirmedChecks,
+          };
+
+          recordOperationLog(db, {
+            at: drainAt,
+            callerKind: 'hub',
+            callerRef: 'hub',
+            operation: 'drain_requested',
+            target: `hub_run:${hubRunId}`,
+            result: 'accepted',
+            rejectCategory: null,
+            detail: builtSnapshot as unknown as Record<string, unknown>,
+          });
+        });
+
+        // 同じ同期区間で待機に切り替え、期限保留の集合を保持し、待機対象の期限タイマーを解除する（2.5 の 1・4）
+        runState = 'draining';
+        drainTargetLaunchIds = new Set(targetLIds);
+        drainTargetCheckRunIds = new Set(targetCIds);
+        deadlineSuspendedLaunchIds = new Set(suspendedIds);
+        drainSnapshot = builtSnapshot;
+        jobs.clearLaunchTimersForIds(suspendedIds);
+        if (mergeTimer !== null) {
+          clearInterval(mergeTimer);
+          mergeTimer = null;
+        }
+        const initialLive = readLiveDrainTargets();
+        lastLiveDrainKey = initialLive.key;
+
+        if (drainMonitorTimer === null && (initialLive.launches.length > 0 || initialLive.checkRuns.length > 0)) {
+          drainMonitorTimer = setInterval(() => {
+            checkDrainProgress();
+          }, 200);
+          drainMonitorTimer.unref();
+        }
+        if (builtSnapshot === null) {
+          return { snapshot: null, summary: null };
+        }
+        return {
+          snapshot: builtSnapshot,
+          summary: formatDrainSummary(builtSnapshot, resolveKillGuideForOwnHub()),
+        };
+      } catch (err) {
+        if (err instanceof ChainCorruptionError) {
+          onChainCorruption(err);
+        } else {
+          forcedStopped = true;
+        }
+        runState = 'draining';
+        drainTargetLaunchIds = new Set();
+        drainTargetCheckRunIds = new Set();
+        deadlineSuspendedLaunchIds = new Set();
+        lastLiveDrainKey = JSON.stringify({ l: [], c: [] });
+        return { snapshot: null, summary: null };
+      }
+    };
+
+    const closeForDrain = async (hooks?: { beforeServerClose?: () => Promise<void> }): Promise<void> => {
+      if (drainClosePromise !== null) {
+        return await drainClosePromise;
+      }
+      drainClosePromise = (async () => {
+        if (closed) return;
+        if (runState === 'starting' || runState === 'running') {
+          requestDrain();
+        }
+        const live = readLiveDrainTargets();
+        if (live.launches.length > 0 || live.checkRuns.length > 0) {
+          await new Promise<void>((resolve) => {
+            drainCompleteWaiters.push(resolve);
+            checkDrainProgress();
+          });
+        }
+
+        // 2.5 の 6：待つ担当と検査がなくなったら、新規要求を閉じ、イベント待ちを解放する
+        runState = 'closed';
+        httpServer?.stopNewRequests();
+        stopPeriodicTasks();
+        events.close();
+        jobs.clearAllLaunchTimers();
+
+        // 受け付けた要求や準備の後始末が台帳を使い終わるまで接続を保持する
+        await jobs.waitForActiveDrainTasks();
+        await httpServer?.waitForInFlight();
+        await hooks?.beforeServerClose?.();
+        // 待っている間に増えた台帳を使う処理（ジョブと MCP のツール処理）がないことを、閉じる直前に確かめる
+        do {
+          while (toolCalls.size > 0) await Promise.allSettled([...toolCalls]);
+          await jobs.waitForActiveDrainTasks();
+        } while (toolCalls.size > 0);
+
+        // clean_exit_at を確定し、台帳・HTTP/MCP・PID ファイルを閉じる（旧 shutdown は呼ばない）
+        closed = true;
+        jobs.detachLedger();
+        // 終了未確認として記録した起動の呼出しが戻らないままでも、プロセスが終われるようにする（子は止めない）
+        options.launcher.releaseOutstanding?.();
+        try {
+          withImmediateTransaction(db, () => {
+            db.prepare(
+              'UPDATE hub_runs SET clean_exit_at = ? WHERE id = ? AND clean_exit_at IS NULL AND interrupted_at IS NULL',
+            ).run(now(), hubRunId);
+          });
+        } catch {
+          // 記録できなかった場合は次の起動で異常終了として扱う（2.5 の 6）
+        }
+        if (httpServer !== null) {
+          await httpServer.close();
+          httpServer = null;
+        }
+        db.close();
+        if (options.hubPidPath !== undefined) {
+          const uid = options.uidDeps?.getuid !== undefined ? options.uidDeps.getuid() : process.getuid?.();
+          removeOwnHubPidFile(options.hubPidPath, hubRunId, process.pid, uid);
+        }
+      })();
+      return await drainClosePromise;
+    };
 
     return {
       db,
@@ -278,20 +929,36 @@ export function createHub(options: CreateHubOptions): HubInstance {
       jobs,
       stamps,
       ctx,
-      minAcceptTicketWorkSeq,
-      freeze,
-      isAccepting: () => accepting,
-      stopAccepting: () => {
-        accepting = false;
+      hubRunId,
+      processStartedAt,
+      runState: () => runState,
+      enterRunning: () => {
+        if (closed || forcedStopped || runState !== 'starting') {
+          return false;
+        }
+        runState = 'running';
+        if (options.startPeriodicMergeCheck) {
+          startPeriodicTasks();
+        }
+        jobs.notifyPeriodicScan();
+        return true;
       },
+      isAccepting: isAcceptingOrchestratorOrSupervisor,
+      stopAccepting: () => {
+        forcedStopped = true;
+      },
+      requestDrain,
+      closeForDrain,
       startPeriodicTasks,
       stopPeriodicTasks,
       createMcpServer: (resolveCaller) => createHubMcpServer(ctx, resolveCaller),
-      async startHttp(port = config.mcp_port): Promise<McpHttpServer> {
+      async startHttp(port = config.mcp_port, reservedServer?: ReservedMcpServer): Promise<McpHttpServer> {
         httpServer = await startMcpHttpServer({
           port,
           ctx,
           orchestratorTokenHash: options.orchestratorTokenHash,
+          ...(reservedServer !== undefined ? { reservedServer } : {}),
+          isReady: () => !closed && runState !== 'starting',
         });
         currentMcpUrl = httpServer.url;
         return httpServer;
@@ -299,15 +966,32 @@ export function createHub(options: CreateHubOptions): HubInstance {
       async close(): Promise<void> {
         if (closed) return;
         closed = true;
-        accepting = false;
+        runState = 'closed';
+        forcedStopped = true;
+        const waiters = drainCompleteWaiters;
+        drainCompleteWaiters = [];
+        for (const w of waiters) w();
         stopPeriodicTasks();
         events.close();
         await jobs.shutdown();
+        try {
+          withImmediateTransaction(db, () => {
+            db.prepare(
+              'UPDATE hub_runs SET clean_exit_at = ? WHERE id = ? AND clean_exit_at IS NULL AND interrupted_at IS NULL',
+            ).run(now(), hubRunId);
+          });
+        } catch {
+          // 既に台帳が閉じられている等は無視
+        }
         if (httpServer !== null) {
           await httpServer.close();
           httpServer = null;
         }
         db.close();
+        if (options.hubPidPath !== undefined) {
+          const uid = options.uidDeps?.getuid !== undefined ? options.uidDeps.getuid() : process.getuid?.();
+          removeOwnHubPidFile(options.hubPidPath, hubRunId, process.pid, uid);
+        }
       },
     };
   } catch (err) {

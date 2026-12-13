@@ -19,6 +19,7 @@ import {
   FakeLauncherPort,
   makeTestConfig,
   type PortCallRecord,
+  testUidDeps,
 } from './fakes.ts';
 
 function allocateFreePort(): Promise<number> {
@@ -64,7 +65,7 @@ async function waitFor(cond: () => boolean, timeoutMs = 5000): Promise<void> {
 
 describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）', () => {
   it('自動09: 起動時の照合で done・台帳外・形違い・他プロジェクトの参照を消し、自プロジェクトの進行中を残す', async () => {
-    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'nrk-auto09-hub-'));
+    const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'nrk-auto09-hub-')));
     try {
       const hubHome = path.join(tmpRoot, 'hub');
       mkdirSync(hubHome, { mode: 0o700 });
@@ -135,6 +136,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
       git.mirrorRefs.set('refs/heads/other', COMMIT_BASE); // 形違い -> deleteMirrorRef で消える
 
       const handle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: hubHome },
         git,
         launcher,
@@ -597,7 +599,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
   });
 
   it('自動13: ハブの起動を止める（設定不正・worker_runtime 欠落・verifyAccess 不合格・prepareMirror 失敗・照合失敗）', async () => {
-    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'nrk-auto13-hub-'));
+    const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'nrk-auto13-hub-')));
     try {
       // 1. validateHubConfig の mirror_path 検証
       const baseCfg = makeTestConfig();
@@ -636,7 +638,11 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
       writeFileSync(path.join(hubHome1, 'hub-config.json'), JSON.stringify(cfgNoWr), { mode: 0o600 });
       chmodSync(path.join(hubHome1, 'hub-config.json'), 0o600);
       await assert.rejects(() =>
-        startMain({ env: { ...process.env, NORANEKO_HOME_DIR: hubHome1 }, startPeriodicMergeCheck: false }),
+        startMain({
+          uidDeps: testUidDeps,
+          env: { ...process.env, NORANEKO_HOME_DIR: hubHome1 },
+          startPeriodicMergeCheck: false,
+        }),
       );
 
       // 3. verifyAccess 不合格・prepareMirror 失敗・照合消去失敗で MCP 待受けを始めず台帳を閉じる
@@ -662,6 +668,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         let closedCalled = false;
         await assert.rejects(() =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: home },
             git,
             launcher,
@@ -722,6 +729,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         const git = new FakeHubGitPort();
         await assert.rejects(() =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: home },
             git,
             launcher: new FakeLauncherPort(git),
@@ -785,6 +793,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         await assert.rejects(
           () =>
             startMain({
+              uidDeps: testUidDeps,
               env: { ...process.env, NORANEKO_HOME_DIR: home },
               launcher: new FakeLauncherPort(new FakeHubGitPort()),
               workerRuntime: createTestWorkerRuntime(tmpRoot),
@@ -908,7 +917,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
   });
 
   it('自動20: 起動を止める途中で startHttp・startUi が一度も呼ばれない（4つの場合）', async () => {
-    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'nrk-auto20-hub-'));
+    const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'nrk-auto20-hub-')));
     try {
       const runFailBoot = async (
         setup: (git: FakeHubGitPort, launcher: FakeLauncherPort) => void,
@@ -937,6 +946,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         await assert.rejects(
           () =>
             startMain({
+              uidDeps: testUidDeps,
               env: { ...process.env, NORANEKO_HOME_DIR: home },
               git,
               launcher,
@@ -998,7 +1008,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
   });
 
   it('自動21: worker_runtime を省けるのは git と workerRuntime の両方を差し込む起動だけ', async () => {
-    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'nrk-auto21-hub-'));
+    const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'nrk-auto21-hub-')));
     try {
       const prepareHome = async () => {
         const home = path.join(tmpRoot, `hub-${Math.random().toString(16).slice(2, 8)}`);
@@ -1047,6 +1057,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         await assert.rejects(
           () =>
             startMain({
+              uidDeps: testUidDeps,
               env: { ...process.env, NORANEKO_HOME_DIR: home },
               git,
               launcher: new FakeLauncherPort(git),
@@ -1068,6 +1079,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         await assert.rejects(
           () =>
             startMain({
+              uidDeps: testUidDeps,
               env: { ...process.env, NORANEKO_HOME_DIR: home },
               launcher: new FakeLauncherPort(new FakeHubGitPort()),
               workerRuntime: createTestWorkerRuntime(tmpRoot),
@@ -1087,6 +1099,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
         const { home } = await prepareHome();
         const git = new FakeHubGitPort();
         const handle = await startMain({
+          uidDeps: testUidDeps,
           env: { ...process.env, NORANEKO_HOME_DIR: home },
           git,
           launcher: new FakeLauncherPort(git),

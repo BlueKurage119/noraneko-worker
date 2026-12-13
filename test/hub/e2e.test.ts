@@ -33,6 +33,7 @@ import {
   FakeHubGitPort,
   FakeLauncherPort,
   makeTestConfig,
+  testUidDeps,
 } from './fakes.ts';
 
 const LAUNCHER_MAIN_TS = path.resolve('src/launcher/main.ts');
@@ -177,7 +178,12 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       );
       chmodSync(configPath, 0o600);
       await assert.rejects(
-        () => startMain({ env: { ...process.env, NORANEKO_HOME_DIR: hubHome }, startPeriodicMergeCheck: false }),
+        () =>
+          startMain({
+            uidDeps: testUidDeps,
+            env: { ...process.env, NORANEKO_HOME_DIR: hubHome },
+            startPeriodicMergeCheck: false,
+          }),
         /worker_runtime が必須/,
       );
 
@@ -203,6 +209,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
         chmodSync(configPath, 0o600);
         await assert.rejects(() =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: hubHome },
             startUi: async () => async () => undefined,
             startPeriodicMergeCheck: false,
@@ -246,6 +253,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       await assert.rejects(
         () =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: hubHome },
             startUi: async () => async () => undefined,
             startPeriodicMergeCheck: false,
@@ -308,6 +316,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       chmodSync(configPath, 0o600);
 
       const handle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: hubHome },
         launcher: fakeLauncher,
         startUi: async () => async () => undefined,
@@ -449,6 +458,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
 
       const observedLauncherPortOpts: Array<{ executable: string; fixedArgs: readonly string[] }> = [];
       const defaultHandle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: hubHomeDefault },
         createLauncherPort: (opts) => {
           observedLauncherPortOpts.push(opts);
@@ -677,7 +687,11 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
         async launchCli(req, onFrame) {
           events.push({ op: 'launchCli', data: req });
           if (failLaunchCli) {
-            return { ok: false, error: { code: 'internal', message: `launchCli 失敗テスト (${req.cli})` } };
+            return {
+              ok: false,
+              error: { code: 'internal', message: `launchCli 失敗テスト (${req.cli})` },
+              stop_outcome: { status: 'not_started' },
+            };
           }
           return await baseLauncher.launchCli(req, onFrame);
         },
@@ -1128,6 +1142,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       chmodSync(passphrasePath, 0o600);
 
       const handle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
         launcher,
         git,
@@ -1206,6 +1221,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       try {
         await assert.rejects(() =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
             launcher,
             git,
@@ -1237,6 +1253,7 @@ describe('Issue 5 受け入れ試験（A-02〜A-06, M-04）', () => {
       chmodSync(configPath, 0o600);
 
       const handle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
         launcher,
         git,
@@ -1729,6 +1746,7 @@ if (phase === 'design') {
       chmodSync(configPath, 0o600);
 
       const handle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: hubHome },
         launcher: realLauncherPort,
         startPeriodicMergeCheck: false,
@@ -1845,13 +1863,13 @@ if (phase === 'design') {
         });
         assert.equal(approveRes.status, 200);
 
-        // 初回検収不合格を待つ
+        // 初回検収不合格を待つ（実プロセスの起動を2回通すので、単独でも約11秒かかる。全試験の並行実行でも収まるよう余裕を取る）
         await waitFor(() => {
           const v = handle.hub.db
             .prepare("SELECT COUNT(*) AS cnt FROM deliveries WHERE ticket_id = ? AND kind = 'verdict'")
             .get(ticketRow.id) as { cnt: number };
           return v.cnt >= 1;
-        });
+        }, 45000);
 
         // 初回判定が fail であることを確認し、decide_return で製造へ差し戻す
         const firstVerdict = handle.hub.db
@@ -2003,6 +2021,7 @@ if (phase === 'design') {
       chmodSync(configPath, 0o600);
 
       const handle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
         launcher,
         git,
@@ -2323,6 +2342,7 @@ describe('Issue 5 通しの1回目を受けた修正（A-11〜A-13）', () => {
       });
       chmodSync(configPath, 0o600);
       const handle = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
         launcher,
         git,

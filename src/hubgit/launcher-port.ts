@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
+import type { KillProcessGroupResult, LaunchCliRequest } from '../contracts/launcher.ts';
 import {
-  type LaunchCliRequest,
   LauncherErr,
   type LauncherError,
   LauncherOk,
@@ -11,7 +11,7 @@ import {
   type LaunchFrame,
   LaunchFrame as LaunchFrameSchemaRef,
 } from '../contracts/launcher.ts';
-import type { LauncherPort, LauncherResult } from '../contracts/ports.ts';
+import type { LaunchCliPortResult, LauncherPort, LauncherResult, LaunchStopOutcome } from '../contracts/ports.ts';
 
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_LINE_BYTES = 2 * 1024 * 1024;
@@ -31,6 +31,30 @@ function internalError<R>(message: string): LauncherResult<R> {
     ok: false,
     error: { code: 'internal', message },
   };
+}
+
+const PRE_START_ERROR_CODES = new Set<LauncherError['code']>([
+  'invalid_input',
+  'path_not_allowed',
+  'not_found',
+  'precondition',
+  'git_failed',
+]);
+
+function classifyKillResult(res: LauncherResult<KillProcessGroupResult>): LaunchStopOutcome {
+  if (!res.ok) {
+    return { status: 'unknown', reason: `kill_port_${res.error.code}` };
+  }
+  if (res.result.status === 'mismatch') {
+    return { status: 'unknown', reason: 'kill_pgid_mismatch' };
+  }
+  if ((res.result.status === 'killed' || res.result.status === 'already_gone') && res.result.remaining === 0) {
+    return { status: 'stopped' };
+  }
+  if (res.result.status === 'killed' && res.result.remaining > 0) {
+    return { status: 'remaining', remaining_count: res.result.remaining };
+  }
+  return { status: 'unknown', reason: 'kill_unexpected_result' };
 }
 
 export function createLauncherPort(options: { executable: string; fixedArgs: readonly string[] }): LauncherPort {
@@ -53,11 +77,22 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
 
   const executable = options.executable;
   const fixedArgs = [...options.fixedArgs];
+  // まだ戻っていない launch-cli の子と、その中で始めたグループ終了の要求の子（閉鎖のときに releaseOutstanding で切り離す）
+  const outstandingLaunches = new Set<ReturnType<typeof spawn>>();
+  let released = false;
+  const releaseChild = (child: ReturnType<typeof spawn>) => {
+    child.unref();
+    for (const stream of [child.stdin, child.stdout]) {
+      const s = stream as unknown as { unref?: () => void } | null;
+      s?.unref?.();
+    }
+  };
 
   async function invokeStandard<Op extends Exclude<LauncherOperationName, 'launch-cli'>, R>(
     op: Op,
     req: unknown,
     maxResponseBytes: number,
+    trackForRelease = false,
   ): Promise<LauncherResult<R>> {
     const parsedReq = LauncherRequest[op].safeParse(req);
     if (!parsedReq.success) {
@@ -74,6 +109,15 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
         stdio: ['pipe', 'pipe', 'ignore'],
         windowsHide: true,
       });
+      if (trackForRelease) {
+        outstandingLaunches.add(child);
+        child.on('close', () => {
+          outstandingLaunches.delete(child);
+        });
+        if (released) {
+          releaseChild(child);
+        }
+      }
 
       const stdoutChunks: Buffer[] = [];
       let totalBytes = 0;
@@ -181,12 +225,20 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
     verifyInstructions: (req) => invokeStandard('verify-instructions', req, DEFAULT_MAX_RESPONSE_BYTES),
     verifyAccess: (req) => invokeStandard('verify-access', req, DEFAULT_MAX_RESPONSE_BYTES),
 
-    async launchCli(req: LaunchCliRequest, onFrame: (f: LaunchFrame) => void) {
+    releaseOutstanding() {
+      released = true;
+      for (const child of outstandingLaunches) {
+        releaseChild(child);
+      }
+    },
+
+    async launchCli(req: LaunchCliRequest, onFrame: (f: LaunchFrame) => void): Promise<LaunchCliPortResult> {
       const parsedReq = LauncherRequest['launch-cli'].safeParse(req);
       if (!parsedReq.success) {
         return {
           ok: false,
           error: { code: 'invalid_input', message: '要求データの形式が仕様と一致しません' },
+          stop_outcome: { status: 'not_started' },
         };
       }
 
@@ -197,26 +249,35 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
           stdio: ['pipe', 'pipe', 'ignore'],
           windowsHide: true,
         });
+        outstandingLaunches.add(child);
+        child.on('close', () => {
+          outstandingLaunches.delete(child);
+        });
+        if (released) {
+          releaseChild(child);
+        }
 
         let lineBuffer = Buffer.alloc(0);
         let state: 'init' | 'started' | 'ended' | 'errored' = 'init';
         let exitFrame: Extract<LaunchFrame, { type: 'exit' }> | null = null;
         let errorFrame: Extract<LaunchFrame, { type: 'error' }> | null = null;
         let protocolError: string | null = null;
+        let protocolReason = 'protocol_error';
         let settled = false;
 
         let startedGroup: { readonly pgid: number; readonly pg_started_at: string } | null = null;
         let aborting = false;
 
-        const abortWithInternal = (message: string) => {
+        const abortWithInternal = (message: string, reasonCode: string) => {
           if (protocolError === null) {
             protocolError = message;
+            protocolReason = reasonCode;
           }
           if (aborting) {
             return;
           }
           aborting = true;
-          const finish = () => {
+          const finish = (stopOutcome: LaunchStopOutcome) => {
             child.stdout?.destroy();
             child.stdin?.destroy();
             try {
@@ -226,18 +287,28 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
             }
             if (!settled) {
               settled = true;
-              resolve(internalError(protocolError ?? message));
+              resolve({
+                ok: false,
+                error: { code: 'internal', message: protocolError ?? message },
+                stop_outcome: stopOutcome,
+              });
             }
           };
           // CLI は別の detached グループで動くため、起動係を止める前に、受け取った PGID・開始時刻で終了を要求して完了を待つ
           const target = startedGroup;
           if (target === null) {
-            finish();
+            finish({ status: 'unknown', reason: protocolReason });
             return;
           }
-          invokeStandard('kill-process-group', target, DEFAULT_MAX_RESPONSE_BYTES)
-            .catch(() => undefined)
-            .finally(finish);
+          invokeStandard<'kill-process-group', KillProcessGroupResult>(
+            'kill-process-group',
+            target,
+            DEFAULT_MAX_RESPONSE_BYTES,
+            true,
+          )
+            .then((killRes) => classifyKillResult(killRes))
+            .catch((): LaunchStopOutcome => ({ status: 'unknown', reason: 'kill_port_exception' }))
+            .then((stopOutcome) => finish(stopOutcome));
         };
 
         const processLine = (lineBuf: Buffer) => {
@@ -248,7 +319,7 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
           try {
             lineText = new TextDecoder('utf-8', { fatal: true }).decode(lineBuf).trim();
           } catch {
-            abortWithInternal('起動係の NDJSON 行を UTF-8 復号できませんでした');
+            abortWithInternal('起動係の NDJSON 行を UTF-8 復号できませんでした', 'invalid_utf8');
             return;
           }
           if (lineText.length === 0) {
@@ -258,40 +329,40 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
           try {
             parsedJson = JSON.parse(lineText);
           } catch {
-            abortWithInternal('起動係の NDJSON 行が壊れています');
+            abortWithInternal('起動係の NDJSON 行が壊れています', 'invalid_json');
             return;
           }
 
           // LaunchFrame を動的 import せず契約スキーマで検証するため、ここで同期 import 済みを使う
           const frameParsed = LaunchFrameSchemaRef.safeParse(parsedJson);
           if (!frameParsed.success) {
-            abortWithInternal('起動係の NDJSON フレーム形式が不正です');
+            abortWithInternal('起動係の NDJSON フレーム形式が不正です', 'invalid_frame');
             return;
           }
           const frame = frameParsed.data;
 
           if (frame.type === 'started') {
             if (state !== 'init') {
-              abortWithInternal('started フレームの順序が不正です');
+              abortWithInternal('started フレームの順序が不正です', 'invalid_frame_order');
               return;
             }
             state = 'started';
             startedGroup = { pgid: frame.pgid, pg_started_at: frame.pg_started_at };
           } else if (frame.type === 'stdout' || frame.type === 'stderr') {
             if (state !== 'started') {
-              abortWithInternal('出力フレームが started の前または終了後に届きました');
+              abortWithInternal('出力フレームが started の前または終了後に届きました', 'invalid_frame_order');
               return;
             }
           } else if (frame.type === 'exit') {
             if (state !== 'started') {
-              abortWithInternal('exit フレームの順序が不正です');
+              abortWithInternal('exit フレームの順序が不正です', 'invalid_frame_order');
               return;
             }
             state = 'ended';
             exitFrame = frame;
           } else if (frame.type === 'error') {
             if (state !== 'init') {
-              abortWithInternal('error フレームの順序が不正です');
+              abortWithInternal('error フレームの順序が不正です', 'invalid_frame_order');
               return;
             }
             state = 'errored';
@@ -301,15 +372,25 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
           try {
             onFrame(frame);
           } catch {
-            abortWithInternal('フレーム処理コールバックで例外が発生しました');
+            abortWithInternal('フレーム処理コールバックで例外が発生しました', 'callback_exception');
           }
         };
 
         child.on('error', () => {
-          if (!settled && !aborting) {
+          if (settled || aborting) return;
+          // 起動係の生成自体に失敗した（プロセスが作られていない）。担当は生成されていないので not_started（設計 2.3）
+          if (child.pid === undefined) {
             settled = true;
-            resolve(internalError('起動係の実行に失敗しました'));
+            child.stdout?.destroy();
+            child.stdin?.destroy();
+            resolve({
+              ok: false,
+              error: { code: 'internal', message: '起動係の実行に失敗しました' },
+              stop_outcome: { status: 'not_started' },
+            });
+            return;
           }
+          abortWithInternal('起動係の実行に失敗しました', 'spawn_error');
         });
 
         child.stdout?.on('data', (chunk: Buffer) => {
@@ -321,12 +402,12 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
             const nlIdx = lineBuffer.indexOf(0x0a);
             if (nlIdx === -1) {
               if (lineBuffer.length > MAX_LINE_BYTES) {
-                abortWithInternal('起動係の NDJSON 行長が上限を超えました');
+                abortWithInternal('起動係の NDJSON 行長が上限を超えました', 'line_too_long');
               }
               break;
             }
             if (nlIdx > MAX_LINE_BYTES) {
-              abortWithInternal('起動係の NDJSON 行長が上限を超えました');
+              abortWithInternal('起動係の NDJSON 行長が上限を超えました', 'line_too_long');
               break;
             }
             const line = lineBuffer.subarray(0, nlIdx);
@@ -351,7 +432,11 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
           }
           if (protocolError !== null) {
             settled = true;
-            resolve(internalError(protocolError));
+            resolve({
+              ok: false,
+              error: { code: 'internal', message: protocolError },
+              stop_outcome: { status: 'unknown', reason: protocolReason },
+            });
             return;
           }
           if (state === 'ended' && exitFrame !== null && code === 0) {
@@ -361,11 +446,14 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
           }
           if (state === 'errored' && errorFrame !== null && isExpectedExitCode(errorFrame.error.code, code)) {
             settled = true;
-            resolve({ ok: false, error: errorFrame.error });
+            const stopOutcome: LaunchStopOutcome = PRE_START_ERROR_CODES.has(errorFrame.error.code)
+              ? { status: 'not_started' }
+              : { status: 'unknown', reason: `error_frame_${errorFrame.error.code}` };
+            resolve({ ok: false, error: errorFrame.error, stop_outcome: stopOutcome });
             return;
           }
           // started 後に終端フレームなしで閉じた場合など、受信済みの PGID・開始時刻があればグループ終了を依頼してから internal を返す
-          abortWithInternal('起動係が正しい終端フレームを返さずに終了しました');
+          abortWithInternal('起動係が正しい終端フレームを返さずに終了しました', 'invalid_termination');
         });
 
         if (child.stdin) {

@@ -1184,7 +1184,7 @@ describe('業務フロー統合試験', () => {
       const delivCnt = (hub.db.prepare('SELECT COUNT(*) AS cnt FROM deliveries').get() as { cnt: number }).cnt;
       assert.equal(delivCnt, 1);
 
-      // ブランチ更新未済で承認依頼が transient になり、DT-22 に失敗記録があること
+      // Issue 50 2.7：ブランチ更新の失敗で No.20 一時停止になり、submit_approval_request は state_mismatch になる
       const arTrans = await callMcpTool(orchConn.client, 'submit_approval_request', {
         idempotency_key: 'a07_ar_trans',
         work_no: workNo,
@@ -1195,7 +1195,13 @@ describe('業務フロー統合試験', () => {
         deferred_points: 'N',
       });
       assert.equal(arTrans.outcome, 'rejected');
-      if (arTrans.outcome === 'rejected') assert.equal(arTrans.rejection.category, 'transient');
+      if (arTrans.outcome === 'rejected') assert.equal(arTrans.rejection.category, 'state_mismatch');
+      const tPaused = hub.db
+        .prepare('SELECT state, paused_from_state, pause_reasons_json FROM tickets WHERE work_no = ?')
+        .get(workNo) as { state: string; paused_from_state: string | null; pause_reasons_json: string };
+      assert.equal(tPaused.state, 'paused');
+      assert.equal(tPaused.paused_from_state, 'designing');
+      assert.deepEqual(JSON.parse(tPaused.pause_reasons_json), ['cli_failure']);
 
       const opLog = hub.db
         .prepare("SELECT * FROM operation_log WHERE operation = 'advance_work_branch' AND result = 'rejected'")
@@ -1443,7 +1449,7 @@ describe('業務フロー統合試験', () => {
       assert.equal(inProgCount, 0);
       launcher.cloneStatus = origCloneStatus;
 
-      // 3. advanceWorkBranch が例外を投げた場合も branchHead 照合・通知・DT-22・submit_approval_request transient 拒否が行われること
+      // 3. advanceWorkBranch が例外を投げた場合も branchHead 照合・通知・DT-22・No.20 一時停止が行われること
       git.advanceWorkBranch = async () => {
         throw new Error('git failure');
       };
@@ -1470,8 +1476,14 @@ describe('業務フロー統合試験', () => {
       });
       assert.equal(appAfterAdvErr.outcome, 'rejected');
       if (appAfterAdvErr.outcome === 'rejected') {
-        assert.equal(appAfterAdvErr.rejection.category, 'transient');
+        assert.equal(appAfterAdvErr.rejection.category, 'state_mismatch');
       }
+      const w1Row = hub.db.prepare('SELECT state, paused_from_state FROM tickets WHERE work_no = ?').get(w1) as {
+        state: string;
+        paused_from_state: string | null;
+      };
+      assert.equal(w1Row.state, 'paused');
+      assert.equal(w1Row.paused_from_state, 'designing');
 
       // 4. runChecks が例外を投げた場合に check_runs.ended_at が NULL で残らないこと
       launcher.runChecks = async () => {

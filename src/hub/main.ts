@@ -1,36 +1,47 @@
 import { randomBytes } from 'node:crypto';
-import {
-  chmodSync,
-  closeSync,
-  constants,
-  fstatSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  realpathSync,
-  type Stats,
-  statSync,
-  writeSync,
-} from 'node:fs';
-import os from 'node:os';
+import { chmodSync, closeSync, constants, openSync, realpathSync, statSync, writeSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type HubConfig, type WorkerRuntimeConfig, WorkNo } from '../contracts/common.ts';
 import type { CliKind, Phase } from '../contracts/domain.ts';
 import type { HubGitPort, LauncherPort, StampService } from '../contracts/ports.ts';
 import { createHubGitPort, createLauncherPort } from '../hubgit/index.ts';
-import { startStampUi } from '../ui/index.ts';
+import { type StampUiHandle, startStampUi } from '../ui/index.ts';
 import { generateTokenPair, hashToken, type RandomBytesFn } from './auth.ts';
-import { createHub, type HubInstance, validateHubConfig } from './hub.ts';
+import {
+  CliSyntaxError,
+  type CommandDeps,
+  type OsProcessInfo,
+  parseMainCliArgs,
+  resolveHubHomeDir,
+  runConfirmEndedCommand,
+  runStatusCommand,
+  runStopCommand,
+  writeHubPidFile,
+} from './control.ts';
+import { type ReservedMcpServer, reserveMcpPort } from './http.ts';
+import { createHub, type DrainRequestResult, type HubInstance, validateHubConfig } from './hub.ts';
 import type { WorkerRuntime } from './jobs.ts';
+import {
+  assertOwnedAndMode,
+  ensureSecureDir,
+  lstatIfExists,
+  readSecureFileStrict,
+  type UidLookupDeps,
+  verifyExecutionUids,
+  verifySecureFileIfExists,
+  verifyWorkerUidMismatch,
+} from './security.ts';
+
+export { ensureSecureDir, readSecureFileStrict, resolveHubHomeDir };
 
 export type StartUiFn = (params: {
   host: string;
   port: number;
   passphrase: string;
   stamps: StampService;
-}) => Promise<() => Promise<void>>;
+  isReady?: () => boolean;
+}) => Promise<(() => Promise<void>) | StampUiHandle>;
 
 export interface StartMainOptions {
   launcher?: LauncherPort;
@@ -39,9 +50,13 @@ export interface StartMainOptions {
   workerRuntime?: WorkerRuntime;
   startUi?: StartUiFn;
   env?: NodeJS.ProcessEnv;
+  hubDir?: string | null;
   rng?: RandomBytesFn;
   startPeriodicMergeCheck?: boolean;
   createHub?: typeof createHub;
+  uidDeps?: UidLookupDeps;
+  inspectProcess?: (pid: number) => OsProcessInfo | null;
+  shouldAbortStart?: () => boolean;
 }
 
 export interface MainHandle {
@@ -51,72 +66,9 @@ export interface MainHandle {
   readonly mcpPort: number;
   readonly uiHost: string | undefined;
   readonly hubHomeDir: string;
+  requestDrain(): DrainRequestResult;
+  closeForDrain(): Promise<void>;
   close(): Promise<void>;
-}
-
-export function resolveHubHomeDir(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.NORANEKO_HOME_DIR;
-  if (override !== undefined && override.length > 0) {
-    return path.resolve(override);
-  }
-  return path.join(os.homedir(), '.noraneko');
-}
-
-function assertOwnedAndMode(st: Stats, targetPath: string, expectedMode: number, expectedKind: 'dir' | 'file'): void {
-  if (st.isSymbolicLink()) {
-    throw new Error(`シンボリックリンクは許可されていません: ${targetPath}`);
-  }
-  if (expectedKind === 'dir' && !st.isDirectory()) {
-    throw new Error(`ディレクトリではありません: ${targetPath}`);
-  }
-  if (expectedKind === 'file' && !st.isFile()) {
-    throw new Error(`通常ファイルではありません: ${targetPath}`);
-  }
-  const currentUid = process.getuid?.();
-  if (currentUid !== undefined && st.uid !== currentUid) {
-    throw new Error(`所有者が現在のユーザーと一致しません: ${targetPath}`);
-  }
-  const actualMode = st.mode & 0o777;
-  if (actualMode !== expectedMode) {
-    throw new Error(
-      `権限が不正です（期待=${expectedMode.toString(8)}, 実際=${actualMode.toString(8)}）: ${targetPath}`,
-    );
-  }
-}
-
-function lstatIfExists(targetPath: string): Stats | null {
-  try {
-    return lstatSync(targetPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      return null;
-    }
-    throw err;
-  }
-}
-
-export function ensureSecureDir(dirPath: string): void {
-  const st = lstatIfExists(dirPath);
-  if (st === null) {
-    mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-    chmodSync(dirPath, 0o700);
-    return;
-  }
-  assertOwnedAndMode(st, dirPath, 0o700, 'dir');
-}
-
-export function readSecureFileStrict(filePath: string): string {
-  const lst = lstatSync(filePath);
-  assertOwnedAndMode(lst, filePath, 0o600, 'file');
-
-  const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-  try {
-    const fst = fstatSync(fd);
-    assertOwnedAndMode(fst, filePath, 0o600, 'file');
-    return readFileSync(fd, 'utf8');
-  } finally {
-    closeSync(fd);
-  }
 }
 
 export function loadOrCreateSecretLine(filePath: string, rng: RandomBytesFn = randomBytes): string {
@@ -420,20 +372,24 @@ function createDefaultWorkerRuntime(wr: WorkerRuntimeConfig, workRootReal: strin
 export async function startMain(options: StartMainOptions = {}): Promise<MainHandle> {
   const env = options.env ?? process.env;
   const rng = options.rng ?? randomBytes;
-  const hubHomeDir = resolveHubHomeDir(env);
+  const currentUid = verifyExecutionUids(options.uidDeps);
+  const hubHomeDir = resolveHubHomeDir(env, options.hubDir);
   const prevUmask = process.umask(0o077);
 
+  let reservedMcp: ReservedMcpServer | null = null;
+
   try {
-    ensureSecureDir(hubHomeDir);
-    ensureSecureDir(path.join(hubHomeDir, 'logs'));
-    ensureSecureDir(path.join(hubHomeDir, 'logs', 'checks'));
+    ensureSecureDir(hubHomeDir, currentUid);
+    ensureSecureDir(path.join(hubHomeDir, 'logs'), currentUid);
+    ensureSecureDir(path.join(hubHomeDir, 'logs', 'checks'), currentUid);
 
     const configPath = path.join(hubHomeDir, 'hub-config.json');
     if (lstatIfExists(configPath) === null) {
       throw new Error('hub-config.json が見つかりません');
     }
-    const configRaw = JSON.parse(readSecureFileStrict(configPath)) as unknown;
+    const configRaw = JSON.parse(readSecureFileStrict(configPath, currentUid)) as unknown;
     const parsedConfig = validateHubConfig(configRaw);
+    verifyWorkerUidMismatch(currentUid, parsedConfig.worker_user, options.uidDeps);
 
     const tokenPath = path.join(hubHomeDir, 'orchestrator-token');
     const passphrasePath = path.join(hubHomeDir, 'passphrase');
@@ -442,13 +398,13 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
     const orchestratorTokenHash = hashToken(orchestratorToken);
 
     const dbPath = path.join(hubHomeDir, 'ledger.db');
+    const pidPath = path.join(hubHomeDir, 'hub.pid');
     const dbFiles = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`];
     for (const target of dbFiles) {
-      const st = lstatIfExists(target);
-      if (st !== null) {
-        assertOwnedAndMode(st, target, 0o600, 'file');
-      }
+      verifySecureFileIfExists(target, currentUid);
     }
+    // 既存の hub.pid も、台帳と同じく通常ファイル・所有者・0600 を台帳を開く前に確かめる（2.6）
+    verifySecureFileIfExists(pidPath, currentUid);
 
     const needsDefaultGit = options.git === undefined;
     const needsDefaultWorkerRuntime = options.workerRuntime === undefined;
@@ -497,6 +453,9 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
       projects: resolvedProjects,
     };
 
+    // 2.6：MCP ポートを台帳の書換え前に確保し、通常運転まで受付を閉じておく
+    reservedMcp = await reserveMcpPort(resolvedConfig.mcp_port);
+
     if (lstatIfExists(dbPath) === null) {
       const fd = openSync(dbPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
       closeSync(fd);
@@ -512,11 +471,16 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
       git,
       workerRuntime,
       rng,
+      initialRunState: 'starting',
+      hubPidPath: pidPath,
+      ...(options.inspectProcess !== undefined ? { inspectProcess: options.inspectProcess } : {}),
+      ...(options.uidDeps !== undefined ? { uidDeps: options.uidDeps } : {}),
       startPeriodicMergeCheck: false,
       redactStrings: [orchestratorToken, passphrase],
       log: (line) => console.error(line),
     });
 
+    let uiHandleRef: StampUiHandle | null = null;
     let stopUi: (() => Promise<void>) | null = null;
     let closed = false;
 
@@ -534,15 +498,46 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
           uiErr = err;
         } finally {
           stopUi = null;
+          uiHandleRef = null;
         }
       }
       try {
         await hub.close();
       } finally {
+        if (reservedMcp !== null) {
+          await reservedMcp.close().catch(() => undefined);
+          reservedMcp = null;
+        }
         process.umask(prevUmask);
       }
       if (uiErr !== null) {
         throw uiErr;
+      }
+    };
+
+    const closeForDrain = async () => {
+      if (closed) return;
+      closed = true;
+      try {
+        await hub.closeForDrain({
+          beforeServerClose: async () => {
+            if (uiHandleRef !== null) {
+              uiHandleRef.stopNewRequests();
+              await uiHandleRef.waitForInFlight();
+            }
+            if (stopUi !== null) {
+              await stopUi();
+              stopUi = null;
+              uiHandleRef = null;
+            }
+          },
+        });
+      } finally {
+        if (reservedMcp !== null) {
+          await reservedMcp.close().catch(() => undefined);
+          reservedMcp = null;
+        }
+        process.umask(prevUmask);
       }
     };
 
@@ -618,35 +613,59 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
       for (const target of dbFiles) {
         const st = lstatIfExists(target);
         if (st !== null) {
-          assertOwnedAndMode(st, target, 0o600, 'file');
+          assertOwnedAndMode(st, target, 0o600, 'file', currentUid);
         }
       }
 
-      const httpServer = await hub.startHttp(resolvedConfig.mcp_port);
+      const httpServer = await hub.startHttp(resolvedConfig.mcp_port, reservedMcp);
       let uiHost: string | undefined;
 
       const startUiFn: StartUiFn =
         options.startUi ??
-        (async ({ port: uiPort, passphrase: uiPassphrase, stamps }) => {
+        (async ({ port: uiPort, passphrase: uiPassphrase, stamps, isReady }) => {
           const uiHandle = await startStampUi({
             port: uiPort,
             passphrase: uiPassphrase,
             stampService: stamps,
+            ...(isReady !== undefined ? { isReady } : {}),
           });
+          uiHandleRef = uiHandle;
           uiHost = uiHandle.host;
           return async () => {
             await uiHandle.close();
           };
         });
-      stopUi = await startUiFn({
+      const uiStarted = await startUiFn({
         host: '127.0.0.1',
         port: resolvedConfig.ui_port,
         passphrase,
         stamps: hub.stamps,
+        isReady: () => {
+          const st = hub.runState();
+          return st !== 'starting' && st !== 'closed';
+        },
+      });
+      if (typeof uiStarted === 'function') {
+        stopUi = uiStarted;
+      } else {
+        uiHandleRef = uiStarted;
+        uiHost = uiStarted.host;
+        stopUi = () => uiStarted.close();
+      }
+
+      // 通常運転に入る直前に hub.pid を一時ファイルからの改名で公開する（2.6）
+      writeHubPidFile(pidPath, {
+        pid: process.pid,
+        process_started_at: hub.processStartedAt,
+        hub_run_id: hub.hubRunId,
       });
 
-      if (options.startPeriodicMergeCheck ?? true) {
-        hub.startPeriodicTasks();
+      // 起動準備中にシグナルを受けていれば通常運転へ移らない（2.5 の 1）
+      if (!(options.shouldAbortStart?.() ?? false)) {
+        hub.enterRunning();
+        if (options.startPeriodicMergeCheck ?? true) {
+          hub.startPeriodicTasks();
+        }
       }
 
       return {
@@ -656,6 +675,8 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
         mcpPort: httpServer.port,
         uiHost,
         hubHomeDir,
+        requestDrain: () => hub.requestDrain(),
+        closeForDrain,
         close: closeAll,
       };
     } catch (err) {
@@ -663,6 +684,9 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
       throw err;
     }
   } catch (err) {
+    if (reservedMcp !== null) {
+      await reservedMcp.close().catch(() => undefined);
+    }
     process.umask(prevUmask);
     throw err;
   }
@@ -680,43 +704,108 @@ function isDirectExecution(): boolean {
   }
 }
 
-if (isDirectExecution()) {
-  let handle: MainHandle | null = null;
-  let shuttingDown = false;
+// 引数からコマンドを選んで流し、終了コード（成功 0、権限・対象・運転の失敗 1、構文誤り 2）を返す
+export async function runMainCli(
+  argv: readonly string[],
+  options: { commandDeps?: CommandDeps; serveOptions?: StartMainOptions } = {},
+): Promise<number> {
+  let cmd: ReturnType<typeof parseMainCliArgs>;
+  try {
+    cmd = parseMainCliArgs(argv);
+  } catch (err) {
+    if (err instanceof CliSyntaxError) {
+      console.error(err.message);
+      return 2;
+    }
+    throw err;
+  }
 
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    try {
-      if (handle !== null) {
-        await handle.close();
-      }
-      process.exitCode = 0;
-    } catch (err) {
-      console.error('終了処理に失敗しました:', err instanceof Error ? err.message : String(err));
-      process.exitCode = 1;
+  if (cmd.kind === 'stop') {
+    return await runStopCommand(cmd.hubDir, options.commandDeps);
+  }
+  if (cmd.kind === 'status') {
+    return await runStatusCommand(cmd.hubDir, options.commandDeps);
+  }
+  if (cmd.kind === 'confirm-ended') {
+    return await runConfirmEndedCommand(cmd.hubDir, cmd.target, options.commandDeps);
+  }
+  return await serveUntilDrained({
+    hubDir: cmd.hubDir,
+    ...(options.serveOptions !== undefined ? { startOptions: options.serveOptions } : {}),
+  });
+}
+
+async function runDirectCli(argv: readonly string[]): Promise<void> {
+  process.exitCode = await runMainCli(argv);
+}
+
+export interface ServeOptions {
+  hubDir: string | null;
+  // 試験用：startMain に渡す追加の設定（代用の Git・起動係など）
+  startOptions?: StartMainOptions;
+}
+
+// serve の本体。SIGINT・SIGTERM を継続して受け、同じ計画停止の処理に渡す（2.5 の 1）。
+// 計画停止が済んで閉鎖したら終了コード（成功で 0）を返す。起動に失敗したら 1
+export async function serveUntilDrained(options: ServeOptions): Promise<0 | 1> {
+  let handle: MainHandle | null = null;
+  let drainRequested = false;
+  let drainStarted = false;
+  let exitCode: 0 | 1 = 0;
+  let finish: (() => void) | null = null;
+  const finished = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+
+  const triggerDrain = () => {
+    drainRequested = true;
+    if (handle === null) {
+      return;
+    }
+    const res = handle.requestDrain();
+    if (res.summary !== null) {
+      console.log(res.summary);
+    }
+    if (!drainStarted) {
+      drainStarted = true;
+      void handle
+        .closeForDrain()
+        .catch((err) => {
+          console.error('終了処理に失敗しました:', err instanceof Error ? err.message : String(err));
+          exitCode = 1;
+        })
+        .finally(() => {
+          finish?.();
+        });
     }
   };
 
-  process.once('SIGINT', () => {
-    void shutdown();
-  });
-  process.once('SIGTERM', () => {
-    void shutdown();
-  });
+  const onSignal = () => {
+    triggerDrain();
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
 
-  startMain()
-    .then((h) => {
-      handle = h;
-      if (shuttingDown) {
-        void h.close().catch((err) => {
-          console.error('終了処理に失敗しました:', err instanceof Error ? err.message : String(err));
-          process.exitCode = 1;
-        });
-      }
-    })
-    .catch((err) => {
-      console.error('ハブの起動に失敗しました:', err instanceof Error ? err.message : String(err));
-      process.exitCode = 1;
+  try {
+    handle = await startMain({
+      ...(options.startOptions ?? {}),
+      hubDir: options.hubDir,
+      shouldAbortStart: () => drainRequested,
     });
+    if (drainRequested) {
+      triggerDrain();
+    }
+    await finished;
+  } catch (err) {
+    console.error('ハブの起動に失敗しました:', err instanceof Error ? err.message : String(err));
+    exitCode = 1;
+  } finally {
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+  }
+  return exitCode;
+}
+
+if (isDirectExecution()) {
+  void runDirectCli(process.argv.slice(2));
 }

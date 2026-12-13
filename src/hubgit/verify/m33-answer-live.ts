@@ -15,7 +15,7 @@ import {
   makeTestConfig,
 } from '../../../test/hub/fakes.ts';
 import type { ExitFrame, LaunchFrame, WriteFileRequestInput, WriteFileResult } from '../../contracts/launcher.ts';
-import type { LauncherResult } from '../../contracts/ports.ts';
+import type { LaunchCliPortResult, LauncherResult } from '../../contracts/ports.ts';
 import { buildWorkerArgs, createHub, hashToken } from '../../hub/index.ts';
 import { consoleIo, emitErr, formatOutput, type M12Io } from './m12-common.ts';
 
@@ -189,7 +189,7 @@ class LiveLauncher extends FakeLauncherPort {
   override async launchCli(
     req: Parameters<FakeLauncherPort['launchCli']>[0],
     onFrame: (f: LaunchFrame) => void,
-  ): Promise<LauncherResult<{ exit: ExitFrame }>> {
+  ): Promise<LaunchCliPortResult> {
     const purpose = this.hubDb?.prepare('SELECT purpose FROM launches WHERE id = ?').get(req.launch_id) as
       | { purpose: string }
       | undefined;

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { createHub, hashToken } from '../../src/hub/index.ts';
+import { confirmProcessEnded, createHub, hashToken, hasSlotEndUnconfirmed } from '../../src/hub/index.ts';
 import {
   COMMIT_BUILD_1_DELIV,
   callMcpTool,
@@ -115,22 +115,29 @@ describe('終了処理と枠停止の解除', () => {
     }
   });
 
-  it('終了確認に一度失敗した枠も、後の終了確認の成功で停止が解除される', async () => {
+  it('終了確認に一度失敗した起動は未確認として残り、終了確認の記録で解消される', async () => {
     const git = new FakeHubGitPort();
     const launcher = new FakeLauncherPort(git);
     const { hub, tmpDir } = await setup('nrk-sd-block-', launcher, git);
     try {
       await hub.jobs.drainJobs();
       const launch = hub.db.prepare('SELECT id, slot_id FROM launches').get() as { id: number; slot_id: number };
-      const blocked = (hub.jobs as unknown as { blockedSlots: Set<number> }).blockedSlots;
 
       launcher.killFailCount = 1;
       await hub.jobs.killLaunch(launch.id, 'delivered');
-      assert.equal(blocked.has(launch.slot_id), true);
+      assert.equal(hasSlotEndUnconfirmed(hub.db, launch.slot_id), true);
 
-      await hub.jobs.killLaunch(launch.id, 'timeout');
-      assert.equal(blocked.has(launch.slot_id), false);
+      const res = confirmProcessEnded(hub.db, {
+        target: { kind: 'launch', launchId: launch.id },
+        confirmedByUid: 1000,
+        now: hub.ctx.now(),
+      });
+      assert.equal(res.ok, true);
+      assert.equal(hasSlotEndUnconfirmed(hub.db, launch.slot_id), false);
     } finally {
+      for (const rec of launcher.launched) {
+        rec.resolveExit?.({ type: 'exit', code: null, signal: 'SIGKILL' });
+      }
       await hub.close();
       rmSync(tmpDir, { recursive: true, force: true });
     }

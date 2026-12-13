@@ -116,6 +116,15 @@ function writePrivateLogFile(targetPath: string, data: Buffer): void {
   }
 }
 
+// run-checks の呼出しの後に、検査プロセスの終了を確認できなかった失敗（呼出しの例外、internal の応答）。
+// 呼出しの前の検証エラーや、生成前と確認できる起動係の拒否は、この型にしない（設計 2.7 の 5）
+export class ChecksEndUnconfirmedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ChecksEndUnconfirmedError';
+  }
+}
+
 export async function runChecksAndSaveLogs(options: {
   launcher: LauncherPort;
   logRoot: string;
@@ -159,13 +168,23 @@ export async function runChecksAndSaveLogs(options: {
   }
   const req = parsedReq.data;
 
-  const res = await options.launcher.runChecks(req);
+  let res: Awaited<ReturnType<LauncherPort['runChecks']>>;
+  try {
+    res = await options.launcher.runChecks(req);
+  } catch {
+    throw new ChecksEndUnconfirmedError('run-checks の呼出しが例外で終わりました');
+  }
   if (!res.ok) {
+    // internal は検査の開始後にも返るので、終了を確認できない扱いにする。ほかの拒否は開始前の失敗
+    if (res.error.code === 'internal') {
+      throw new ChecksEndUnconfirmedError(`検査の実行に失敗しました: ${res.error.code}`);
+    }
     throw new Error(`検査の実行に失敗しました: ${res.error.code}`);
   }
 
   if (res.result.items.length !== req.commands.length) {
-    throw new Error('検査結果の項目数が要求と一致しません');
+    // 成功応答の不整合：検査の結果を信頼できず、終了を確認できない扱いにする（設計 2.7 の 5）
+    throw new ChecksEndUnconfirmedError('検査結果の項目数が要求と一致しません');
   }
 
   const decodedOutputs: Buffer[] = [];
@@ -178,9 +197,13 @@ export async function runChecksAndSaveLogs(options: {
       actual.name !== expected.name ||
       actual.required !== expected.required
     ) {
-      throw new Error('検査結果の項目順序または属性が要求と一致しません');
+      throw new ChecksEndUnconfirmedError('検査結果の項目順序または属性が要求と一致しません');
     }
-    decodedOutputs.push(decodeStrictBase64(actual.output_b64));
+    try {
+      decodedOutputs.push(decodeStrictBase64(actual.output_b64));
+    } catch {
+      throw new ChecksEndUnconfirmedError('検査結果の出力を復号できません');
+    }
   }
 
   const targetDir = ensurePrivateDirChain(logRootReal, ['logs', 'checks', options.work_no]);

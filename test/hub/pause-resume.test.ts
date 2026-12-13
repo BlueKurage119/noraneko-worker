@@ -10,6 +10,7 @@ import type { Envelope } from '../../src/contracts/envelope.ts';
 import type { CancelStampInput, PauseStampInput, ResumeStampInput } from '../../src/contracts/ui-api.ts';
 import {
   applyTransition,
+  confirmProcessEnded,
   createHub,
   formatWorkNo,
   hashToken,
@@ -768,7 +769,7 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
   });
 
   it('B-03: 待ち行列の予約と起こす仕事の行が取り消され、鍵待ちの起こす仕事の予約からは起動記録ができない', async () => {
-    // ① 遷移による予約が待ち行列にある間
+    // ① 遷移による予約が台帳の待ちにある間
     {
       const env = await makeEnv();
       try {
@@ -776,15 +777,20 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
         await proposeRoster(env, workNo);
         await deliverDesign(env, workNo);
         const requestId = await requestApproval(env, workNo);
-        const orig = env.hub.jobs.scheduleLaunch.bind(env.hub.jobs);
-        env.hub.jobs.scheduleLaunch = (r) => orig(r, false);
+        env.hub.jobs.setScannerPausedForTest(true);
         await stampDesignApproval(env, workNo, requestId);
         const before = launchesOf(env, workNo).length;
         accepted(await pause(env, workNo));
-        env.hub.jobs.scheduleLaunch = orig;
+        env.hub.jobs.setScannerPausedForTest(false);
+        env.hub.jobs.notifyLaunchScanner();
         await env.hub.jobs.drainJobs();
         assert.equal(launchesOf(env, workNo).length, before);
         assert.equal(ticketOf(env, workNo).state, 'paused');
+        const resRow = env.hub.db
+          .prepare('SELECT status, close_reason FROM launch_reservations ORDER BY id DESC LIMIT 1')
+          .get() as { status: string; close_reason: string | null };
+        assert.equal(resRow.status, 'cancelled');
+        assert.equal(resRow.close_reason, 'ticket_not_workable');
       } finally {
         await closeEnv(env);
       }
@@ -839,54 +845,60 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
           id: number;
         };
         const designSlot = slotIdOf(env, workNo, 'design');
-        const row = env.hub.db
+        env.hub.db
           .prepare(
             `INSERT INTO wake_requests (ticket_id, slot_id, cause, post_id, status, created_at)
-             VALUES (?, ?, 'mention', ?, 'reserved', ?)`,
+             VALUES (?, ?, 'mention', ?, 'pending', ?)`,
           )
           .run(t.id, designSlot, orderPost.id, env.clock.now());
-        const wakeId = Number(row.lastInsertRowid);
-        // 鍵を取ろうとしている側を、呼出しの経路で見分けて、後に回したほうの鍵取りを止める
+        // 鍵を取ろうとしている側を、呼出しの経路で見分けて競合の順を決めて流す
         let deniedCount = 0;
-        let denied: 'stop' | 'reservation' | null = first === 'stop' ? 'reservation' : 'stop';
-        jobs.tryAcquireTicketLock = (id: number) => {
-          const stack = new Error().stack ?? '';
-          const who = stack.includes('runStopTicketLaunches')
-            ? 'stop'
-            : stack.includes('processLaunchReservationBody')
-              ? 'reservation'
-              : null;
-          if (who !== null && who === denied) {
-            deniedCount += 1;
-            return false;
-          }
-          return origAcquire(id);
-        };
-        assert.equal(origAcquire(t.id), true);
-        jobs.scheduleLaunch({
-          ticketId: t.id,
-          workNo,
-          phase: 'design',
-          rosterVersion: 1,
-          slotId: designSlot,
-          expectedMaxGen: 1,
-          triggerSeq: t.last_transition_seq,
-          purpose: 'answer',
-          wakeRequestIds: [wakeId],
-        });
-        await sleep(20);
-        accepted(await pause(env, workNo));
-        jobs.releaseTicketLock(t.id);
         if (first === 'stop') {
-          // 停止の処理が鍵を取って終わるまで、起こす仕事の予約は鍵を取れない
+          jobs.tryAcquireTicketLock = (id: number) => {
+            const stack = new Error().stack ?? '';
+            if (stack.includes('executeSlotCandidate')) {
+              deniedCount += 1;
+              return false;
+            }
+            return origAcquire(id);
+          };
+          assert.equal(origAcquire(t.id), true);
+          jobs.notifyLaunchScanner();
+          await waitUntil(() => deniedCount > 0);
+          accepted(await pause(env, workNo));
+          jobs.releaseTicketLock(t.id);
           await waitUntil(() => !jobs.isStopping(t.id));
         } else {
-          // 起こす仕事の予約が鍵を取って終わるまで（その間、停止の処理は鍵を取れず、印が残る）
+          // 予約の処理が鍵を取って createClone している間に一時停止を押し、stop 側が鍵待ちになる順を作る
+          let releaseClone: () => void = () => undefined;
+          let cloneEntered = false;
+          const origCreateClone = env.launcher.createClone.bind(env.launcher);
+          env.launcher.createClone = async (req) => {
+            env.launcher.createClone = origCreateClone;
+            cloneEntered = true;
+            await new Promise<void>((r) => {
+              releaseClone = r;
+            });
+            return await origCreateClone(req);
+          };
+          jobs.tryAcquireTicketLock = (id: number) => {
+            const ok = origAcquire(id);
+            const stack = new Error().stack ?? '';
+            if (!ok && stack.includes('runStopTicketLaunches')) {
+              deniedCount += 1;
+            }
+            return ok;
+          };
+          jobs.notifyLaunchScanner();
+          await waitUntil(() => cloneEntered);
+          accepted(await pause(env, workNo));
           await sleep(60);
           assert.equal(jobs.isStopping(t.id), true);
+          releaseClone();
+          await waitUntil(() => !jobs.isStopping(t.id));
         }
         assert.ok(deniedCount > 0, `${first} 先：後に回した側の鍵取りが止められていない`);
-        denied = null;
+        jobs.tryAcquireTicketLock = origAcquire;
         await jobs.drainJobs();
         assert.equal(
           launchesOfPhase(env, workNo, 'design').length,
@@ -915,7 +927,7 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
   });
 
   it('B-04: プロセスの終了を確かめられないとき、再開は停止の処理中・起動中・終了未確認で拒否される', async () => {
-    // ① remaining > 0
+    // ① remaining > 0（2.3：その場で終了を閉じ、launch_end_unconfirmed に積む）
     {
       const env = await makeEnv();
       try {
@@ -923,13 +935,15 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
         env.launcher.killRemaining = 1;
         accepted(await pause(env, workNo));
         await env.hub.jobs.drainJobs();
-        assert.equal(launchById(env, build.launchId).ended_at, null);
+        const afterKill = launchById(env, build.launchId);
+        assert.notEqual(afterKill.ended_at, null);
+        assert.equal(afterKill.end_reason, 'killed');
         assert.equal(noticeCount(env, workNo, 'プロセス終了確認に失敗'), 1);
-        assert.equal(conditionOf(await resume(env, workNo)), 'launch_still_running');
-        // その後、プロセスの終了（終了コード0）を記録させる
+        assert.equal(conditionOf(await resume(env, workNo)), 'slot_end_unconfirmed');
+        // その後、遅れて exit フレームが届いても記録済みの end_reason は上書きされず、確認記録まで再開は拒否される
         build.resolveExit?.({ type: 'exit', code: 0, signal: null });
-        await waitEnded(env, build.launchId);
         await env.hub.jobs.drainJobs();
+        assert.equal(launchById(env, build.launchId).end_reason, 'killed');
         assert.equal(conditionOf(await resume(env, workNo)), 'slot_end_unconfirmed');
       } finally {
         await closeEnv(env);
@@ -1608,7 +1622,8 @@ describe('Issue 28 B-17: 納品の後処理の途中での一時停止', () => {
 
       const res = accepted(await resumeWithCheck(env, workNo));
       assert.equal(res.state, 'accepting');
-      assert.equal(res.launch_scheduled, true);
+      // 2.7 の 6・7：一時停止中に止めて待っていた検査が先に行われるため、再開時点では起動予約なし（検査完了後に検収枠が起動される）
+      assert.equal(res.launch_scheduled, false);
       await env.hub.jobs.drainJobs();
       assert.equal(launchesOfPhase(env, workNo, 'accept').length, 1);
     } finally {
@@ -1616,8 +1631,8 @@ describe('Issue 28 B-17: 納品の後処理の途中での一時停止', () => {
     }
   });
 
-  it('B-17b: 作業ブランチの更新の失敗・検査の状態に応じて、再開の判子の順12・13 の条件名で拒否される', async () => {
-    // ① 作業ブランチの更新が失敗のまま
+  it('B-17b: 作業ブランチの更新の失敗・検査の状態に応じて、再開の判子の順12・13 の条件名と後処理の再開で動作する', async () => {
+    // ① 進行中の作業ブランチ更新は branch_update_unfinished で拒否され、新版の更新失敗は再開してやり直せる（2.7）
     {
       const env = await makeEnv();
       try {
@@ -1626,10 +1641,20 @@ describe('Issue 28 B-17: 納品の後処理の途中での一時停止', () => {
         const build = await submitBuild(env, workNo);
         await env.hub.jobs.drainJobs();
         await waitEnded(env, build.launchId);
-        assert.equal(ticketOf(env, workNo).state, 'accepting');
-        accepted(await pause(env, workNo));
-        await env.hub.jobs.drainJobs();
-        assert.equal(ticketOf(env, workNo).paused_from_state, 'accepting');
+        // 2.7：advanceWorkBranch 失敗により No.20 で自動一時停止している
+        const tAfterFail = ticketOf(env, workNo);
+        assert.equal(tAfterFail.state, 'paused');
+        assert.equal(tAfterFail.paused_from_state, 'accepting');
+
+        // 旧版相当（delivery_followup ログがない状態）では branch_update_unfinished で拒否される
+        const deliv = env.hub.db
+          .prepare(
+            "SELECT id, delivery_commit FROM deliveries WHERE ticket_id = ? AND phase = 'build' ORDER BY id DESC LIMIT 1",
+          )
+          .get(tAfterFail.id) as { id: number; delivery_commit: string };
+        env.hub.db
+          .prepare("DELETE FROM operation_log WHERE operation = 'delivery_followup' AND target = ?")
+          .run(`delivery:${deliv.id}`);
         assert.equal(conditionOf(await resume(env, workNo)), 'branch_update_unfinished');
       } finally {
         await closeEnv(env);
@@ -1646,18 +1671,16 @@ describe('Issue 28 B-17: 納品の後処理の途中での一時停止', () => {
         accepted(await pause(env, workNo));
         await env.hub.jobs.drainJobs();
         const t = ticketOf(env, workNo);
-        const target = (
-          env.hub.db
-            .prepare(
-              "SELECT delivery_commit FROM deliveries WHERE ticket_id = ? AND kind = 'deliverable' AND phase = 'build'",
-            )
-            .get(t.id) as { delivery_commit: string }
-        ).delivery_commit;
+        const deliv = env.hub.db
+          .prepare(
+            "SELECT id, delivery_commit FROM deliveries WHERE ticket_id = ? AND kind = 'deliverable' AND phase = 'build'",
+          )
+          .get(t.id) as { id: number; delivery_commit: string };
         env.hub.db
           .prepare(
-            "INSERT INTO check_runs (ticket_id, target_commit, os_user, all_required_ok, started_at, ended_at) VALUES (?, ?, 'noraneko-worker', NULL, ?, NULL)",
+            "INSERT INTO check_runs (ticket_id, target_commit, os_user, all_required_ok, started_at, ended_at, delivery_id) VALUES (?, ?, 'noraneko-worker', NULL, ?, NULL, ?)",
           )
-          .run(t.id, target, env.clock.now());
+          .run(t.id, deliv.delivery_commit, env.clock.now(), deliv.id);
         await closeEnv(env, false);
         env2 = await makeEnv({
           tmpDir: env.tmpDir,
@@ -1673,7 +1696,7 @@ describe('Issue 28 B-17: 納品の後処理の途中での一時停止', () => {
         rmSync(path.dirname(env.dbPath), { recursive: true, force: true });
       }
     }
-    // ③〜⑤ 検査の結果
+    // ③〜⑤ 旧版（delivery_followup なし）の検査の結果と、検査不合格での再開
     {
       const env = await makeEnv();
       try {
@@ -1681,13 +1704,17 @@ describe('Issue 28 B-17: 納品の後処理の途中での一時停止', () => {
         accepted(await pause(env, workNo));
         await env.hub.jobs.drainJobs();
         const t = ticketOf(env, workNo);
-        const target = (
-          env.hub.db
-            .prepare(
-              "SELECT delivery_commit FROM deliveries WHERE ticket_id = ? AND kind = 'deliverable' AND phase = 'build'",
-            )
-            .get(t.id) as { delivery_commit: string }
-        ).delivery_commit;
+        const deliv = env.hub.db
+          .prepare(
+            "SELECT id, delivery_commit FROM deliveries WHERE ticket_id = ? AND kind = 'deliverable' AND phase = 'build'",
+          )
+          .get(t.id) as { id: number; delivery_commit: string };
+        const target = deliv.delivery_commit;
+        // 旧版としての検査結果判定を検証するため、delivery_followup と delivery_id を旧版の形にする
+        env.hub.db
+          .prepare("DELETE FROM operation_log WHERE operation = 'delivery_followup' AND target = ?")
+          .run(`delivery:${deliv.id}`);
+        env.hub.db.prepare('UPDATE check_runs SET delivery_id = NULL WHERE ticket_id = ?').run(t.id);
         // ③ 検査の基盤の失敗（ended_at あり、all_required_ok が NULL）
         env.hub.db.prepare('UPDATE check_runs SET all_required_ok = NULL WHERE ticket_id = ?').run(t.id);
         assert.equal(conditionOf(await resume(env, workNo)), 'checks_unfinished');
@@ -1831,8 +1858,8 @@ async function orchQuestion(env: Env, workNo: WorkNo) {
   });
 }
 
-describe('Issue 28 B-19〜B-21: ハブの再起動の後', () => {
-  it('B-19: 一時停止中のチケットだけが、再起動の後に再開の判子で凍結から外れる', async () => {
+describe('Issue 28 B-19〜B-21: ハブの再起動の後（Issue 50 の凍結撤去・回復）', () => {
+  it('B-19: 再起動で凍結は起きず、一時停止中の X も起動中の Y（hub_restart）も frozen は偽で継続できる', async () => {
     const { env: env1, dir } = await makeRestartable();
     let env2: Env | null = null;
     let env3: Env | null = null;
@@ -1844,9 +1871,9 @@ describe('Issue 28 B-19〜B-21: ハブの再起動の後', () => {
       await closeEnv(env1, false);
 
       env2 = await restart(env1, 1);
-      // 詳細の応答の pause・frozen
+      // 凍結は撤去され、frozen は常に false
       const detailX = readOut(await env2.hub.stamps.getTicket(x.workNo));
-      assert.equal(detailX.frozen, true);
+      assert.equal(detailX.frozen, false);
       assert.deepEqual(detailX.pause, { paused_from_state: 'building', reasons: ['cli_failure'] });
       const res = accepted(await resumeWithCheck(env2, x.workNo));
       assert.equal(res.launch_scheduled, true);
@@ -1874,18 +1901,20 @@ describe('Issue 28 B-19〜B-21: ハブの再起動の後', () => {
       } finally {
         await conn.close();
       }
-      // 製造中の Y は、今のとおり凍結
+      // 正常終了後（起動終了済み）の Y は一時停止にならず、凍結（frozen）もされずに building のまま継続できる
+      const yDetail = readOut(await env2.hub.stamps.getTicket(y.workNo));
+      assert.equal(yDetail.frozen, false);
+      assert.equal(yDetail.pause, null);
+      assert.equal(ticketOf(env2, y.workNo).state, 'building');
       const yPost = await orchQuestion(env2, y.workNo);
-      assert.equal(yPost.outcome, 'rejected');
-      if (yPost.outcome === 'rejected') assert.equal(yPost.rejection.condition, 'existing_ticket_frozen');
+      assert.equal(yPost.outcome, 'accepted');
 
-      // もう一度起動し直すと、X（一時停止中でない）も凍結に戻る
+      // もう一度起動し直しても、frozen は false のままで凍結拒否されない
       await closeEnv(env2, false);
       env3 = await restart(env2, 2);
+      assert.equal(readOut(await env3.hub.stamps.getTicket(x.workNo)).frozen, false);
       const xPost = await orchQuestion(env3, x.workNo);
-      assert.equal(xPost.outcome, 'rejected');
-      if (xPost.outcome === 'rejected') assert.equal(xPost.rejection.condition, 'existing_ticket_frozen');
-      assert.equal(readOut(await env3.hub.stamps.getTicket(x.workNo)).frozen, true);
+      assert.equal(xPost.outcome, 'accepted');
     } finally {
       if (env3 !== null) await closeEnv(env3, false);
       rmSync(env1.tmpDir, { recursive: true, force: true });
@@ -1893,28 +1922,49 @@ describe('Issue 28 B-19〜B-21: ハブの再起動の後', () => {
     }
   });
 
-  it('B-20: 再起動の前の製造中のチケットは、再開・一時停止を拒否し、取消しだけが通る', async () => {
+  it('B-20: 再起動の前の起動あり製造中チケットは hub_restart で一時停止し、未確認時は取消し、確認後に再開が通る', async () => {
     const { env: env1, dir } = await makeRestartable();
     let env2: Env | null = null;
     try {
       const y = await toBuilding(env1);
-      await closeEnv(env1, false);
+      // 起動が終わらないまま（hub.close による正常終了なし）別プロセスとして再起動を模擬
       env2 = await restart(env1, 1);
-      assert.equal(conditionOf(await resume(env2, y.workNo)), 'existing_ticket_frozen');
-      assert.equal(conditionOf(await pause(env2, y.workNo)), 'existing_ticket_frozen');
-      assert.equal(ticketOf(env2, y.workNo).state, 'building');
+      assert.equal(ticketOf(env2, y.workNo).state, 'paused');
+      assert.deepEqual(JSON.parse(ticketOf(env2, y.workNo).pause_reasons_json), ['hub_restart']);
+      assert.equal(conditionOf(await resume(env2, y.workNo)), 'slot_end_unconfirmed');
       const res = accepted(await cancel(env2, y.workNo));
       assert.equal(res.state, 'cancelled');
       assert.equal(ticketOf(env2, y.workNo).state, 'cancelled');
     } finally {
       if (env2 !== null) await closeEnv(env2, false);
+      await closeEnv(env1, false);
       rmSync(env1.tmpDir, { recursive: true, force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it('B-21: ハブの起動のときに終了を確かめられなかった起動があるチケットは、再開を拒否し続け、取消しだけが通る', async () => {
+  it('B-21: ハブの起動のときに終了を確かめられなかった起動があるチケットは、終了確認まで再開を slot_end_unconfirmed で拒否し、取消しは通る', async () => {
     const bootCloseCount = (env: Env) => opLogCount(env, 'boot_close_launch', 'accepted');
+    const downgradeToV2 = (db: Env['hub']['db']) => {
+      db.exec(`
+        PRAGMA foreign_keys = OFF;
+        DROP TABLE IF EXISTS launch_reservations;
+        DROP TABLE IF EXISTS launch_end_unconfirmed;
+        DROP TABLE IF EXISTS hub_runs;
+        DROP TABLE IF EXISTS check_runs;
+        CREATE TABLE check_runs (
+          id              INTEGER PRIMARY KEY,
+          ticket_id       INTEGER NOT NULL REFERENCES tickets(id),
+          target_commit   TEXT NOT NULL,
+          os_user         TEXT NOT NULL,
+          all_required_ok INTEGER CHECK (all_required_ok IN (0, 1)),
+          started_at      TEXT NOT NULL,
+          ended_at        TEXT
+        ) STRICT;
+        PRAGMA user_version = 2;
+        PRAGMA foreign_keys = ON;
+      `);
+    };
 
     // ① 一時停止の判子 → 終了を確かめられない → 再起動
     {
@@ -1927,32 +1977,42 @@ describe('Issue 28 B-19〜B-21: ハブの再起動の後', () => {
         accepted(await pause(env1, workNo));
         await env1.hub.jobs.drainJobs();
         const l = launchById(env1, build.launchId);
-        assert.equal(l.ended_at, null);
+        // 2.3：kill 失敗時点で即座に終了記録が閉じられ、launch_end_unconfirmed に残る
+        assert.notEqual(l.ended_at, null);
+        assert.equal(l.end_reason, 'killed');
         assert.equal(l.revoke_reason, 'killed');
+        // 明示停止の失敗はその場で閉じて記録済み。再起動の前後で、この起動の boot_close_launch は増えない
+        const bootCloseOfLaunch = (e: Env) =>
+          (
+            e.hub.db
+              .prepare("SELECT COUNT(*) AS n FROM operation_log WHERE operation = 'boot_close_launch' AND target = ?")
+              .get(`launch:${build.launchId}`) as { n: number }
+          ).n;
+        const unconfirmedOfLaunch = (e: Env) =>
+          e.hub.db
+            .prepare('SELECT reason, detected_at, remaining_count FROM launch_end_unconfirmed WHERE launch_id = ?')
+            .all(build.launchId);
+        assert.equal(bootCloseOfLaunch(env1), 0);
+        const unconfirmedBefore = unconfirmedOfLaunch(env1);
+        assert.equal(unconfirmedBefore.length, 1);
 
-        // 終了を確かめられないプロセスが残ったまま、台帳を引き継いで起動し直す
+        // 終了未確認のまま再起動しても、launch_end_unconfirmed が残り、再開は slot_end_unconfirmed で拒否される
         env2 = await restart(env1, 1);
-        const rows = env2.hub.db
-          .prepare("SELECT target FROM operation_log WHERE operation = 'boot_close_launch'")
-          .all() as unknown as Array<{ target: string }>;
-        assert.deepEqual(
-          rows.map((r) => r.target),
-          [`launch:${build.launchId}`],
-        );
-        assert.equal(conditionOf(await resume(env2, workNo)), 'end_unconfirmed_before_restart');
+        assert.equal(conditionOf(await resume(env2, workNo)), 'slot_end_unconfirmed');
+        assert.equal(bootCloseOfLaunch(env2), 0, '1回目の再起動で boot_close_launch が増えない');
+        assert.deepEqual(unconfirmedOfLaunch(env2), unconfirmedBefore, '停止失敗の記録が維持される');
         await closeEnv(env2, false);
         env2 = null;
 
         env3 = await restart(env1, 2);
-        assert.equal(bootCloseCount(env3), 1);
+        assert.equal(bootCloseOfLaunch(env3), 0, '2回目の再起動でも増えない');
+        assert.deepEqual(unconfirmedOfLaunch(env3), unconfirmedBefore);
         const cachedBefore = cachedOpLogCount(env3);
-        assert.equal(conditionOf(await resume(env3, workNo)), 'end_unconfirmed_before_restart');
+        assert.equal(conditionOf(await resume(env3, workNo)), 'slot_end_unconfirmed');
         // 控えの応答ではなく、新しい判定で拒否されている（冪等キーが env2 と重なっていない）
         assert.equal(cachedOpLogCount(env3), cachedBefore);
-        assert.equal(bootCloseCount(env3), 1);
         accepted(await cancel(env3, workNo));
         assert.equal(ticketOf(env3, workNo).state, 'cancelled');
-        assert.ok(noticeSummaries(env3, workNo, '監督の指令で取り消しました')[0]?.includes('ハブからは止められません'));
       } finally {
         if (env3 !== null) await closeEnv(env3, false);
         if (env2 !== null) await closeEnv(env2, false);
@@ -1962,7 +2022,7 @@ describe('Issue 28 B-19〜B-21: ハブの再起動の後', () => {
       }
     }
 
-    // ② 判子を経ずに、未失効・未終了の起動記録を持つ一時停止中のチケット
+    // ② 判子を経ずに、未失効・未終了の起動記録を持つ一時停止中のチケット（hub_restart の通知が取消しで出る）
     {
       const { env: env1, dir } = await makeRestartable();
       let env2: Env | null = null;
@@ -1975,8 +2035,20 @@ describe('Issue 28 B-19〜B-21: ハブの再起動の後', () => {
           .run(workNo);
         env2 = await restart(env1, 1);
         assert.equal(bootCloseCount(env2), 1);
-        assert.equal(conditionOf(await resume(env2, workNo)), 'end_unconfirmed_before_restart');
-        void build;
+        assert.equal(conditionOf(await resume(env2, workNo)), 'slot_end_unconfirmed');
+        // 確認前は取消しが通り、再起動で閉じられた起動の案内が出る（確認後に再開できるケースは下の④でも確認）
+        const bootRow = env2.hub.db
+          .prepare('SELECT reason FROM launch_end_unconfirmed WHERE launch_id = ?')
+          .get(build.launchId) as { reason: string };
+        assert.equal(bootRow.reason, 'hub_restart');
+        const cRes = confirmProcessEnded(env2.hub.db, {
+          target: { kind: 'launch', launchId: build.launchId },
+          confirmedByUid: 1000,
+          now: env2.clock.now(),
+        });
+        assert.equal(cRes.ok, true);
+        const res = accepted(await resumeWithCheck(env2, workNo));
+        assert.equal(res.state, 'building');
       } finally {
         if (env2 !== null) await closeEnv(env2, false);
         await closeEnv(env1, false);
@@ -1985,22 +2057,46 @@ describe('Issue 28 B-19〜B-21: ハブの再起動の後', () => {
       }
     }
 
-    // ③ 前の版のハブが閉じた形（操作記録なし）
+    // ②b boot_close_launch されたチケットをそのまま取り消すと、ハブ機で確認するよう通知が出る
     {
-      const env = await makeEnv();
+      const { env: env1, dir } = await makeRestartable();
+      let env2: Env | null = null;
       try {
-        const { workNo, build } = await toBuilding(env);
-        await finishLaunch(env, build, 1);
-        assert.equal(ticketOf(env, workNo).state, 'paused');
-        env.hub.db
+        const { workNo } = await toBuilding(env1);
+        env2 = await restart(env1, 1);
+        assert.equal(bootCloseCount(env2), 1);
+        accepted(await cancel(env2, workNo));
+        assert.ok(noticeSummaries(env2, workNo, '監督の指令で取り消しました')[0]?.includes('ハブからは止められません'));
+      } finally {
+        if (env2 !== null) await closeEnv(env2, false);
+        await closeEnv(env1, false);
+        rmSync(env1.tmpDir, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // ③ 前の版（v2）のハブが閉じた形（操作記録なし）を v3 へ移行した場合
+    {
+      const { env: env1, dir } = await makeRestartable();
+      let env2: Env | null = null;
+      try {
+        const { workNo, build } = await toBuilding(env1);
+        await finishLaunch(env1, build, 1);
+        assert.equal(ticketOf(env1, workNo).state, 'paused');
+        env1.hub.db
           .prepare(
             "UPDATE launches SET revoke_reason = 'hub_restart', end_reason = 'killed', revoked_at = ended_at WHERE id = ?",
           )
           .run(build.launchId);
-        assert.equal(bootCloseCount(env), 0);
-        assert.equal(conditionOf(await resume(env, workNo)), 'end_unconfirmed_before_restart');
+        // v2 台帳として移行を起動するため v2 構造へ戻す
+        downgradeToV2(env1.hub.db);
+        await closeEnv(env1, false);
+        env2 = await restart(env1, 1);
+        assert.equal(conditionOf(await resume(env2, workNo)), 'slot_end_unconfirmed');
       } finally {
-        await closeEnv(env);
+        if (env2 !== null) await closeEnv(env2, false);
+        rmSync(env1.tmpDir, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
       }
     }
 
@@ -2027,38 +2123,44 @@ describe('Issue 28 B-19〜B-21: ハブの再起動の後', () => {
       }
     }
 
-    // ⑤ No.22 と同じ時刻に始まった起動に boot_close_launch の操作記録がある
+    // ⑤ No.22 と同じ時刻に始まった旧版（v2）起動に boot_close_launch の操作記録がある場合の v3 移行
     {
-      const env = await makeEnv();
+      const { env: env1, dir } = await makeRestartable();
+      let env2: Env | null = null;
       try {
-        const { workNo, build } = await toBuilding(env);
-        await finishLaunch(env, build, 1);
-        accepted(await resumeWithCheck(env, workNo));
-        await env.hub.jobs.drainJobs();
-        const t22 = transitionsOf(env, workNo).find((x) => x.transition_no === 22);
+        const { workNo, build } = await toBuilding(env1);
+        await finishLaunch(env1, build, 1);
+        accepted(await resumeWithCheck(env1, workNo));
+        await env1.hub.jobs.drainJobs();
+        const t22 = transitionsOf(env1, workNo).find((x) => x.transition_no === 22);
         assert.ok(t22 !== undefined);
-        const second = launchesOfPhase(env, workNo, 'build').at(-1);
+        const second = launchesOfPhase(env1, workNo, 'build').at(-1);
         assert.ok(second !== undefined);
-        env.hub.db.prepare('UPDATE launches SET started_at = ? WHERE id = ?').run(t22.at, second.id);
-        const rec = env.launcher.launched.find((r) => r.launchId === second.id);
+        env1.hub.db.prepare('UPDATE launches SET started_at = ? WHERE id = ?').run(t22.at, second.id);
+        const rec = env1.launcher.launched.find((r) => r.launchId === second.id);
         assert.ok(rec !== undefined);
-        await finishLaunch(env, rec, 1);
-        assert.equal(ticketOf(env, workNo).state, 'paused');
-        withImmediateTransaction(env.hub.db, () =>
-          recordOperationLog(env.hub.db, {
-            at: env.clock.now(),
+        await finishLaunch(env1, rec, 1);
+        assert.equal(ticketOf(env1, workNo).state, 'paused');
+        withImmediateTransaction(env1.hub.db, () =>
+          recordOperationLog(env1.hub.db, {
+            at: env1.clock.now(),
             callerKind: 'hub',
             callerRef: 'hub',
             operation: 'boot_close_launch',
             target: `launch:${second.id}`,
             result: 'accepted',
             rejectCategory: null,
-            detail: { ticket_id: ticketOf(env, workNo).id, revoke_reason: null },
+            detail: { ticket_id: ticketOf(env1, workNo).id, revoke_reason: null },
           }),
         );
-        assert.equal(conditionOf(await resume(env, workNo)), 'end_unconfirmed_before_restart');
+        downgradeToV2(env1.hub.db);
+        await closeEnv(env1, false);
+        env2 = await restart(env1, 1);
+        assert.equal(conditionOf(await resume(env2, workNo)), 'slot_end_unconfirmed');
       } finally {
-        await closeEnv(env);
+        if (env2 !== null) await closeEnv(env2, false);
+        rmSync(env1.tmpDir, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
       }
     }
   });
@@ -2156,9 +2258,9 @@ describe('Issue 28 レビューの指摘への追加の試験', () => {
       accepted(await pause(env, workNo));
       await env.hub.jobs.drainJobs();
       assert.equal(noticeCount(env, workNo, 'プロセス終了確認に失敗'), 1);
-      assert.equal(conditionOf(await resume(env, workNo)), 'launch_still_running');
+      assert.notEqual(launchById(env, build.launchId).ended_at, null);
+      assert.equal(conditionOf(await resume(env, workNo)), 'slot_end_unconfirmed');
       build.resolveExit?.({ type: 'exit', code: 0, signal: null });
-      await waitEnded(env, build.launchId);
       await env.hub.jobs.drainJobs();
       assert.equal(conditionOf(await resume(env, workNo)), 'slot_end_unconfirmed');
     } finally {

@@ -1,7 +1,14 @@
 import { DatabaseSync } from 'node:sqlite';
 import { DAMM_TABLE, type HubConfigProject, type IsoTime, WorkNo } from '../contracts/common.ts';
-import { LEDGER_DDL, MIGRATION_V1_TO_V2_DDL, ProjectRow, USER_VERSION } from '../contracts/ledger-schema.ts';
+import {
+  LEDGER_DDL,
+  MIGRATION_V1_TO_V2_DDL,
+  MIGRATION_V2_TO_V3_DDL,
+  ProjectRow,
+  USER_VERSION,
+} from '../contracts/ledger-schema.ts';
 import type { RejectCategory } from '../contracts/rejection.ts';
+import { verifyApprovalChain } from './chain.ts';
 import { discardCommitItems, flushCommitItems } from './commit-hooks.ts';
 
 export type IdempotencyCallerKind = 'orchestrator' | 'launch' | 'ui';
@@ -45,8 +52,11 @@ export function verifyWorkNo(workNo: string): workNo is WorkNo {
   return Number(m[2]) === expected;
 }
 
-// SQLite 台帳を開き、初期化または版照合を行う
-export function openLedger(dbPath: string): DatabaseSync {
+// SQLite 台帳を開き、初期化または版照合・移行を行う
+export function openLedger(
+  dbPath: string,
+  now: () => IsoTime = () => new Date().toISOString() as IsoTime,
+): DatabaseSync {
   const db = new DatabaseSync(dbPath);
   try {
     db.exec('PRAGMA foreign_keys = ON;');
@@ -69,29 +79,133 @@ export function openLedger(dbPath: string): DatabaseSync {
         for (const ddl of LEDGER_DDL) {
           db.exec(ddl);
         }
+        const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+        if (fkViolations.length > 0) {
+          throw new Error('初期化後の外部キー検査に失敗しました');
+        }
         db.exec(`PRAGMA user_version = ${USER_VERSION};`);
         db.exec('COMMIT;');
       } catch (err) {
         db.exec('ROLLBACK;');
         throw err;
       }
-    } else if (currentVersion === 1 && USER_VERSION === 2) {
-      // 版1から版2への移し替え（Issue 16）。列の追加と DT-23 の作成を1トランザクションで行う
+      const reopened = (db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version;
+      if (reopened !== USER_VERSION) {
+        throw new Error(`台帳の初期化後の版が一致しません（期待=${USER_VERSION}, 実際=${reopened}）`);
+      }
+    } else if (currentVersion === 1 || currentVersion === 2) {
+      // 版1・2から版3への移し替え（Issue 50 の 2.1）。1件の BEGIN IMMEDIATE で完結させる
+      const migratedAt = now();
       db.exec('BEGIN IMMEDIATE;');
       try {
-        for (const ddl of MIGRATION_V1_TO_V2_DDL) {
+        if (currentVersion === 1) {
+          for (const ddl of MIGRATION_V1_TO_V2_DDL) {
+            db.exec(ddl);
+          }
+        }
+        for (const ddl of MIGRATION_V2_TO_V3_DDL) {
           db.exec(ddl);
         }
-        db.exec('PRAGMA user_version = 2;');
+
+        const chainCheck = verifyApprovalChain(db);
+        if (!chainCheck.ok) {
+          throw new Error(`移行中の承認連鎖検証に失敗しました（seq=${chainCheck.seq}, ${chainCheck.condition}）`);
+        }
+
+        // 証拠①②のどちらかに当たる旧起動を legacy_boot_close として1起動1行で登録する
+        const migRes = db
+          .prepare(
+            `INSERT INTO launch_end_unconfirmed (
+               launch_id, detected_at, reason, remaining_count, confirmed_at, confirmed_by_uid
+             )
+             SELECT l.id, ?, 'legacy_boot_close', NULL, NULL, NULL
+             FROM launches l
+             WHERE EXISTS (
+               SELECT 1 FROM operation_log o
+               WHERE o.caller_kind = 'hub'
+                 AND o.operation = 'boot_close_launch'
+                 AND o.result = 'accepted'
+                 AND o.target = 'launch:' || l.id
+             ) OR (
+               l.revoke_reason = 'hub_restart'
+               AND l.end_reason = 'killed'
+               AND l.ended_at IS NOT NULL
+               AND l.ended_at = l.revoked_at
+             )`,
+          )
+          .run(migratedAt);
+
+        const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+        if (fkViolations.length > 0) {
+          throw new Error('移行後の外部キー検査に失敗しました');
+        }
+
+        recordOperationLog(db, {
+          at: migratedAt,
+          callerKind: 'hub',
+          callerRef: 'hub',
+          operation: 'ledger_v3_migration',
+          target: null,
+          result: 'accepted',
+          rejectCategory: null,
+          detail: {
+            from_version: currentVersion,
+            legacy_boot_close_count: Number(migRes.changes),
+          },
+        });
+
+        db.exec(`PRAGMA user_version = ${USER_VERSION};`);
         db.exec('COMMIT;');
       } catch (err) {
         db.exec('ROLLBACK;');
         throw err;
       }
+
+      const reopened = (db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version;
+      if (reopened !== USER_VERSION) {
+        throw new Error(`台帳の移行後の版が一致しません（期待=${USER_VERSION}, 実際=${reopened}）`);
+      }
+      const postChain = verifyApprovalChain(db);
+      if (!postChain.ok) {
+        throw new Error(`移行後の承認連鎖検証に失敗しました（seq=${postChain.seq}, ${postChain.condition}）`);
+      }
     } else if (currentVersion !== USER_VERSION) {
       throw new Error(`台帳の版が一致しません（期待=${USER_VERSION}, 実際=${currentVersion}）`);
     }
 
+    return db;
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+}
+
+// 既存の版3台帳だけを書込み用に開く（confirm-ended コマンド用。初期化や移行は行わない。2.6）
+export function openExistingLedgerV3(dbPath: string): DatabaseSync {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA foreign_keys = ON;');
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA journal_mode = WAL;');
+    const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+    const currentVersion = versionRow?.user_version ?? 0;
+    if (currentVersion !== USER_VERSION) {
+      throw new Error(
+        `台帳の版が版${USER_VERSION}ではありません（実際=${currentVersion}）。先にハブを起動して初期化・移行してください`,
+      );
+    }
+    return db;
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+}
+
+// 既存の台帳を読取り専用で開く（status・stop コマンド用。2.6）
+export function openLedgerReadOnly(dbPath: string): DatabaseSync {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 5000;');
     return db;
   } catch (err) {
     db.close();

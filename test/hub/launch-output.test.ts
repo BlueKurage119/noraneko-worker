@@ -33,8 +33,8 @@ async function run(opts: { readOnlyDir: boolean; mode?: 'frame' | 'return' }) {
   launcher.setAutoExit(true);
   const logs: string[] = [];
   // 起動のたびに、起動の識別子・統括のトークン・合言葉を含む出力のフレームを、started の直後に流す
-  // mode=frame：exit フレームは通常どおり、launchCli の戻り値の終了コードだけを 9 に変える（exit_code が 0 なら、フレームの道で処理された）。
-  // mode=return：exit フレームを落とす（exit_code が 9 なら、戻り値の道で処理された）
+  // mode=frame：exit フレームだけ 0 で届くが、launchCli の戻り値は 9（2.3：戻り値を正として終了コード 9 が記録される）
+  // mode=return：exit フレームを落とす（戻り値の 9 で処理される）
   const orig = launcher.launchCli.bind(launcher);
   launcher.launchCli = async (req, onFrame) => {
     const res = await orig(req, (f: LaunchFrame) => {
@@ -127,11 +127,11 @@ describe('Issue 33 B：起動から保存まで', () => {
   });
 
   for (const mode of ['frame', 'return'] as const) {
-    it(`AC-B5（${mode === 'frame' ? 'exit フレームの道' : 'launchCli の戻り値の道'}）：保存先に書けなくても、例外が出ず、end_reason・exit_code が書かれる。ログに失敗の1行、中身は出ない`, async () => {
+    it(`AC-B5（${mode === 'frame' ? '戻り値を正とする道' : 'exit フレーム欠落時の戻り値の道'}）：保存先に書けなくても、例外が出ず、end_reason・exit_code が書かれる。ログに失敗の1行、中身は出ない`, async () => {
       const r = await run({ readOnlyDir: true, mode });
       try {
         assert.equal(r.launch.end_reason, 'exited');
-        assert.equal(r.launch.exit_code, mode === 'frame' ? 0 : 9);
+        assert.equal(r.launch.exit_code, 9);
         assert.notEqual(r.launch.ended_at, null);
         const failLines = r.logs.filter((l) => l.includes('の出力の保存に失敗しました'));
         assert.equal(failLines.length, 1);

@@ -1,5 +1,15 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import os from 'node:os';
@@ -23,6 +33,7 @@ import {
   FakeHubGitPort,
   FakeLauncherPort,
   makeTestConfig,
+  testUidDeps,
 } from './fakes.ts';
 
 async function allocateFreePort(): Promise<number> {
@@ -46,7 +57,7 @@ async function allocateFreePort(): Promise<number> {
 
 describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
   it('A-08: 実 HTTP の通し試験（401・403・SDK初期化と参照・別識別子セッション再利用403・0600・終了）', async () => {
-    const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'noraneko-http-a08-'));
+    const tmpHome = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'noraneko-http-a08-')));
     const mcpPort = await allocateFreePort();
     const uiPort = await allocateFreePort();
 
@@ -64,19 +75,20 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
     let acceptingWhenUiStopped: boolean | null = null;
     let mcpStartedBeforeUi = false;
     const handle = await startMain({
+      uidDeps: testUidDeps,
       env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
       launcher,
       git,
       workerRuntime: createTestWorkerRuntime(tmpHome),
       startPeriodicMergeCheck: false,
       startUi: async () => {
-        // 起動順：MCP待受け開始後に画面が起動すること
+        // 起動順：MCP待受け開始後に画面が起動すること（起動準備中は台帳を読まず 503 を返す。2.2 の 7）
         const probe = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: '{}',
         });
-        mcpStartedBeforeUi = probe.status === 401;
+        mcpStartedBeforeUi = probe.status === 503;
         return async () => {
           uiStopCalled = true;
           acceptingWhenUiStopped = handle.hub.isAccepting();
@@ -227,7 +239,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
   });
 
   it('A-08: 既存秘密ファイル再利用・権限不一致停止・連鎖不整合停止・再起動時の凍結とin_progress確定', async () => {
-    const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'noraneko-restart-a08-'));
+    const tmpHome = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'noraneko-restart-a08-')));
     try {
       // 1. 既存ファイルの再利用
       const secretFile = path.join(tmpHome, 'orchestrator-token');
@@ -248,6 +260,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       await assert.rejects(
         () =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
             launcher: fakeLauncher,
             git: fakeGit,
@@ -269,6 +282,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       await assert.rejects(
         () =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
             launcher: fakeLauncher,
             git: fakeGit,
@@ -286,6 +300,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       await assert.rejects(
         () =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
             launcher: fakeLauncher,
             git: fakeGit,
@@ -306,6 +321,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       chmodSync(configPath, 0o600);
 
       const handle1 = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
         launcher,
         git,
@@ -356,6 +372,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       chmodSync(configPath, 0o600);
 
       const handle2 = await startMain({
+        uidDeps: testUidDeps,
         env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
         launcher: new FakeLauncherPort(git),
         git,
@@ -366,8 +383,8 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
 
       const c2 = await connectInMemoryMcp(handle2.hub, orchToken, orchToken);
       try {
-        // 既存非終端チケットへの新規変更は not_accepting
-        const frozenRes = await callMcpTool(c2.client, 'propose_roster', {
+        // 凍結撤去（2.2）：進行中の起動や検査がない再起動前チケットは凍結されず、新しい編成を受理できる
+        const resumedRoster = await callMcpTool(c2.client, 'propose_roster', {
           idempotency_key: 'rs_new_roster_1',
           work_no: workNo,
           slots: [
@@ -376,10 +393,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
             { phase: 'accept', cli: 'agy', model: 'gemini-pro' },
           ],
         });
-        assert.equal(frozenRes.outcome, 'rejected');
-        if (frozenRes.outcome === 'rejected') {
-          assert.equal(frozenRes.rejection.category, 'not_accepting');
-        }
+        assert.equal(resumedRoster.outcome, 'accepted');
 
         // 旧 in_progress が status='rejected' (not_accepting) で確定していること
         const idemRow = handle2.hub.db
@@ -430,6 +444,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       await assert.rejects(
         () =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
             launcher: new FakeLauncherPort(git),
             git,
@@ -445,11 +460,16 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
   });
 
   it('A-08: createHub 後の台帳付随ファイル再検査で例外が出た場合もハブと台帳を閉じて再送出する', async () => {
-    const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'noraneko-recheck-a08-'));
+    const tmpHome = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'noraneko-recheck-a08-')));
     try {
       chmodSync(tmpHome, 0o700);
       const configPath = path.join(tmpHome, 'hub-config.json');
-      writeFileSync(configPath, JSON.stringify(makeTestConfig()), { mode: 0o600 });
+      // 通常運転の前にポートを確保する順序なので、ほかの試験と重ならない空きポートを使う（2.6）
+      const mcpPortRecheck = await allocateFreePort();
+      const uiPortRecheck = await allocateFreePort();
+      writeFileSync(configPath, JSON.stringify(makeTestConfig({ mcp_port: mcpPortRecheck, ui_port: uiPortRecheck })), {
+        mode: 0o600,
+      });
       chmodSync(configPath, 0o600);
 
       const fakeGit = new FakeHubGitPort();
@@ -457,6 +477,7 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
       await assert.rejects(
         () =>
           startMain({
+            uidDeps: testUidDeps,
             env: { ...process.env, NORANEKO_HOME_DIR: tmpHome },
             launcher: new FakeLauncherPort(fakeGit),
             git: fakeGit,

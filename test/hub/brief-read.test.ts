@@ -556,8 +556,31 @@ describe('Issue 40 AC-5：依頼票の表', () => {
           if (mode === 'recheck_mismatch') {
             hub.db.prepare('UPDATE tickets SET last_transition_seq = last_transition_seq + 100').run();
           } else {
-            const slot = hub.db.prepare('SELECT id FROM slots LIMIT 1').get() as { id: number };
-            (hub.jobs as unknown as { blockedSlots: Set<number> }).blockedSlots.add(slot.id);
+            const slot = hub.db.prepare("SELECT id FROM roster_slots WHERE phase = 'design' LIMIT 1").get() as {
+              id: number;
+            };
+            const ticketRow = hub.db.prepare('SELECT id FROM tickets LIMIT 1').get() as { id: number };
+            const asgRow = hub.db.prepare('SELECT id FROM assignees WHERE slot_id = ? LIMIT 1').get(slot.id) as {
+              id: number;
+            };
+            const cloneRow = hub.db.prepare('SELECT id FROM clones WHERE slot_id = ? LIMIT 1').get(slot.id) as {
+              id: number;
+            };
+            hub.db
+              .prepare(
+                `INSERT INTO launches (
+                  id, assignee_id, ticket_id, slot_id, generation, token_hash, os_user, cli, args_json,
+                  home, path_env, clone_id, start_commit, deadline_at, started_at, ended_at, end_reason,
+                  revoked_at, revoke_reason, purpose
+                ) VALUES (9999, ?, ?, ?, 1, ?, 'w', 'claude', '[]', '/tmp', '/usr/bin', ?, '1111111111111111111111111111111111111111', '2026-01-01T01:00:00.000Z', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z', 'killed', '2026-01-01T00:00:01.000Z', 'killed', 'work')`,
+              )
+              .run(asgRow.id, ticketRow.id, slot.id, hashToken('blocked-tok'), cloneRow.id);
+            hub.db
+              .prepare(
+                `INSERT INTO launch_end_unconfirmed (launch_id, detected_at, reason, remaining_count, confirmed_at, confirmed_by_uid)
+                 VALUES (9999, '2026-01-01T00:00:01.000Z', 'processes_remaining', 1, NULL, NULL)`,
+              )
+              .run();
           }
           return undefined;
         };
