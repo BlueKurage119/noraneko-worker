@@ -899,6 +899,8 @@ export function createHub(options: CreateHubOptions): HubInstance {
         // clean_exit_at を確定し、台帳・HTTP/MCP・PID ファイルを閉じる（旧 shutdown は呼ばない）
         closed = true;
         jobs.detachLedger();
+        // 終了未確認として記録した起動の呼出しが戻らないままでも、プロセスが終われるようにする（子は止めない）
+        options.launcher.releaseOutstanding?.();
         try {
           withImmediateTransaction(db, () => {
             db.prepare(

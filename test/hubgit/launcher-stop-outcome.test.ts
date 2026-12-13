@@ -588,3 +588,79 @@ describe('Issue 50 C-10：NDJSON の口と停止結果の記録', () => {
     }
   });
 });
+
+// Issue 50 2.5 の 6：終了未確認のまま戻らない launch-cli の呼出しが、閉鎖の後もプロセスを止めないこと
+describe('Issue 50：閉鎖のときに戻らない launch-cli の呼出しを切り離す', () => {
+  function writeHangingStub(dir: string): { scriptPath: string; pidPath: string } {
+    const scriptPath = path.join(dir, 'hang-launcher.mjs');
+    const pidPath = path.join(dir, 'hang.pid');
+    writeFileSync(
+      scriptPath,
+      `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));
+process.stdin.resume();
+process.stdin.on('end', () => {
+  process.stdout.write(JSON.stringify({ type: 'started', pgid: 999999, pg_started_at: 'Thu Jan  1 00:00:00 2026' }) + '\\n');
+  setInterval(() => {}, 1000);
+});
+`,
+    );
+    chmodSync(scriptPath, 0o755);
+    return { scriptPath, pidPath };
+  }
+
+  async function runDriver(dir: string, scriptPath: string, release: boolean): Promise<boolean> {
+    const { spawn } = await import('node:child_process');
+    const portUrl = new URL('../../src/hubgit/index.ts', import.meta.url).href;
+    const driverPath = path.join(dir, `driver-${release ? 'release' : 'keep'}.mjs`);
+    writeFileSync(
+      driverPath,
+      `import { createLauncherPort } from ${JSON.stringify(portUrl)};
+const port = createLauncherPort({ executable: process.execPath, fixedArgs: [${JSON.stringify(scriptPath)}] });
+const req = ${JSON.stringify(makeCliReq(dir, 1))};
+let started = false;
+void port.launchCli(req, (f) => { if (f.type === 'started') started = true; });
+const t = setInterval(() => {
+  if (!started) return;
+  clearInterval(t);
+  ${release ? 'port.releaseOutstanding();' : ''}
+}, 20);
+`,
+    );
+    const proc = spawn(process.execPath, [driverPath], { stdio: 'ignore' });
+    return await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        proc.kill('SIGKILL');
+        resolve(false);
+      }, 3000);
+      proc.on('exit', () => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+  }
+
+  it('releaseOutstanding の後は、起動係が戻らなくてもプロセスが終わる。呼ばなければ終わらない', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-release-'));
+    const stubPids: number[] = [];
+    try {
+      const { scriptPath, pidPath } = writeHangingStub(dir);
+      const kept = await runDriver(dir, scriptPath, false);
+      stubPids.push(Number(readFileSync(pidPath, 'utf8')));
+      assert.equal(kept, false, '切り離さなければ、戻らない呼出しがプロセスを保つ（直しの前の状態）');
+      const exited = await runDriver(dir, scriptPath, true);
+      stubPids.push(Number(readFileSync(pidPath, 'utf8')));
+      assert.equal(exited, true, '切り離せば、プロセスは終わる');
+    } finally {
+      for (const pid of stubPids) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // 既に終わっている
+        }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

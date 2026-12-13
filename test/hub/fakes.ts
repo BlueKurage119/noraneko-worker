@@ -342,6 +342,8 @@ export class FakeLauncherPort implements LauncherPort {
   readonly deliveryCommits = new Map<string, { deliveryCommit: Commit; parents: Commit[]; trailer: string }>();
   readonly git: FakeHubGitPort;
   nextDeliveryMap = new Map<string, Commit>();
+  // releaseOutstanding が呼ばれた回数（閉鎖の確かめ用。Issue 50）
+  releaseOutstandingCalls = 0;
   checkItemsFailMode = false;
   checkOutputB64 = Buffer.from('ok\n', 'utf8').toString('base64');
   verifyInstructionsMismatch = false;
@@ -570,6 +572,10 @@ export class FakeLauncherPort implements LauncherPort {
       };
     }
     return { ok: true, result: { mismatches: [] } };
+  }
+
+  releaseOutstanding(): void {
+    this.releaseOutstandingCalls += 1;
   }
 
   async verifyAccess(req: VerifyAccessRequest): Promise<LauncherResult<VerifyAccessResult>> {

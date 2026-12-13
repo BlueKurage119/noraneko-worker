@@ -119,6 +119,7 @@ describe('Issue 50 A-P1-1・A-P1-2：計画停止の閉鎖と待ち', () => {
       await hub.jobs.killLaunch(rec.launchId, 'killed');
       await Promise.race([closing, sleep(3000)]);
       assert.equal(closed, true, '終了未確認を記録した担当は待機の対象から外れ、閉鎖に進む');
+      assert.equal(launcher.releaseOutstandingCalls, 1, '閉鎖で、戻らない起動係の呼出しを切り離す');
 
       const ro = openLedgerReadOnly(path.join(tmpDir, 'ledger.db'));
       try {

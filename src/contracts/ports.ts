@@ -65,6 +65,9 @@ export interface LauncherPort {
   killProcessGroup(req: KillProcessGroupRequest): Promise<LauncherResult<KillProcessGroupResult>>;
   verifyInstructions(req: VerifyInstructionsRequest): Promise<LauncherResult<VerifyInstructionsResult>>;
   verifyAccess(req: VerifyAccessRequest): Promise<LauncherResult<VerifyAccessResult>>;
+  // 閉鎖のときに、まだ戻っていない launch-cli の呼出しをイベントループから切り離す（Issue 50 の 2.5 の 6）。
+  // 子は止めない（終了未確認として台帳に記録済み）。呼出しの結果は以後使われない
+  releaseOutstanding?(): void;
 }
 
 // ハブ側の Git 操作（Issue 3 が src/hubgit/ に実装する）

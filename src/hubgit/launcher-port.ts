@@ -77,6 +77,16 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
 
   const executable = options.executable;
   const fixedArgs = [...options.fixedArgs];
+  // まだ戻っていない launch-cli の子（閉鎖のときに releaseOutstanding で切り離す）
+  const outstandingLaunches = new Set<ReturnType<typeof spawn>>();
+  let released = false;
+  const releaseChild = (child: ReturnType<typeof spawn>) => {
+    child.unref();
+    for (const stream of [child.stdin, child.stdout]) {
+      const s = stream as unknown as { unref?: () => void } | null;
+      s?.unref?.();
+    }
+  };
 
   async function invokeStandard<Op extends Exclude<LauncherOperationName, 'launch-cli'>, R>(
     op: Op,
@@ -205,6 +215,13 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
     verifyInstructions: (req) => invokeStandard('verify-instructions', req, DEFAULT_MAX_RESPONSE_BYTES),
     verifyAccess: (req) => invokeStandard('verify-access', req, DEFAULT_MAX_RESPONSE_BYTES),
 
+    releaseOutstanding() {
+      released = true;
+      for (const child of outstandingLaunches) {
+        releaseChild(child);
+      }
+    },
+
     async launchCli(req: LaunchCliRequest, onFrame: (f: LaunchFrame) => void): Promise<LaunchCliPortResult> {
       const parsedReq = LauncherRequest['launch-cli'].safeParse(req);
       if (!parsedReq.success) {
@@ -222,6 +239,13 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
           stdio: ['pipe', 'pipe', 'ignore'],
           windowsHide: true,
         });
+        outstandingLaunches.add(child);
+        child.on('close', () => {
+          outstandingLaunches.delete(child);
+        });
+        if (released) {
+          releaseChild(child);
+        }
 
         let lineBuffer = Buffer.alloc(0);
         let state: 'init' | 'started' | 'ended' | 'errored' = 'init';
