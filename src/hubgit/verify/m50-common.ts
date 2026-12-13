@@ -28,10 +28,13 @@ import {
   rosterInstructionLine,
   type StageRecord,
   StopError,
+  showSudoBlock,
   sleep,
   type VerifyRoster,
+  workAreaViewLine,
   writeState,
 } from './m12-common.ts';
+import { clearWorkListing, readWorkListing, type WorkListing, workListingLine } from './m28-common.ts';
 
 // Issue 50 の実機の確認スクリプト 3本（m50-1-prepare.ts、m50-2-run.ts、m50-3-check.ts と、このファイル）の共通部分。
 // 設計書 4.2。Issue 30 の部品（m12-common.ts）と Issue 28 の部品（m28-common.ts）は変えずに使い、m50 だけの物をここに置く。
@@ -1092,4 +1095,72 @@ export function buildM50Instructions(M: M12Layout['M12'], roster: VerifyRoster =
 // 試験用の領域を作る（試験の準備と、本番の準備が使う）
 export function ensureDir(dir: string, mode: number): void {
   mkdirSync(dir, { recursive: true, mode });
+}
+
+// ---- 共有の作業領域の残り（監督の判断 2026-12-13、案A。設計書 4.2） ----
+// ハブは、クローン・起動・検査の置き場を、台帳の通番（作業番号・起動番号・検査番号）で名付ける。回ごとに台帳を新しくすると
+// 通番は 1 から振り直されるが、作業の根は起動係の設定で固定され、回をまたいで共用である。そのため、前の回の残りがあると、
+// 同じ名前にぶつかって起動が拒まれる（r2）。流す前に残りを確かめ、残りは消さずに証拠の置き場へ移す
+
+// 証拠の置き場の根（作業の根と同じ親の下）
+export function workEvidenceRoot(layout: M12Layout): string {
+  return path.join(path.dirname(layout.M12.workRoot), 'noraneko-work-evidence');
+}
+
+// 共有の clones・launches・checks の直下を、証拠の置き場 dest へ移す行（監督が1行ずつ流す）。
+// 移し先に同じ名前の物があれば mv は上書きせずに失敗するので、流し直しても証拠は壊れない
+export function workAreaMoveLines(layout: M12Layout, dest: string): string[] {
+  const root = layout.M12.workRoot;
+  const dirs = ['clones', 'launches', 'checks'] as const;
+  return [
+    `sudo mkdir -p ${dirs.map((d) => `${dest}/${d}`).join(' ')}`,
+    ...dirs.map((d) => `sudo find ${root}/${d} -mindepth 1 -maxdepth 1 -exec mv {} ${dest}/${d}/ \\;`),
+  ];
+}
+
+// 一覧を取る1行を示して Enter を待ち、読む
+export async function takeWorkListing(io: M12Io, layout: M12Layout): Promise<WorkListing> {
+  showSudoBlock(io, [workListingLine(layout)]);
+  // 前の一覧が残っていても、新しく取った一覧と見間違えない
+  clearWorkListing(layout);
+  const since = new Date();
+  await io.askEnter('別の端末で上の1行を流す');
+  return readWorkListing(layout, since);
+}
+
+// 1本目の点検：残りが1つでもあれば、名前と、見る行・注意の1行・移す行を示して止まる。消す行は示さない
+export async function inspectWorkArea50(io: M12Io, layout: M12Layout, stage: string, dest: string): Promise<void> {
+  io.out(
+    '共有の作業領域（clones・launches・checks）に、前の回や普段のハブの残りがないかを確かめます。ハブは置き場を台帳の通番で名付けるので、前の回の残りがあると、同じ名前にぶつかって起動が拒まれます。次の1行を、別の端末で流してください（sudo の行は、このスクリプトは実行しません）。',
+  );
+  const listing = await takeWorkListing(io, layout);
+  if (!listing.ok) {
+    io.out('一覧を取れていません。取る1行（もう一度）：');
+    showSudoBlock(io, [workListingLine(layout)]);
+    throw new StopError(stage, listing.reason, '上の1行を流してから、1本目を流し直す');
+  }
+  if (listing.names.length === 0) {
+    io.out('共有の作業領域に残りはありません');
+    return;
+  }
+  io.out('共有の作業領域に残りがあります（作業の根からの名前）：');
+  for (const n of listing.names) io.out(`  ${n}`);
+  io.out(
+    `中身を見る行で確かめてから、残りを消さずに証拠の置き場（${dest}）へ移してください。普段のハブで動かしているチケットの物があれば、移さずに止めて、首席へ知らせてください。`,
+  );
+  showSudoBlock(io, [workAreaViewLine(layout), ...workAreaMoveLines(layout, dest)]);
+  throw new StopError(stage, '共有の作業領域に残りがあります', '上の行で残りを移してから、1本目を流し直す');
+}
+
+// ---- status の出力の照合（r3。設計書 4.2） ----
+// status は、ハブが停止済みでも終了コード 0 を返す。段2-3 は「通常運転中」の status を記録する段なので、出力の運転状態の行が、
+// 観測したハブ（運転識別子と PID）の通常運転であることを求める。合っていれば null、違えば理由を返す
+export function statusRunningProblem(output: string, hub: { pid: number; hubRunId: string | null }): string | null {
+  const line = output.split('\n').find((l) => l.startsWith('運転状態: '));
+  if (line === undefined) return '運転状態の行がありません';
+  if (line.startsWith('運転状態: 停止済み')) return `ハブが停止済みと出ています（${line.slice('運転状態: '.length)}）`;
+  if (hub.hubRunId === null) return '観測したハブの運転識別子の記録がありません';
+  const expected = `運転状態: 稼働中（通常運転、運転=${hub.hubRunId}、PID=${hub.pid}、`;
+  if (!line.startsWith(expected)) return `観測したハブの通常運転と一致しません（${line.slice('運転状態: '.length)}）`;
+  return null;
 }

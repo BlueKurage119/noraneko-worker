@@ -36,6 +36,8 @@ import {
   type OsView,
   readState50,
   sampleOf,
+  workAreaMoveLines,
+  workEvidenceRoot,
   writeState50,
 } from './m50-common.ts';
 
@@ -160,6 +162,9 @@ export async function runCheck(env: Check50Env): Promise<number> {
       : `終わっていないものがあります：${problems.join('。')}`,
   );
 
+  // ハブ・ポート・担当のグループがすべて終わっているときだけ、作業領域の残りを移す行を示す（動いている物の置き場を動かさない）
+  const allEnded = problems.length === 0;
+
   // 共有の作業領域の一覧（監督が取る1行）。読めなくても止まらず、「残りなし」とは言わない
   io.out(
     '共有の作業領域の残りを確かめます。次の1行を、別の端末で流してください（sudo の行は、このスクリプトは実行しません）。',
@@ -220,10 +225,10 @@ export async function runCheck(env: Check50Env): Promise<number> {
     writeState50(statePath, st);
   }
 
-  // 片付けの案内（表示だけ。以前の回の領域や共有の作業領域を一括で消す行は示さない）
+  // 片付けの案内（表示だけ。以前の回の領域や共有の作業領域を消す行は示さない。作業領域の残りは移す）
   const restorable = backupRestorable(layout, st);
   io.out(
-    '片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で1行ずつ流してください。この回の起動係の設定の控えを戻す行だけを示します）：',
+    '片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で上から1行ずつ流してください。示すのは、この回の起動係の設定を戻す行、包みを消す行、作業領域の残りを移す行です。何かを消す行は示しません）：',
   );
   // 設定を控えへ戻すと codex の実行口も本物へ戻るので、その後に包みを消す
   if (restorable) showSudoBlock(io, [backupRestoreLine(layout), codexWrapperRemoveLine(layout, paths)]);
@@ -231,6 +236,21 @@ export async function runCheck(env: Check50Env): Promise<number> {
     io.out(
       `起動係の設定を戻す行と、包み（${paths.codexWrapper}）を消す行は示しません（設定が変わっている、又は控えを確かめられません。監督が確かめて戻し、設定が包みを向いていないことを確かめてから包みを消す）`,
     );
+
+  // この回の作業領域の残りは、消さずに、回の番号の証拠の置き場へ移す（次の回が同じ通番にぶつからないように。監督の判断 2026-12-13、案A）
+  if (listing.ok && listing.names.length > 0) {
+    const dest = path.join(workEvidenceRoot(layout), `m50-r${st.round}`);
+    if (allEnded) {
+      io.out(
+        `共有の作業領域の残りを、消さずに証拠の置き場（${dest}）へ移す行です。上の一覧の名前が、この回の物だけであることを確かめてから流してください。普段のハブで動かしているチケットの物があれば、移さずに止めて、首席へ知らせてください。次の回の1本目は、残りがあると止まります：`,
+      );
+      showSudoBlock(io, workAreaMoveLines(layout, dest));
+    } else {
+      io.out(
+        '終わっていない物があるので、作業領域の残りを移す行は示しません。止まったことを確かめてから、3本目を流し直してください',
+      );
+    }
+  }
 
   io.out(itemLine(items));
   io.out(

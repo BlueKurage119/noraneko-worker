@@ -47,6 +47,7 @@ import {
   describeProgress50,
   endStage,
   ensureDir,
+  inspectWorkArea50,
   type JudgeStatus,
   M50_PORTS,
   type M50State,
@@ -59,6 +60,7 @@ import {
   runnerDirSudoLines,
   shellLineProblems,
   stageDone,
+  workEvidenceRoot,
   writeState50,
 } from './m50-common.ts';
 
@@ -160,6 +162,11 @@ interface Ctx {
   persist: boolean;
   // この回の領域がまだ無いはずの回（初回又は --new-round）か
   fresh: boolean;
+  // この流しで、共有の作業領域の残りを確かめ終えたか
+  workAreaChecked: boolean;
+  // --new-round のとき、前の回の結果ファイル。この回の結果を初めて書く直前に名前を付けて残す（それより前に止まっても、
+  // 前の回の結果ファイルがそのまま残り、--new-round を付けて流し直せば同じ番号の新しい回になる）
+  archiveOnPersist: M50State | null;
 }
 
 function statePathOrNull(ctx: Ctx): string | null {
@@ -243,6 +250,17 @@ async function stage11(ctx: Ctx): Promise<void> {
       );
     }
   }
+  // 共有の作業領域の残り（監督の判断 2026-12-13、案A）。一覧は基の領域に書くので、基の領域が無い初めての回は、段1-2 で
+  // 基の領域を作り、この回の結果を書き始めた後に確かめる
+  if (existsSync(M12.hubHome)) await inspectWorkAreaOnce(ctx, '1-1');
+}
+
+// 共有の作業領域の残りを確かめる（1回の流しで1回だけ）。残りは消さず、見つけた時刻の名前の証拠の置き場へ移す行を示して止まる
+async function inspectWorkAreaOnce(ctx: Ctx, stage: string): Promise<void> {
+  if (ctx.workAreaChecked) return;
+  const found = (ctx.env.now?.() ?? new Date()).toISOString().replace(/[-:]/g, '').replace(/\..*$/, '');
+  await inspectWorkArea50(ctx.io, ctx.layout, stage, path.join(workEvidenceRoot(ctx.layout), `m50-found-${found}`));
+  ctx.workAreaChecked = true;
 }
 
 function whichGit(): string {
@@ -313,7 +331,15 @@ async function stage12(ctx: Ctx): Promise<void> {
     throw new StopError('1-2', wrapperProblem, permNext('上の包みを置く行と、設定を包みへ向ける行を流す'));
   }
   ctx.state.config_after_sha256 = confirmed.after;
+  if (ctx.archiveOnPersist !== null) {
+    // 以前の結果を上書きしない：名前を付けて残してから、この回の結果を書き始める
+    const kept = archiveState50(FILES.state, ctx.archiveOnPersist);
+    io.out(`前の回（回 ${ctx.archiveOnPersist.round}）の結果ファイルを残しました：${kept}`);
+    ctx.archiveOnPersist = null;
+  }
   ctx.persist = true;
+  // 基の領域ができたので、段1-1 で確かめていなければ、ここで共有の作業領域の残りを確かめる（止まっても、この回の続きから流し直せる）
+  await inspectWorkAreaOnce(ctx, '1-2');
 
   let cfg: {
     write_file?: { launch_dir?: string[] };
@@ -552,6 +578,7 @@ export async function runPrepare(env: Prepare50Env): Promise<number> {
 
   let state: M50State;
   let round: number;
+  let archiveOnPersist: M50State | null = null;
   if (existing === null) {
     round = 1;
     state = newState50(1, env.now?.(), { roster: M50_ROSTER });
@@ -563,9 +590,9 @@ export async function runPrepare(env: Prepare50Env): Promise<number> {
       for (const l of describeProgress50(existing)) io.out(l);
       return 1;
     }
-    // 以前の結果を上書きしない：名前を付けて残し、次の回へ進む
-    const kept = archiveState50(statePath, existing);
-    io.out(`前の回（回 ${existing.round}）の結果ファイルを残しました：${kept}`);
+    // 以前の結果は上書きしない。名前を付けて残すのは、この回の結果を初めて書く直前（段1-2）にする
+    archiveOnPersist = existing;
+    io.out(`前の回（回 ${existing.round}）の結果ファイルは、この回の結果を書き始めるときに、名前を付けて残します`);
     round = existing.round + 1;
     state = newState50(round, env.now?.(), { roster: M50_ROSTER });
     state.config_before_sha256 = existing.config_before_sha256;
@@ -580,7 +607,7 @@ export async function runPrepare(env: Prepare50Env): Promise<number> {
   const layout = env.layoutFor(round);
   const paths = m50Paths(layout, round);
   const fresh = existing === null || parsed.newRound;
-  const ctx: Ctx = { env, layout, io, state, paths, persist: !fresh, fresh };
+  const ctx: Ctx = { env, layout, io, state, paths, persist: !fresh, fresh, workAreaChecked: false, archiveOnPersist };
   io.out(`のらねこ建設 Issue 50（再起動からの回復と計画停止）の確認　1本目：準備（回 ${round}）`);
   io.out(
     '流す順：node src/hubgit/verify/m50-1-prepare.ts、node src/hubgit/verify/m50-2-run.ts、node src/hubgit/verify/m50-3-check.ts',
@@ -601,8 +628,8 @@ export async function runPrepare(env: Prepare50Env): Promise<number> {
       await fn(ctx);
       const summary =
         id === '1-1'
-          ? '前提・領域・ポート・既設の起動係を点検した'
-          : 'm50 専用の領域・試験用リポジトリ・設定・実行用コピーを用意した';
+          ? '前提・領域・ポート・既設の起動係（基の領域があれば共有の作業領域の残りも）を点検した'
+          : 'm50 専用の領域・試験用リポジトリ・設定・実行用コピーを用意し、共有の作業領域に残りがないことを確かめた';
       endStage(statePathOrNull(ctx), ctx.state, id, '合格', summary);
       announceResult(io, id, '合格', summary);
     } catch (err) {
@@ -611,8 +638,11 @@ export async function runPrepare(env: Prepare50Env): Promise<number> {
         endStage(statePathOrNull(ctx), ctx.state, id, status, err.message);
         announceResult(io, id, status, err.message);
         reportStop50(err, io);
+        // この回の結果をまだ書いていない --new-round の流しは、もう一度 --new-round を付けて流す（付けないと前の回の続きになる）
         io.out(
-          `次にすること（流し直し）：node src/hubgit/verify/m50-1-prepare.ts（済んだ段は飛ばして、この段から続けます）`,
+          ctx.archiveOnPersist !== null
+            ? '次にすること（流し直し）：node src/hubgit/verify/m50-1-prepare.ts --new-round（この回の結果はまだ書いていません。--new-round を付けて流し直してください）'
+            : '次にすること（流し直し）：node src/hubgit/verify/m50-1-prepare.ts（済んだ段は飛ばして、この段から続けます）',
         );
         return 1;
       }

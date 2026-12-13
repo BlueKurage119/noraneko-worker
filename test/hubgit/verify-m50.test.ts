@@ -45,6 +45,9 @@ import {
   parseCodexWrapper,
   readState50,
   shellLineProblems,
+  statusRunningProblem,
+  workAreaMoveLines,
+  workEvidenceRoot,
   writeState50,
 } from '../../src/hubgit/verify/m50-common.ts';
 import type { ProcessInfo } from '../../src/launcher/process-group.ts';
@@ -152,13 +155,13 @@ function runSudoLines(lines: readonly string[]): void {
   }
 }
 
-// sudo の行は1行ずつ空行で区切られ、変数は ${名前} の形で括られていること
+// sudo の行は1行ずつ空行で区切られ、変数は ${名前} の形で括られていること。
+// 同じ塊の中で次の sudo の行が続く（間が空行だけ）なら、間に空行がある
 function assertSudoBlockShape(out: readonly string[]): void {
   out.forEach((line, i) => {
     if (line.startsWith('sudo ')) {
-      const next = out[i + 1];
-      const isLastSudo = !out.slice(i + 1).some((l) => l.startsWith('sudo '));
-      if (!isLastSudo) assert.equal(next, '', `sudo の行の後に空行がありません: ${line}`);
+      const nextText = out.slice(i + 1).find((l) => l !== '');
+      if (nextText?.startsWith('sudo ')) assert.equal(out[i + 1], '', `sudo の行の後に空行がありません: ${line}`);
     }
   });
 }
@@ -746,7 +749,18 @@ function runOptions(rig: Rig, extra: object = {}) {
     },
     runMain: async (args: string[]) => {
       rig.mainCalls.push(args);
-      if (args[0] === 'status') return { code: 0, out: '運転状態: 稼働中' };
+      if (args[0] === 'status') {
+        // 実物と同じ形の運転状態の行（最新の運転が閉じていなければ通常運転、閉じていれば停止済み）
+        const latest = rig.ledger.latestHubRun();
+        if (latest === undefined) return { code: 0, out: '運転状態: 停止済み（運転記録なし）' };
+        if (latest.clean_exit_at !== null || latest.interrupted_at !== null)
+          return { code: 0, out: `運転状態: 停止済み（正常終了=${latest.clean_exit_at}、運転=${latest.id}）` };
+        const state =
+          latest.drain_requested_at === null
+            ? `稼働中（通常運転、運転=${latest.id}、PID=${latest.pid}、開始=${latest.started_at}）`
+            : `稼働中（計画停止の待機中、運転=${latest.id}、PID=${latest.pid}、受付=${latest.drain_requested_at}）`;
+        return { code: 0, out: `運転状態: ${state}` };
+      }
       // stop：受付時の一覧を返し、待機中に担当が納品して終わり、ハブが終了コード 0 で閉じる
       const run = rig.ledger.latestHubRun();
       assert.ok(run !== undefined);
@@ -916,16 +930,17 @@ describe('Issue 50 C-18：2本目・3本目', () => {
       assert.equal(st.stageResults['2-3']?.status, '不合格');
       assert.match(st.stageResults['2-3']?.summary ?? '', /台帳/);
     }
-    // 強制終了の前に、ハブの開始時刻が観測と食い違う：強制終了を送らない
+    // 強制終了の前に、ハブの開始時刻が観測と食い違う（同じ PID の別のプロセス）：待つ間の照合で気づき、強制終了を送らない。
+    // 観測したハブが動いていないので、この回は続けられない（未実行）
     {
       const rig = makeRig({ hubLstartMismatch: true });
       const code = await runRun(runOptions(rig));
       assert.equal(code, 1);
       assert.deepEqual(rig.kills, [], '確かめられないプロセスには強制終了を送らない');
       const st = readState50(rig.area.layout.FILES.state) as M50State;
-      assert.equal(st.stageResults['2-2']?.status, '不合格');
-      assert.match(st.stageResults['2-2']?.summary ?? '', /同じプロセスとして見つかりません/);
-      assert.ok(st.evidence.build1 !== null, '証拠は保持される');
+      assert.equal(st.stageResults['2-2']?.status, '未実行');
+      assert.match(st.stageResults['2-2']?.summary ?? '', /観測した運転として動いていません.*開始時刻/);
+      assert.equal(st.evidence.hubs[0]?.pid, 9001, '証拠は保持される');
     }
   });
 
@@ -1065,17 +1080,28 @@ describe('Issue 50 C-18：2本目・3本目', () => {
   it('C-18: stop の直前に、hub.pid が観測した運転と違えば stop を呼ばず、段2-5 は不合格になる', async () => {
     const rig = makeRig();
     const opts = runOptions(rig);
-    // 段2-4 の再開の判子の後に、hub.pid が別の運転識別子へ変わる
+    // 段2-4 で再開後の担当と子を観測し終えた後（段2-5 の入口より前）に、hub.pid が別の運転識別子へ変わる。
+    // 段2-4 の待つ間の照合より後に変えるため、再開の判子の後の2回目のコマンド行の照会（子の観測）で変える
     const origHandle = rig.fake.handle;
+    let afterResume = false;
     rig.fake.handle = async (prompt: string, since: string[]) => {
       await origHandle(prompt, since);
-      if (prompt.includes('再開の判子を押す')) {
-        writeFileSync(
-          m50Paths(rig.area.layout, 1).hubPid,
-          JSON.stringify({ pid: 9002, process_started_at: LSTART(2), hub_run_id: 'someone-else' }),
-          { mode: 0o600 },
-        );
+      if (prompt.includes('再開の判子を押す')) afterResume = true;
+    };
+    const origCommands = rig.os.listCommands.bind(rig.os);
+    let callsAfterResume = 0;
+    rig.os.listCommands = () => {
+      if (afterResume) {
+        callsAfterResume += 1;
+        if (callsAfterResume === 2) {
+          writeFileSync(
+            m50Paths(rig.area.layout, 1).hubPid,
+            JSON.stringify({ pid: 9002, process_started_at: LSTART(2), hub_run_id: 'someone-else' }),
+            { mode: 0o600 },
+          );
+        }
       }
+      return origCommands();
     };
     assert.equal(await runRun(opts), 1);
     const st = readState50(rig.area.layout.FILES.state) as M50State;
@@ -1181,5 +1207,270 @@ describe('Issue 50 C-18：2本目・3本目', () => {
     writeFileSync(M12.launcherConfig, JSON.stringify(cfg));
     assert.equal(spawnSync('/bin/sh', ['-c', rm.slice('sudo '.length)]).status, 0);
     assert.equal(existsSync(paths.codexWrapper), false);
+  });
+});
+
+// ---- 第3回（r2・r3）で見つかった穴の直し（監督の判断 2026-12-13。設計書 4.2） ----
+describe('Issue 50 C-18：r2・r3 の直し（作業領域の残り・hub.pid の待ち・ハブの生存・status・止まり方）', () => {
+  it('C-18: 起動し直した直後に古い hub.pid が残っていても、中身が新しいハブを指すまで待って照合する（段の名前は 2-2）', async () => {
+    const rig = makeRig();
+    const base = runOptions(rig);
+    const hubPid = m50Paths(rig.area.layout, 1).hubPid;
+    const spawnHub = (seq: number): HubProc => {
+      const old = seq === 2 ? readFileSync(hubPid, 'utf8') : null;
+      const proc = base.spawnHub(seq);
+      if (old !== null) {
+        // 実物の順：運転行が先にでき、hub.pid は通常運転に入る直前に書き直される。それまで強制終了したハブの hub.pid が残る
+        const fresh = readFileSync(hubPid, 'utf8');
+        writeFileSync(hubPid, old, { mode: 0o600 });
+        setTimeout(() => writeFileSync(hubPid, fresh, { mode: 0o600 }), 30);
+      }
+      return proc;
+    };
+    const code = await runRun({ ...base, spawnHub });
+    assert.equal(code, 0, `${rig.fake.out.join('\n')}\n${rig.fake.err.join('\n')}`);
+    const st = readState50(rig.area.layout.FILES.state) as M50State;
+    assert.equal(st.stageResults['2-2']?.status, '合格');
+    assert.equal(st.evidence.hubs[1]?.hubRunId, 'run2');
+
+    // 新しいハブが hub.pid を書かないまま：上限まで待って、段 2-2 として止まる（2-1 とは言わない）
+    const rig2 = makeRig();
+    const base2 = runOptions(rig2);
+    const hubPid2 = m50Paths(rig2.area.layout, 1).hubPid;
+    const spawnHub2 = (seq: number): HubProc => {
+      const old = seq === 2 ? readFileSync(hubPid2, 'utf8') : null;
+      const proc = base2.spawnHub(seq);
+      if (old !== null) writeFileSync(hubPid2, old, { mode: 0o600 });
+      return proc;
+    };
+    assert.equal(await runRun({ ...base2, spawnHub: spawnHub2 }), 1);
+    const st2 = readState50(rig2.area.layout.FILES.state) as M50State;
+    assert.equal(st2.stageResults['2-2']?.status, '不合格');
+    assert.match(st2.stageResults['2-2']?.summary ?? '', /ハブの起動/);
+    assert.equal(st2.stageResults['2-1']?.status, '合格');
+  });
+
+  it('C-18: 再開の判子を待つ間にハブが止まると、待ち続けずに未実行で止まり、流し直しの入口でも止まる（r3）', async () => {
+    const rig = makeRig();
+    const origHandle = rig.fake.handle;
+    rig.fake.handle = async (prompt: string, since: string[]) => {
+      if (prompt.includes('再開の判子を押す')) {
+        // 判子を押す前に、起動し直したハブが計画停止で終わる（r3 では、端末の Ctrl+C の SIGINT が届いた）
+        const run = rig.ledger.latestHubRun();
+        assert.ok(run !== undefined);
+        run.drain_requested_at = new Date().toISOString();
+        run.clean_exit_at = new Date().toISOString();
+        rig.os.procs = rig.os.procs.filter((p) => p.pid !== run.pid);
+        return;
+      }
+      await origHandle(prompt, since);
+    };
+    const started = Date.now();
+    assert.equal(await runRun(runOptions(rig)), 1);
+    assert.ok(Date.now() - started < 10_000, '上限まで待たない');
+    const st = readState50(rig.area.layout.FILES.state) as M50State;
+    assert.equal(st.stageResults['2-4']?.status, '未実行');
+    assert.match(st.stageResults['2-4']?.summary ?? '', /観測した運転として動いていません/);
+    assert.match(rig.fake.err.join('\n'), /1本目を --new-round/);
+    assert.equal(
+      rig.mainCalls.some((a) => a[0] === 'stop'),
+      false,
+    );
+    // 流し直し：入口で止まり、判子を待たない
+    const again = rig.newIo();
+    assert.equal(await runRun(runOptions(rig)), 1);
+    assert.equal(
+      again.prompts.some((p) => p.includes('再開の判子')),
+      false,
+    );
+    assert.equal((readState50(rig.area.layout.FILES.state) as M50State).stageResults['2-4']?.status, '未実行');
+  });
+
+  it('C-18: status が停止済みを示せば段2-3 は不合格。止まったら2本目はハブを手放して終わり、流し直すとハブを引き継いで続ける', async () => {
+    const rig = makeRig();
+    const released: number[] = [];
+    const base = runOptions(rig);
+    const spawnHub = (seq: number): HubProc => {
+      const proc = base.spawnHub(seq);
+      return { ...proc, release: () => released.push(proc.pid) };
+    };
+    let stoppedStatus = true;
+    const runMain = async (args: string[]) => {
+      if (args[0] === 'status' && stoppedStatus) {
+        rig.mainCalls.push(args);
+        return { code: 0, out: '運転状態: 停止済み（正常終了=2026-12-13T11:56:14Z、運転=run2）' };
+      }
+      return await base.runMain(args);
+    };
+    assert.equal(await runRun({ ...base, spawnHub, runMain }), 1);
+    const st = readState50(rig.area.layout.FILES.state) as M50State;
+    assert.equal(st.stageResults['2-3']?.status, '不合格');
+    assert.match(st.stageResults['2-3']?.summary ?? '', /停止済み/);
+    assert.equal(
+      rig.fake.prompts.some((p) => p.includes('上の3行')),
+      false,
+      '受注者の3行を求めない',
+    );
+    // ハブを抱えたまま待たない：手放してから終わり、流し直す前にすることを示す
+    assert.ok(released.includes(9002), '起動し直したハブを手放す');
+    const err = rig.fake.err.join('\n');
+    assert.match(err, /2本目は、ここで終わりました/);
+    assert.match(err, /PID 9002）は、止めずに動かしたまま/);
+    // 起動し直しの後に止まった回は、流し直しても段2-5 を通せないので、打ち切る手順を示す
+    assert.match(err, /流し直しても合格まで通せません/);
+    assert.match(err, new RegExp(`stop --hub-dir ${m50Paths(rig.area.layout, 1).hubDir}`));
+    assert.match(err, /m50-1-prepare\.ts --new-round/);
+    assert.doesNotMatch(err, /Ctrl-C を押す/);
+
+    // 実際に流し直すと、起動し直さずに同じハブを引き継いで段2-3・2-4 は通るが、段2-5 は未実行になる（上の案内のとおり）
+    stoppedStatus = false;
+    const spawnedBefore = rig.spawned.length;
+    rig.newIo();
+    assert.equal(await runRun({ ...base, io: rig.fake.io, spawnHub, runMain }), 1);
+    assert.equal(rig.spawned.length, spawnedBefore);
+    const st2 = readState50(rig.area.layout.FILES.state) as M50State;
+    for (const id of ['2-3', '2-4']) assert.equal(st2.stageResults[id]?.status, '合格', id);
+    assert.equal(st2.stageResults['2-5']?.status, '未実行');
+  });
+
+  it('C-18: 起動し直しの前に止まった回は、流し直すと動いているハブを引き継いで最後まで通せる', async () => {
+    const rig = makeRig();
+    const base = runOptions(rig);
+    // 統括の起票を検知できずに止まる（段2-2、強制終了の前）
+    const origHandle = rig.fake.handle;
+    rig.fake.handle = async (prompt: string, since: string[]) => {
+      if (prompt.includes('統括を起動し')) return;
+      await origHandle(prompt, since);
+    };
+    assert.equal(await runRun(base), 1);
+    assert.equal((readState50(rig.area.layout.FILES.state) as M50State).stageResults['2-2']?.status, '不合格');
+    const err = rig.fake.err.join('\n');
+    assert.match(err, /流し直すとき：.*m50-2-run\.ts/);
+    assert.doesNotMatch(err, /流し直しても合格まで通せません/);
+    rig.newIo();
+    assert.equal(await runRun({ ...base, io: rig.fake.io }), 0, rig.fake.err.join('\n'));
+    assert.equal(rig.spawned.length, 2, '1つ目を引き継ぎ、起動し直しの1回だけ起こす');
+  });
+
+  it('C-18: status の運転状態の行は、観測したハブの通常運転だけを受け付ける', () => {
+    const hub = { pid: 9002, hubRunId: 'run2' };
+    assert.equal(statusRunningProblem('x\n運転状態: 稼働中（通常運転、運転=run2、PID=9002、開始=t）\n', hub), null);
+    assert.match(statusRunningProblem('運転状態: 停止済み（正常終了=t、運転=run2）', hub) ?? '', /停止済み/);
+    assert.match(
+      statusRunningProblem('運転状態: 稼働中（通常運転、運転=run1、PID=9001、開始=t）', hub) ?? '',
+      /一致しません/,
+    );
+    assert.match(
+      statusRunningProblem('運転状態: 稼働中（計画停止の待機中、運転=run2、PID=9002、受付=t）', hub) ?? '',
+      /一致しません/,
+    );
+    assert.match(statusRunningProblem('', hub) ?? '', /行がありません/);
+    assert.match(
+      statusRunningProblem('運転状態: 稼働中（通常運転、運転=run2、PID=90021、開始=t）', hub) ?? '',
+      /一致しません/,
+    );
+  });
+
+  it('C-18: 1本目は共有の作業領域の残りを見つけると、消す行ではなく移す行を示して止まり、移した後に流し直せる', async () => {
+    const area = makeArea();
+    const { M12 } = area.layout;
+    // 前の回の残り（同じ作業番号のクローンと、同じ番号の起動の置き場）
+    mkdirSync(path.join(M12.workRoot, 'clones', 'NRK-0000013', '1'), { recursive: true });
+    mkdirSync(path.join(M12.workRoot, 'launches', '1'), { recursive: true });
+    writeFileSync(path.join(M12.workRoot, 'launches', '1', 'brief.json'), '{}');
+    const fake = makeIo(supervisorForPrepare(area));
+    assert.equal(await runPrepare({ ...baseOptions(area), io: fake.io }), 1);
+    const text = fake.out.join('\n');
+    // 基の領域が無い初めての回は、段1-2 で基の領域を作った後に確かめる
+    assert.match(text, /1-2\t不合格\t共有の作業領域に残りがあります/);
+    assert.match(text, /clones\/NRK-0000013/);
+    assert.match(text, /launches\/1/);
+    assertSudoBlockShape(fake.out);
+    const shown = fake.out.filter((l) => l.startsWith('sudo '));
+    assert.equal(
+      shown.some((l) => /\brm\b/.test(l)),
+      false,
+      '消す行は示さない',
+    );
+    const moves = shown.filter((l) => l.includes('-exec mv') || l.startsWith('sudo mkdir -p'));
+    for (const l of moves) assert.deepEqual(shellLineProblems(l), [], l);
+    assert.ok(existsSync(path.join(M12.workRoot, 'launches', '1', 'brief.json')), 'スクリプトは何も動かさない');
+    // 監督が移す行を流す（見る行も含めて、表示されたとおり）
+    runSudoLines(shown.filter((l) => l.includes('-exec mv') || l.includes('noraneko-work-evidence')));
+    const ev = readdirSync(workEvidenceRoot(area.layout));
+    assert.equal(ev.length, 1);
+    assert.match(ev[0] ?? '', /^m50-found-/);
+    assert.ok(existsSync(path.join(workEvidenceRoot(area.layout), ev[0] ?? '', 'launches', '1', 'brief.json')));
+    assert.deepEqual(readdirSync(path.join(M12.workRoot, 'clones')), []);
+    // 流し直し：残りが無いので、この回の続きから通る（基の領域があるので、段1-1 で確かめる）
+    const fake2 = makeIo(supervisorForPrepare(area));
+    assert.equal(await runPrepare({ ...baseOptions(area), io: fake2.io }), 0, fake2.err.join('\n'));
+    assert.match(fake2.out.join('\n'), /共有の作業領域に残りはありません/);
+
+    // 移す行は流し直しても壊れない：移し先に同じ名前があれば、上書きせずに失敗する
+    mkdirSync(path.join(M12.workRoot, 'launches', '1'), { recursive: true });
+    const dest = path.join(workEvidenceRoot(area.layout), ev[0] ?? '');
+    const again = workAreaMoveLines(area.layout, dest).map((l) => l.slice('sudo '.length));
+    for (const l of again) spawnSync('/bin/sh', ['-c', l]);
+    assert.ok(existsSync(path.join(dest, 'launches', '1', 'brief.json')), '前に移した証拠は上書きされない');
+  });
+
+  it('C-18: --new-round の流しが段1-1 で止まっても、前の回の結果ファイルは残り、--new-round で流し直すと同じ番号の回になる', async () => {
+    const area = makeArea();
+    assert.equal(await runPrepare({ ...baseOptions(area), io: makeIo(supervisorForPrepare(area)).io }), 0);
+    const done = readState50(area.layout.FILES.state) as M50State;
+    done.finished = true;
+    writeState50(area.layout.FILES.state, done);
+    // 次の回の前に、作業領域に残りがある
+    mkdirSync(path.join(area.layout.M12.workRoot, 'clones', 'NRK-0000013'), { recursive: true });
+    const fake = makeIo(supervisorForPrepare(area));
+    assert.equal(await runPrepare({ ...baseOptions(area, { argv: ['--new-round'] }), io: fake.io }), 1);
+    assert.match(fake.out.join('\n'), /1-1\t不合格\t共有の作業領域に残りがあります/);
+    assert.match(fake.out.join('\n'), /m50-1-prepare\.ts --new-round/);
+    assert.equal(readState50(area.layout.FILES.state)?.round, 1, '前の回の結果ファイルはそのまま');
+    assert.equal(existsSync(path.join(path.dirname(area.layout.FILES.state), 'verify-m50-state.r1.json')), false);
+    rmSync(path.join(area.layout.M12.workRoot, 'clones', 'NRK-0000013'), { recursive: true });
+    const fake2 = makeIo(supervisorForPrepare(area));
+    assert.equal(
+      await runPrepare({ ...baseOptions(area, { argv: ['--new-round'] }), io: fake2.io }),
+      0,
+      fake2.err.join('\n'),
+    );
+    assert.equal(readState50(area.layout.FILES.state)?.round, 2);
+    assert.ok(existsSync(path.join(path.dirname(area.layout.FILES.state), 'verify-m50-state.r1.json')));
+  });
+
+  it('C-18: 3本目は、すべて終わっていれば、この回の作業領域の残りを回の番号の証拠の置き場へ移す行を示す', async () => {
+    const rig = makeRig();
+    assert.equal(await runRun(runOptions(rig)), 0, rig.fake.err.join('\n'));
+    const { M12 } = rig.area.layout;
+    mkdirSync(path.join(M12.workRoot, 'clones', 'NRK-0000001', '2'), { recursive: true });
+    const check = makeIo((prompt, since) => {
+      if (prompt.includes('上の1行を流す')) runSudoLines(since.filter((l) => l.includes('work-listing')));
+    });
+    rig.fake = check;
+    assert.equal(await runCheck(checkOptions(rig)), 0, check.err.join('\n'));
+    const dest = path.join(workEvidenceRoot(rig.area.layout), 'm50-r1');
+    const text = check.out.join('\n');
+    for (const l of workAreaMoveLines(rig.area.layout, dest)) assert.ok(text.includes(l), l);
+    assertSudoBlockShape(check.out);
+
+    // ハブが動いたままなら、移す行は示さない
+    const rig2 = makeRig();
+    assert.equal(await runRun(runOptions(rig2)), 0);
+    mkdirSync(path.join(rig2.area.layout.M12.workRoot, 'clones', 'NRK-0000001'), { recursive: true });
+    const h = (readState50(rig2.area.layout.FILES.state) as M50State).evidence.hubs[1];
+    assert.ok(h?.startedAt);
+    rig2.os.procs.push({ pid: h.pid, pgid: 100, uid: SUP_UID, lstart: h.startedAt });
+    const check2 = makeIo((prompt, since) => {
+      if (prompt.includes('上の1行を流す')) runSudoLines(since.filter((l) => l.includes('work-listing')));
+    });
+    rig2.fake = check2;
+    assert.equal(await runCheck(checkOptions(rig2)), 1);
+    assert.equal(
+      check2.out.some((l) => l.includes('-exec mv')),
+      false,
+    );
+    assert.match(check2.out.join('\n'), /移す行は示しません/);
   });
 });
