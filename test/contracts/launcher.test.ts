@@ -2,13 +2,18 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   CheckCommandInput,
+  CloneStatusResult,
   CreateCloneRequest,
+  DestroyCloneResult,
   LauncherErr,
   LauncherOk,
   LauncherOperationName,
   LauncherRequest,
   LauncherResultSchema,
   LaunchFrame,
+  ListRequest,
+  ListResult,
+  RebuildCloneRequest,
   RunChecksRequest,
   StartedFrame,
   VerifyAccessRequest,
@@ -21,8 +26,8 @@ const VALID_COMMIT = '0123456789abcdef0123456789abcdef01234567';
 const VALID_HASH = 'a'.repeat(64);
 const AUTHOR = { name: 'Worker', email: 'worker@example.invalid' };
 
-describe('起動係 9操作の入出力（A-18・自動02）', () => {
-  it('A-18 / 自動02: 操作名が9つ揃い、各操作の正しい要求と結果が通る', () => {
+describe('起動係 13操作の入出力（A-18・自動02）', () => {
+  it('A-18 / 自動02: 操作名が13つ揃い、各操作の正しい要求と結果が通る', () => {
     assert.deepEqual(LauncherOperationName.options, [
       'create-clone',
       'write-file',
@@ -33,6 +38,10 @@ describe('起動係 9操作の入出力（A-18・自動02）', () => {
       'kill-process-group',
       'verify-instructions',
       'verify-access',
+      'rebuild-clone',
+      'destroy-clone',
+      'list',
+      'cli-status',
     ]);
 
     const requests: Record<LauncherOperationName, unknown> = {
@@ -87,6 +96,16 @@ describe('起動係 9操作の入出力（A-18・自動02）', () => {
         mirror_path: 'work/mirrors/main.git',
         source_repo_path: 'repos/main',
       },
+      'rebuild-clone': {
+        clone_path: 'work/clones/NRK-0001234/1-g1-0a1b2c3d',
+        mirror_path: 'work/mirrors/main.git',
+        target_commit: VALID_COMMIT,
+        work_branch: 'noraneko/NRK-0001234',
+        author: AUTHOR,
+      },
+      'destroy-clone': { clone_path: 'work/clones/NRK-0001234/1-g1-0a1b2c3d', allow_uncommitted: false },
+      list: { kind: 'clones' },
+      'cli-status': { cli: 'claude', query: 'version' },
     };
 
     const results: Record<LauncherOperationName, unknown> = {
@@ -126,6 +145,10 @@ describe('起動係 9操作の入出力（A-18・自動02）', () => {
           { name: 'source_open_head', outcome: 'denied' },
         ],
       },
+      'rebuild-clone': { head: VALID_COMMIT, had_dirty_tracked: true, had_untracked: false, fetched: true },
+      'destroy-clone': { outcome: 'kept', reason: 'uncommitted', dirty_tracked: true, untracked: null },
+      list: { kind: 'clones', entries: [{ name: 'NRK-0001234/1-g1-0a1b2c3d', kind: 'clone' }], truncated: false },
+      'cli-status': { exit_code: 0, signal: null, timed_out: false, output_b64: '', output_truncated: false },
     };
 
     for (const op of LauncherOperationName.options) {
@@ -277,5 +300,53 @@ describe('起動係 9操作の入出力（A-18・自動02）', () => {
     };
     assert.equal(missingTrailer.ok, true);
     assert.equal(missingTrailer.ticket_trailer, null);
+  });
+});
+
+describe('Issue 51 起動係の新しい4操作の契約（C-05 の契約部分）', () => {
+  it('C-05: CloneStatusResult の untracked は省略でき、古い起動係の応答も通る', () => {
+    const old = { head: VALID_COMMIT, branch: null, dirty_tracked: false };
+    assert.equal(CloneStatusResult.parse(old).untracked, undefined);
+    assert.equal(CloneStatusResult.parse({ ...old, untracked: true }).untracked, true);
+    assert.throws(() => CloneStatusResult.parse({ ...old, untracked: null }));
+    assert.throws(() => CloneStatusResult.parse({ ...old, extra: 1 }));
+  });
+
+  it('C-01: DestroyCloneResult は outcome と reason の組（2.1.8）だけを通す', () => {
+    const ok = (outcome: string, reason: string | null) =>
+      DestroyCloneResult.safeParse({ outcome, reason, dirty_tracked: null, untracked: null }).success;
+    assert.equal(ok('removed', null), true);
+    assert.equal(ok('kept', 'uncommitted'), true);
+    assert.equal(ok('kept', 'status_unknown'), true);
+    assert.equal(ok('remove_failed', 'remove_failed'), true);
+    assert.equal(ok('removed', 'uncommitted'), false);
+    assert.equal(ok('kept', null), false);
+    assert.equal(ok('kept', 'remove_failed'), false);
+    assert.equal(ok('remove_failed', null), false);
+    assert.equal(ok('gone', null), false);
+  });
+
+  it('C-03: ListRequest は列挙の2種類だけ。結果は kind ごとの形で、上限を超える配列を拒む', () => {
+    assert.equal(ListRequest.safeParse({ kind: 'clones' }).success, true);
+    assert.equal(ListRequest.safeParse({ kind: 'process_groups' }).success, true);
+    assert.equal(ListRequest.safeParse({ kind: 'launches' }).success, false);
+    assert.equal(ListResult.safeParse({ kind: 'clones', groups: [], truncated: false }).success, false);
+    const groups = [{ pgid: 5, leader_started_at: null, process_count: 2 }];
+    assert.equal(ListResult.safeParse({ kind: 'process_groups', groups, truncated: false }).success, true);
+    const many = Array.from({ length: 2001 }, (_, i) => ({ name: `a/${i}`, kind: 'clone' }));
+    assert.equal(ListResult.safeParse({ kind: 'clones', entries: many, truncated: true }).success, false);
+  });
+
+  it('C-02: RebuildCloneRequest は repo_path などの余分な項目を拒む', () => {
+    const base = {
+      clone_path: 'work/clones/a/b',
+      mirror_path: 'work/mirrors/main.git',
+      target_commit: VALID_COMMIT,
+      work_branch: 'noraneko/NRK-0001234',
+      author: AUTHOR,
+    };
+    assert.equal(RebuildCloneRequest.safeParse(base).success, true);
+    assert.equal(RebuildCloneRequest.safeParse({ ...base, repo_path: 'x' }).success, false);
+    assert.equal(RebuildCloneRequest.safeParse({ ...base, target_commit: 'abc' }).success, false);
   });
 });

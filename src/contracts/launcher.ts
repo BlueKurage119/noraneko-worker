@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { Commit, GitAuthor, Sha256Hex } from './common.ts';
 import { CliKind } from './domain.ts';
 
-// 起動係の操作名（9操作。6.4）
+// 起動係の操作名（13操作。6.4。Issue 51 で rebuild-clone・destroy-clone・list・cli-status を足した）
 export const LauncherOperationName = z.enum([
   'create-clone',
   'write-file',
@@ -13,6 +13,10 @@ export const LauncherOperationName = z.enum([
   'kill-process-group',
   'verify-instructions',
   'verify-access',
+  'rebuild-clone',
+  'destroy-clone',
+  'list',
+  'cli-status',
 ]);
 export type LauncherOperationName = z.infer<typeof LauncherOperationName>;
 
@@ -216,6 +220,8 @@ export const CloneStatusResult = z
     head: Commit,
     branch: z.string().nullable(),
     dirty_tracked: z.boolean(),
+    // 未追跡のファイルの有無（Issue 51 の 2.1.6）。省略可：古い起動係（設置し直す前）の応答は持たない。省略は「確かめられない」として扱う
+    untracked: z.boolean().optional(),
   })
   .strict();
 export type CloneStatusResult = z.infer<typeof CloneStatusResult>;
@@ -369,6 +375,139 @@ export const VerifyAccessResult = z
   .strict();
 export type VerifyAccessResult = z.infer<typeof VerifyAccessResult>;
 
+// 10. rebuild-clone（Issue 51 の 2.1.2）
+export const RebuildCloneRequest = z
+  .object({
+    clone_path: z.string().min(1),
+    mirror_path: z.string().min(1),
+    target_commit: Commit,
+    work_branch: z.string().min(1),
+    author: GitAuthor,
+  })
+  .strict();
+export type RebuildCloneRequest = z.infer<typeof RebuildCloneRequest>;
+
+export const RebuildCloneResult = z
+  .object({
+    head: Commit,
+    had_dirty_tracked: z.boolean(),
+    had_untracked: z.boolean(),
+    fetched: z.boolean(),
+  })
+  .strict();
+export type RebuildCloneResult = z.infer<typeof RebuildCloneResult>;
+
+// 11. destroy-clone（Issue 51 の 2.1.3、2.1.8）
+export const DestroyCloneRequest = z
+  .object({
+    clone_path: z.string().min(1),
+    allow_uncommitted: z.boolean(),
+  })
+  .strict();
+export type DestroyCloneRequest = z.infer<typeof DestroyCloneRequest>;
+
+export const DestroyCloneOutcome = z.enum(['removed', 'kept', 'remove_failed']);
+export type DestroyCloneOutcome = z.infer<typeof DestroyCloneOutcome>;
+
+export const DestroyCloneReason = z.enum(['uncommitted', 'status_unknown', 'remove_failed']);
+export type DestroyCloneReason = z.infer<typeof DestroyCloneReason>;
+
+// 区分の対応（2.1.8）：removed は reason なし、kept は uncommitted 又は status_unknown、remove_failed は remove_failed
+export const DestroyCloneResult = z
+  .object({
+    outcome: DestroyCloneOutcome,
+    reason: DestroyCloneReason.nullable(),
+    // 確かめられない場合は null
+    dirty_tracked: z.boolean().nullable(),
+    untracked: z.boolean().nullable(),
+  })
+  .strict()
+  .refine(
+    (r) =>
+      (r.outcome === 'removed' && r.reason === null) ||
+      (r.outcome === 'kept' && (r.reason === 'uncommitted' || r.reason === 'status_unknown')) ||
+      (r.outcome === 'remove_failed' && r.reason === 'remove_failed'),
+    'outcome と reason の組が不正です',
+  );
+export type DestroyCloneResult = z.infer<typeof DestroyCloneResult>;
+
+// 12. list（Issue 51 の 2.1.4）
+export const LIST_MAX_ENTRIES = 2000;
+
+export const ListKind = z.enum(['clones', 'process_groups']);
+export type ListKind = z.infer<typeof ListKind>;
+
+export const ListRequest = z
+  .object({
+    kind: ListKind,
+  })
+  .strict();
+export type ListRequest = z.infer<typeof ListRequest>;
+
+// clone＝クローンの形、not_clone＝実ディレクトリだがクローンの形でない、other＝リンク・ファイルなど、
+// depth1＝clones/ の1段目に置かれたクローン（段1の名前だけを返す）
+export const CloneListEntryKind = z.enum(['clone', 'not_clone', 'other', 'depth1']);
+export type CloneListEntryKind = z.infer<typeof CloneListEntryKind>;
+
+export const CloneListEntry = z
+  .object({
+    name: z.string().min(1),
+    kind: CloneListEntryKind,
+  })
+  .strict();
+export type CloneListEntry = z.infer<typeof CloneListEntry>;
+
+export const ProcessGroupListEntry = z
+  .object({
+    pgid: z.number().int().positive(),
+    // リーダーが見えなければ null
+    leader_started_at: z.string().nullable(),
+    process_count: z.number().int().positive(),
+  })
+  .strict();
+export type ProcessGroupListEntry = z.infer<typeof ProcessGroupListEntry>;
+
+export const ListResult = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('clones'),
+      entries: z.array(CloneListEntry).max(LIST_MAX_ENTRIES),
+      truncated: z.boolean(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('process_groups'),
+      groups: z.array(ProcessGroupListEntry).max(LIST_MAX_ENTRIES),
+      truncated: z.boolean(),
+    })
+    .strict(),
+]);
+export type ListResult = z.infer<typeof ListResult>;
+
+// 13. cli-status（Issue 51 の 2.1.5）
+export const CliStatusQuery = z.enum(['version']);
+export type CliStatusQuery = z.infer<typeof CliStatusQuery>;
+
+export const CliStatusRequest = z
+  .object({
+    cli: CliKind,
+    query: CliStatusQuery,
+  })
+  .strict();
+export type CliStatusRequest = z.infer<typeof CliStatusRequest>;
+
+export const CliStatusResult = z
+  .object({
+    exit_code: z.number().int().nullable(),
+    signal: z.string().nullable(),
+    timed_out: z.boolean(),
+    output_b64: z.string(),
+    output_truncated: z.boolean(),
+  })
+  .strict();
+export type CliStatusResult = z.infer<typeof CliStatusResult>;
+
 // 操作名から要求のスキーマへの対応表（6.1）
 export const LauncherRequest = {
   'create-clone': CreateCloneRequest,
@@ -380,6 +519,10 @@ export const LauncherRequest = {
   'kill-process-group': KillProcessGroupRequest,
   'verify-instructions': VerifyInstructionsRequest,
   'verify-access': VerifyAccessRequest,
+  'rebuild-clone': RebuildCloneRequest,
+  'destroy-clone': DestroyCloneRequest,
+  list: ListRequest,
+  'cli-status': CliStatusRequest,
 } as const satisfies Record<LauncherOperationName, z.ZodTypeAny>;
 
 // 操作名から結果のスキーマへの対応表
@@ -393,4 +536,8 @@ export const LauncherResultSchema = {
   'kill-process-group': KillProcessGroupResult,
   'verify-instructions': VerifyInstructionsResult,
   'verify-access': VerifyAccessResult,
+  'rebuild-clone': RebuildCloneResult,
+  'destroy-clone': DestroyCloneResult,
+  list: ListResult,
+  'cli-status': CliStatusResult,
 } as const satisfies Record<LauncherOperationName, z.ZodTypeAny>;
