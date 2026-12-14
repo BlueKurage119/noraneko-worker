@@ -493,7 +493,8 @@ export class FakeLauncherPort implements LauncherPort {
         head: st.head,
         branch: st.branch,
         dirty_tracked: st.dirty,
-        ...(st.untracked !== undefined ? { untracked: st.untracked } : {}),
+        // 新しい起動係は常に untracked を返す。古い起動係の応答は cloneStatusOverride で試す
+        untracked: st.untracked ?? false,
       },
     };
   }
