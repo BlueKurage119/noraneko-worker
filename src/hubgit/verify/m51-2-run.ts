@@ -653,10 +653,20 @@ export async function runRun(env: Run51Env): Promise<number> {
       lastSampleMs = t0;
       const list = os.listProcesses();
       if (list === null) return;
-      const count = list.filter((p) => p.pgid === design.pgid).length;
+      // 起動した担当のグループと結び付ける：グループ番号に加えて、受注者の UID と、リーダーの開始時刻（台帳の記録）が合うものだけを数える。
+      // 合わない（別のグループが番号を再利用した、別の UID が混じった）ときは、観測できなかったものとして null にする（指摘09）
+      const members = list.filter((p) => p.pgid === design.pgid);
+      const leader = members.find((p) => p.pid === design.pgid);
+      const workerUid = ev.workerUid;
+      const tied =
+        members.length === 0 ||
+        (workerUid !== null &&
+          members.every((p) => p.uid === workerUid) &&
+          (leader === undefined || leader.lstart === design.pgStartedAt));
+      const count: number | null = tied ? members.length : null;
       c.gone ??= { launchId: design.launchId, pgid: design.pgid, observedFrom: nowIso(), samples: [], goneAt: null };
       c.gone.samples.push({ at: nowIso(), count });
-      if (c.gone.goneAt === null) {
+      if (c.gone.goneAt === null && count !== null) {
         if (count > 0) c.seenAlive = true;
         else if (c.seenAlive) c.gone.goneAt = nowIso();
       }
@@ -772,10 +782,12 @@ export async function runRun(env: Run51Env): Promise<number> {
     c.discardStartedAt = ledger.discardStartedAt(c.cloneIds) ?? c.discardStartedAt;
     const notices = ledger.holdNotices(workNo);
     c.holdNoticeCounts = {};
+    c.releaseRecords = {};
     for (const r of rows) {
       const loc = `clones/${path.posix.relative(t.clonesDir, r.path)}`;
       c.holdNoticeCounts[r.path] = notices.filter((n) => holdLocationOf(n) === loc).length;
       c.lstatFinal[r.path] = lstatOf(r.path);
+      c.releaseRecords[r.path] = ledger.releaseCount(r.id);
     }
     const l = await safe(() => launcher.list({ kind: 'clones' }));
     c.listFinalNames = l.ok && l.result.kind === 'clones' ? l.result.entries.map((e) => e.name) : null;

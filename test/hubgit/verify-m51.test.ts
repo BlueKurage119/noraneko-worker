@@ -655,6 +655,7 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       { id: 2, path: '/w/clones/NRK-0000011/b-g1-0002', status: 'create_failed', holdSeq: 0, holdReason: null },
     ];
     c.holdNoticeCounts = { '/w/clones/NRK-0000011/a-g1-0001': 1 };
+    c.releaseRecords = { '/w/clones/NRK-0000011/a-g1-0001': 1 };
     c.lstatFinal = { '/w/clones/NRK-0000011/a-g1-0001': 'enoent', '/w/clones/NRK-0000011/b-g1-0002': 'exists' };
     c.listFinalNames = ['NRK-0000011/b-g1-0002'];
     c.mirrorRefsLeft = [];
@@ -669,6 +670,31 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       f(x);
       return x;
     };
+    // 指摘09：権限で見えないのは不在ではない／解除の記録がない（又は観測がない）保留は合格に数えない
+    assert.equal(
+      judgeJ05(
+        mut((x) => {
+          x.lstatFinal['/w/clones/NRK-0000011/a-g1-0001'] = 'eacces';
+        }),
+      ).status,
+      '未実行',
+    );
+    assert.equal(
+      judgeJ05(
+        mut((x) => {
+          x.releaseRecords['/w/clones/NRK-0000011/a-g1-0001'] = 0;
+        }),
+      ).status,
+      '不合格',
+    );
+    assert.equal(
+      judgeJ05(
+        mut((x) => {
+          x.releaseRecords = {};
+        }),
+      ).status,
+      '未実行',
+    );
     // ①が観測できない（担当がすぐ終わった、観測に失敗した）：未実行
     assert.equal(
       judgeJ05(
@@ -904,6 +930,7 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       discardStartedAt: () => '2999-01-01T00:00:00.000Z',
       holdNotices: () => (opts.hold ? [notice] : []),
       rowCounts: () => ({ clones: 1, launches: 1 }),
+      releaseCount: () => (opts.hold && state.released ? 1 : 0),
       cancelledAt: () => '2026-12-14T00:00:00.000Z',
       hubRunByPid: (pid) => (pid === hubPid ? { id: 'run-1', process_started_at: hubLstart } : undefined),
     };
@@ -936,6 +963,8 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       rawCallFor: rawOk,
       spawnHub: () => {
         mkdirSync(paths.hubDir, { recursive: true });
+        // 台帳の実体（中身は代用の ledgerFor が返す）。3本目は、台帳のファイルが無いと再照合できない
+        writeFileSync(layout.FILES.ledger, '');
         writeFileSync(
           paths.hubPid,
           JSON.stringify({ pid: hubPid, process_started_at: hubLstart, hub_run_id: 'run-1' }),
@@ -1319,6 +1348,12 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       false,
     );
     assert.match(b.out.join('\n'), /普段のハブ（PID 777）が動いています/);
+
+    // 台帳のファイルが無いときは、J-05 の再照合ができないので、合格に数えない（指摘09）
+    rmSync(layout.FILES.ledger);
+    const c = makeIo(() => undefined);
+    await runCheck({ ...base, io: c.io, os: { listProcesses: () => [], listCommands: () => [] } });
+    assert.match(c.out.join('\n'), /J-05\t未実行\t台帳が無く/);
   });
 });
 

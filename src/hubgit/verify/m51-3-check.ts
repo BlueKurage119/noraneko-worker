@@ -120,11 +120,27 @@ export async function runCheck(env: Check51Env): Promise<number> {
     'J-04': judgeJ04(ev.direct),
     'J-05': judgeJ05(ev.cancel),
   };
-  // J-05 ④は、いまの台帳でも確かめる（観測の後に行が消えていないこと）
-  if (ev.cancel.workNo !== null && existsSync(layout.FILES.ledger)) {
-    const counts = ledger.rowCounts(ev.cancel.workNo);
-    if (judged['J-05']?.status === '合格' && (counts.clones <= 0 || counts.launches <= 0)) {
-      judged['J-05'] = { status: '不合格', summary: '台帳の clones・launches の行が、いまの台帳に残っていません' };
+  // J-05 ④は、いまの台帳でも確かめる（観測の後に、観測した起動・クローンの行が消えていないこと）。
+  // 台帳が無い・読めないときは、再照合できないので合格に数えない（指摘09）
+  if (ev.cancel.workNo !== null && judged['J-05']?.status === '合格') {
+    const workNo = ev.cancel.workNo;
+    if (!existsSync(layout.FILES.ledger)) {
+      judged['J-05'] = {
+        status: '未実行',
+        summary: '台帳が無く、観測した起動・クローンの行をいまの台帳で再照合できません',
+      };
+    } else {
+      const counts = ledger.rowCounts(workNo);
+      const liveIds = new Set(ledger.cloneRows(workNo).map((r) => r.id));
+      const lostClone = ev.cancel.cloneIds.find((id) => !liveIds.has(id));
+      const launch = ledger.designLaunch(workNo);
+      if (counts.clones <= 0 || counts.launches <= 0) {
+        judged['J-05'] = { status: '不合格', summary: '台帳の clones・launches の行が、いまの台帳に残っていません' };
+      } else if (lostClone !== undefined) {
+        judged['J-05'] = { status: '不合格', summary: `観測したクローン ${lostClone} の行が、いまの台帳にありません` };
+      } else if (ev.cancel.design !== null && launch?.id !== ev.cancel.design.launchId) {
+        judged['J-05'] = { status: '不合格', summary: '観測した設計担当の起動の行が、いまの台帳に見つかりません' };
+      }
     }
   }
   const items: Record<string, ItemRecord> = {};

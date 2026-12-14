@@ -219,6 +219,8 @@ export interface CancelEvidence {
   clonesFinal: CloneRowObs[];
   // 取消し後、保留になった行の通知の件数（行の場所を含む通知）
   holdNoticeCounts: Record<string, number>;
+  // 行の場所ごとの、保留の解除の記録（release_clone_hold）の件数（指摘09）
+  releaseRecords: Record<string, number>;
   lstatFinal: Record<string, Lstat51>;
   listFinalNames: string[] | null;
   mirrorRefsLeft: string[] | null;
@@ -240,6 +242,7 @@ export function emptyCancel(): CancelEvidence {
     releaseShown: false,
     clonesFinal: [],
     holdNoticeCounts: {},
+    releaseRecords: {},
     lstatFinal: {},
     listFinalNames: null,
     mirrorRefsLeft: null,
@@ -748,12 +751,18 @@ export function judgeJ05(c: CancelEvidence): Judgement51 {
     const l = c.lstatFinal[r.path];
     if (l === undefined) return NOT_RUN(`クローン ${r.id} の場所の観測がありません`);
     if (l === 'exists') return FAIL(`クローン ${r.id} が discarded なのに、監督のユーザーから場所が見えます`);
+    // 不在と言えるのは ENOENT だけ。権限などで見えないのは、一覧に名前が無くても不在とは数えない（指摘09）
+    if (l !== 'enoent') return NOT_RUN(`クローン ${r.id} の場所の有無を確かめられません（${l}。不在とは数えません）`);
     if (c.listFinalNames === null) return NOT_RUN('破棄の後の一覧の観測がありません');
     if (c.listFinalNames.some((n) => r.path.endsWith(`/${n}`))) return FAIL(`クローン ${r.id} が一覧に残っています`);
     if (r.holdSeq > 0) {
       const n = c.holdNoticeCounts[r.path] ?? 0;
       if (n !== r.holdSeq)
         return FAIL(`クローン ${r.id} の保留の通知の数（${n}）が保留の回数（${r.holdSeq}）と合いません`);
+      // 保留を解く記録（release_clone_hold）が台帳にあること（discarded と通知の件数からの推定だけにしない）
+      const rel = c.releaseRecords[r.path];
+      if (rel === undefined) return NOT_RUN(`クローン ${r.id} の保留の解除の記録の観測がありません`);
+      if (rel < 1) return FAIL(`クローン ${r.id} は保留だったのに、解除の記録（release_clone_hold）が台帳にありません`);
       parts.push(`クローン ${r.id} は保留（${r.holdSeq}回）の後に監督が解いて discarded`);
     }
   }
@@ -787,6 +796,8 @@ export interface LedgerView51 {
   discardStartedAt(cloneIds: readonly number[]): string | undefined;
   holdNotices(workNo: string): string[];
   rowCounts(workNo: string): { clones: number; launches: number };
+  // クローンの行に対する保留の解除の記録（release_clone_hold）の件数
+  releaseCount(cloneId: number): number;
   cancelledAt(workNo: string): string | undefined;
   hubRunByPid(pid: number): { id: string; process_started_at: string } | undefined;
 }
@@ -875,6 +886,16 @@ export function ledgerView51(ledgerPath: string): LedgerView51 {
             w,
           ).map((r) => r.summary),
         [],
+      ),
+    releaseCount: (id) =>
+      q(
+        (db) =>
+          queryOne<{ n: number }>(
+            db,
+            "SELECT COUNT(*) AS n FROM operation_log WHERE operation = 'release_clone_hold' AND result = 'accepted' AND target = ?",
+            `clone:${id}`,
+          )?.n ?? 0,
+        -1,
       ),
     rowCounts: (w) =>
       q(
