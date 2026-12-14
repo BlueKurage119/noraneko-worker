@@ -1745,6 +1745,116 @@ describe('Issue 51 C-12・C-18：破棄保留と保留の解除、operation_in_p
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('C-15: 計画停止の待機中は片付けの走査が始まらず、始めていた破棄の結果は記録され、次の運転で残りが1回ずつ処理される', async () => {
+    const { env: env1, dir } = await makeRestartable();
+    let env2: Env | null = null;
+    let release: () => void = () => undefined;
+    try {
+      const { workNo, buildPath } = await cancelledWithBuildClone(env1);
+      const designRow = cloneRows(env1).find((c) => c.slot_id === slotIdOf(env1, workNo, 'design'));
+      assert.ok(designRow !== undefined);
+      const buildRow = cloneRows(env1).find((c) => c.path === buildPath);
+      assert.ok(buildRow !== undefined);
+      // id の小さい行（設計の枠）が先に呼ばれ、その応答を止める
+      assert.ok(designRow.id < buildRow.id);
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      env1.launcher.destroyCloneOverride = async (req) => {
+        if (req.clone_path === designRow.path) await gate;
+        return null;
+      };
+      accepted(await cancel(env1, workNo));
+      await waitUntil(() => {
+        env1.hub.jobs.notifyPeriodicScan();
+        return destroyCalls(env1).some((c) => c.clone_path === designRow.path);
+      });
+      // 呼出しの途中で計画停止に入る
+      const drain = env1.hub.requestDrain();
+      assert.ok(drain.snapshot !== null);
+      assert.equal(env1.hub.runState(), 'draining');
+      release();
+      // 始めていた呼出しの結果は、待機中でも記録される
+      await waitUntil(() => cloneRows(env1).find((c) => c.id === designRow.id)?.status === 'discarded');
+      // 待機中は、残りの行へも新しい走査でも呼ばない
+      for (let i = 0; i < 3; i++) {
+        env1.hub.jobs.notifyPeriodicScan();
+        env1.hub.jobs.notifyDiscardScanner();
+        await sleep(30);
+      }
+      await env1.hub.jobs.drainJobs();
+      assert.deepEqual(
+        destroyCalls(env1).map((c) => c.clone_path),
+        [designRow.path],
+        '待機中に始まった呼出しは、止めておいた1件だけ',
+      );
+      assert.equal(cloneRows(env1).find((c) => c.id === buildRow.id)?.status, 'active');
+      assert.equal(opLogs(env1, 'clone_discard_started').length, 1);
+      assert.equal(opLogs(env1, 'clone_discard').filter((l) => l.result === 'accepted').length, 1);
+
+      // 次の運転：残りの1行だけが、1回だけ処理される（済んだ行は呼ばない）
+      env2 = await restart(env1, 1, { launcherCarry: new FakeLauncherPort(env1.git) });
+      env2.launcher.clones.set(buildPath, { head: COMMIT_BUILD_1, branch: 'x', dirty: false });
+      await env2.hub.jobs.drainJobs();
+      env2.hub.jobs.notifyPeriodicScan();
+      await env2.hub.jobs.drainJobs();
+      assert.deepEqual(
+        destroyCalls(env2).map((c) => c.clone_path),
+        [buildPath],
+      );
+      assert.equal(cloneRows(env2).find((c) => c.id === buildRow.id)?.status, 'discarded');
+      assert.equal(cloneRows(env2).find((c) => c.id === designRow.id)?.status, 'discarded');
+    } finally {
+      release();
+      if (env2 !== null) await closeEnv(env2, false);
+      await closeEnv(env1, false);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('C-15: 準備の鍵を取れないチケットの行は飛ばされ、同じ周期でほかのチケットの行が処理され、鍵が放された次の周期で拾われる', async () => {
+    const env = await makeEnv();
+    let releaseKey: (() => void) | null = null;
+    try {
+      const b = await toBuilding(env);
+      // b の準備の鍵を、準備の外から持たせておく
+      releaseKey = await env.hub.jobs.acquirePrepLock(b.workNo);
+      const c = await toBuilding(env);
+      assert.notEqual(c.workNo, b.workNo);
+      accepted(await cancel(env, b.workNo));
+      accepted(await cancel(env, c.workNo));
+      const pathsOf = (workNo: WorkNo): string[] =>
+        cloneRows(env)
+          .filter(
+            (r) => r.slot_id === slotIdOf(env, workNo, 'design') || r.slot_id === slotIdOf(env, workNo, 'build'),
+          )
+          .map((r) => r.path);
+      const bPaths = pathsOf(b.workNo);
+      const cPaths = pathsOf(c.workNo);
+      // b の準備の鍵を持たれている間、b の参照の消去も待つので、drainJobs は使わず、走査を促して待つ
+      await waitUntil(() => {
+        env.hub.jobs.notifyPeriodicScan();
+        return cPaths.every((p) => destroyCalls(env).some((x) => x.clone_path === p));
+      });
+      const called = destroyCalls(env).map((x) => x.clone_path);
+      for (const p of bPaths) assert.equal(called.includes(p), false, '鍵を取れない行は呼ばない');
+      for (const p of cPaths) assert.equal(called.includes(p), true, 'ほかのチケットの行は同じ周期で処理される');
+      // 鍵が放された次の周期で拾われる
+      releaseKey();
+      releaseKey = null;
+      await waitUntil(() => {
+        env.hub.jobs.notifyPeriodicScan();
+        return bPaths.every((p) => destroyCalls(env).some((x) => x.clone_path === p));
+      });
+      await env.hub.jobs.drainJobs();
+      const called2 = destroyCalls(env).map((x) => x.clone_path);
+      for (const p of bPaths) assert.equal(called2.filter((x) => x === p).length, 1);
+    } finally {
+      releaseKey?.();
+      await closeEnv(env);
+    }
+  });
 });
 
 describe('Issue 51 C-13：起動の前の失敗の扱い（#36）', () => {
@@ -1986,6 +2096,64 @@ describe('Issue 51 C-17：写しの参照と取消しの順序（準備の鍵）
       assert.equal(calls.length, rows.filter((c) => c.status === 'discarded').length);
       assert.equal(new Set(calls.map((c) => c.clone_path)).size, calls.length, '同じ行へ重ねて呼ばない');
       assert.equal(launchesOfPhase(env, workNo, 'build').length, 1, '準備は起動記録を作らずに閉じた');
+    } finally {
+      await closeEnv(env);
+    }
+  });
+
+  it('C-17: 納品後処理の検査の前の送付が先に鍵を取ると、取消しの参照の消去は送付の後に走り、参照が残らない', async () => {
+    const env = await makeEnv();
+    try {
+      const { workNo } = await toBuilding(env);
+      let open: () => void = () => undefined;
+      const gate = new Promise<void>((r) => {
+        open = r;
+      });
+      const origSend = env.git.sendToMirror.bind(env.git);
+      let checksSendStarted = false;
+      env.git.sendToMirror = async (req) => {
+        if (req.ref === `refs/noraneko/checks/${workNo}`) {
+          checksSendStarted = true;
+          await gate;
+        }
+        return await origSend(req);
+      };
+      await submitBuild(env, workNo);
+      await waitUntil(() => checksSendStarted);
+      accepted(await cancel(env, workNo));
+      await sleep(50);
+      assert.equal(env.git.calls.filter((c) => c.op === 'deleteMirrorRefs').length, 0, '送付の間は消去が待つ');
+      open();
+      await env.hub.jobs.drainJobs();
+      const ops = env.git.calls.map((c) => c.op);
+      const lastSend = ops.lastIndexOf('sendToMirror');
+      const firstDelete = ops.indexOf('deleteMirrorRefs');
+      assert.ok(lastSend >= 0 && firstDelete > lastSend, `送付の後に消去が走る: ${ops.join(',')}`);
+      assert.equal([...env.git.mirrorRefs.keys()].filter((r) => r.includes(workNo)).length, 0);
+    } finally {
+      await closeEnv(env);
+    }
+  });
+
+  it('C-17: 納品後処理が送付の前に待っている間に取消しを確定させ、参照の消去を先に済ませると、検査の前の送付は呼ばれず、写しに参照が残らない', async () => {
+    const env = await makeEnv();
+    try {
+      const { workNo } = await toBuilding(env);
+      let open: () => void = () => undefined;
+      env.git.advanceWorkBranchGate = new Promise<void>((r) => {
+        open = r;
+      });
+      await submitBuild(env, workNo);
+      await waitUntil(() => env.git.calls.some((c) => c.op === 'advanceWorkBranch'));
+      accepted(await cancel(env, workNo));
+      await waitUntil(() => env.git.calls.some((c) => c.op === 'deleteMirrorRefs' && c.detail?.work_no === workNo));
+      open();
+      await env.hub.jobs.drainJobs();
+      const checksSends = env.git.calls.filter(
+        (c) => c.op === 'sendToMirror' && c.detail?.ref === `refs/noraneko/checks/${workNo}`,
+      );
+      assert.equal(checksSends.length, 0, '取消しの後は、検査の前の送付をしない');
+      assert.equal([...env.git.mirrorRefs.keys()].filter((r) => r.includes(workNo)).length, 0);
     } finally {
       await closeEnv(env);
     }
