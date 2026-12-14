@@ -574,6 +574,32 @@ describe('Issue 51 起動係の作り直し・破棄・一覧・CLI の状態・
       }
     });
 
+    it('指摘17: 作業中の印だけを除き、段の名前の規則に合わない名前や、.git だけの1段目も出す', async () => {
+      const root = mkdtempSync(path.join(tmpRoot, 'odd-'));
+      const wr = realpathSync(root);
+      mkdirSync(path.join(wr, 'mirrors'), { recursive: true });
+      const clones = path.join(wr, 'clones');
+      mkdirSync(path.join(clones, 'T9', '.hidden'), { recursive: true });
+      mkdirSync(path.join(clones, 'T9', 'has space'));
+      writeFileSync(path.join(clones, 'T9', '.op-x'), '', 'utf8');
+      writeFileSync(path.join(clones, 'T9', '.op-x.reclaim'), '', 'utf8');
+      mkdirSync(path.join(clones, '.weird'));
+      mkdirSync(path.join(clones, 'fakegit', '.git'), { recursive: true });
+      const cfg = validateLauncherConfigObject(baseConfig(wr, path.join(wr, 'mirrors', 'm.git'), repoPath));
+      const res = await opList(createLauncherDeps({ config: cfg }), { kind: 'clones' });
+      assert.equal(res.kind, 'clones');
+      if (res.kind !== 'clones') return;
+      const byName = new Map(res.entries.map((e) => [e.name, e.kind]));
+      assert.equal(byName.get('T9/.hidden'), 'other');
+      assert.equal(byName.get('T9/has space'), 'other');
+      assert.equal(byName.get('.weird'), 'other');
+      assert.equal(byName.get('fakegit'), 'other');
+      assert.equal(
+        res.entries.some((e) => e.name.includes('.op-')),
+        false,
+      );
+    });
+
     it('C-03: 2001件で truncated になり、件数は2000件で止まる', async () => {
       const root = mkdtempSync(path.join(tmpRoot, 'many-'));
       const wr = path.join(root, 'work');

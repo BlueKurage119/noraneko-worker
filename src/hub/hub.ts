@@ -67,7 +67,8 @@ function getOwnProcessStartedAt(pid: number): string {
 
 // ハブの起動のときの作業クローンの一覧の問合せの待ち時間の上限（Issue 51 の 2.1.4）
 export const STARTUP_LIST_TIMEOUT_MS = 10_000;
-const STARTUP_LIST_NAME_LIMIT = 50;
+// 契約の一覧の上限（2000件）まで名前を出す（指摘17）
+const STARTUP_LIST_NAME_LIMIT = 2000;
 
 // ハブの起動のとき（写しの照合の後、待受けの前）に、起動係の一覧（clones）を1回だけ問い合わせ、
 // 台帳にない名前と、台帳で破棄済みの行と同じ名前を、数と名前で出す。消さない・通知しない。

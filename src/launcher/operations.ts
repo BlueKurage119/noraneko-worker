@@ -2107,9 +2107,9 @@ function listClones(deps: LauncherDeps): ListResult {
   if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
     throw new LauncherOpError('path_not_allowed', 'クローン領域が不正です');
   }
-  const tier1Names = readdirSync(deps.config.clonesRoot)
-    .filter((n) => CLONE_SEGMENT_PATTERN.test(n))
-    .sort();
+  // 除外するのは作業中の印だけ。段の名前の規則に合わない名前も、手で確かめる対象として出す（指摘17）
+  const notMarker = (n: string): boolean => !n.startsWith(OP_MARKER_PREFIX);
+  const tier1Names = readdirSync(deps.config.clonesRoot).filter(notMarker).sort();
   for (const n1 of tier1Names) {
     const dir1 = path.join(deps.config.clonesRoot, n1);
     let st1: ReturnType<typeof lstatSync>;
@@ -2118,7 +2118,7 @@ function listClones(deps: LauncherDeps): ListResult {
     } catch {
       continue;
     }
-    if (st1.isSymbolicLink() || !st1.isDirectory()) {
+    if (st1.isSymbolicLink() || !st1.isDirectory() || !CLONE_SEGMENT_PATTERN.test(n1)) {
       if (!push({ name: n1, kind: 'other' })) {
         break;
       }
@@ -2132,16 +2132,15 @@ function listClones(deps: LauncherDeps): ListResult {
       hasDotGit = false;
     }
     if (hasDotGit) {
-      if (!push({ name: n1, kind: 'depth1' })) {
+      // 1段目がクローンの形か、構造の検査で判定する（.git があるだけでは depth1 にしない）
+      if (!push({ name: n1, kind: isCloneShaped(dir1) ? 'depth1' : 'other' })) {
         break;
       }
       continue;
     }
     let names2: string[];
     try {
-      names2 = readdirSync(dir1)
-        .filter((n) => CLONE_SEGMENT_PATTERN.test(n))
-        .sort();
+      names2 = readdirSync(dir1).filter(notMarker).sort();
     } catch {
       continue;
     }
@@ -2151,7 +2150,7 @@ function listClones(deps: LauncherDeps): ListResult {
       let kind: CloneListEntry['kind'];
       try {
         const st2 = lstatSync(dir2);
-        if (st2.isSymbolicLink() || !st2.isDirectory()) {
+        if (st2.isSymbolicLink() || !st2.isDirectory() || !CLONE_SEGMENT_PATTERN.test(n2)) {
           kind = 'other';
         } else {
           kind = isCloneShaped(dir2) ? 'clone' : 'not_clone';
