@@ -34,6 +34,10 @@ export const LauncherErrorCode = z.enum([
 ]);
 export type LauncherErrorCode = z.infer<typeof LauncherErrorCode>;
 
+// create-clone が途中で失敗し、作りかけの物を消したと確かめられなかったときに、起動係が返す internal の文。
+// ハブは、この文の拒否を create_unknown の保留として扱う（実体が残りうるため）
+export const CREATE_CLEANUP_UNCONFIRMED_MESSAGE = '作成の途中で失敗し、作りかけのクローンを消せたか確かめられません';
+
 export const LauncherError = z
   .object({
     code: LauncherErrorCode,

@@ -17,6 +17,7 @@ import {
   type LauncherPort,
   type LauncherResult,
   type LaunchStopOutcome,
+  markLauncherCommunicationFailure,
 } from '../contracts/ports.ts';
 
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -36,7 +37,7 @@ function isExpectedExitCode(errorCode: LauncherError['code'], exitCode: number |
 function internalError<R>(message: string): LauncherResult<R> {
   return {
     ok: false,
-    error: { code: 'internal', message },
+    error: markLauncherCommunicationFailure({ code: 'internal', message }),
   };
 }
 

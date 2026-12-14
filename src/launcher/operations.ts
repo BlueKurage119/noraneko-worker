@@ -26,6 +26,7 @@ import {
   type CloneListEntry,
   type CloneStatusRequest,
   type CloneStatusResult,
+  CREATE_CLEANUP_UNCONFIRMED_MESSAGE,
   type CreateCloneRequest,
   type CreateCloneResult,
   type DestroyCloneRequest,
@@ -424,11 +425,26 @@ export async function opCreateClone(deps: LauncherDeps, req: CreateCloneRequest)
 
     return { head };
   } catch (err) {
-    if (cloneCreated) {
+    // 印を取った後は、クローン先が無いことを確かめてある。何か残っていれば、この操作が作りかけたもの
+    let leftover = cloneCreated;
+    if (!leftover) {
+      try {
+        leftover = pathExistsNoFollow(cloneTarget);
+      } catch {
+        leftover = true;
+      }
+    }
+    if (leftover) {
+      let confirmed = false;
       try {
         rmSync(cloneTarget, { recursive: true, force: true });
+        confirmed = !pathExistsNoFollow(cloneTarget);
       } catch {
-        // 片付け失敗は元のエラーを優先する
+        confirmed = false;
+      }
+      if (!confirmed) {
+        // 消せたと確かめられないときは、元の拒否を返さない（ハブは実体が残りうるものとして保留にする。指摘12）
+        throw new LauncherOpError('internal', CREATE_CLEANUP_UNCONFIRMED_MESSAGE);
       }
     }
     throw err;

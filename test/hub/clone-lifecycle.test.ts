@@ -8,7 +8,8 @@ import { describe, it } from 'node:test';
 import type { HubConfig, WorkNo } from '../../src/contracts/common.ts';
 import type { Envelope } from '../../src/contracts/envelope.ts';
 import type { CloneStatusResult } from '../../src/contracts/launcher.ts';
-import { LAUNCHER_TIMEOUT_MESSAGE } from '../../src/contracts/ports.ts';
+import { CREATE_CLEANUP_UNCONFIRMED_MESSAGE } from '../../src/contracts/launcher.ts';
+import { LAUNCHER_TIMEOUT_MESSAGE, markLauncherCommunicationFailure } from '../../src/contracts/ports.ts';
 import type { CancelStampInput, ResumeStampInput } from '../../src/contracts/ui-api.ts';
 import {
   CliSyntaxError,
@@ -731,6 +732,29 @@ describe('Issue 51 C-07：世代（作業クローンの名前、creating の記
       paused: true,
     },
     {
+      name: '起動係自身の internal（文が「起動係の」で始まる）の拒否',
+      setup: (env) => {
+        env.launcher.createClone = async () => ({
+          ok: false,
+          error: { code: 'internal', message: '起動係の内部処理で予期しないエラーが発生しました' },
+        });
+      },
+      status: 'create_failed',
+      paused: true,
+    },
+    {
+      name: '作りかけを消せたか確かめられない拒否',
+      setup: (env) => {
+        env.launcher.createClone = async () => ({
+          ok: false,
+          error: { code: 'internal', message: CREATE_CLEANUP_UNCONFIRMED_MESSAGE },
+        });
+      },
+      status: 'discard_hold',
+      paused: true,
+      hold: 'create_unknown',
+    },
+    {
       name: '例外',
       setup: (env) => {
         env.launcher.createClone = async () => {
@@ -746,7 +770,7 @@ describe('Issue 51 C-07：世代（作業クローンの名前、creating の記
       setup: (env) => {
         env.launcher.createClone = async () => ({
           ok: false,
-          error: { code: 'internal', message: '起動係の応答が空です' },
+          error: markLauncherCommunicationFailure({ code: 'internal', message: '起動係の応答が空です' }),
         });
       },
       status: 'discard_hold',
@@ -792,7 +816,10 @@ describe('Issue 51 C-07：世代（作業クローンの名前、creating の記
       });
       env1.launcher.createClone = async () => {
         await gate;
-        return { ok: false, error: { code: 'internal', message: '起動係の応答が空です' } };
+        return {
+          ok: false,
+          error: markLauncherCommunicationFailure({ code: 'internal', message: '起動係の応答が空です' }),
+        };
       };
       const workNo = await openTicket(env1);
       await callMcpTool(env1.orch.client, 'propose_roster', {
@@ -1032,7 +1059,7 @@ describe('Issue 51 C-09：検収の作業クローンの作り直し', () => {
       setup: (env) => {
         env.launcher.rebuildCloneOverride = async () => ({
           ok: false,
-          error: { code: 'internal', message: '起動係の応答が時間切れです' },
+          error: markLauncherCommunicationFailure({ code: 'internal', message: '起動係の応答が時間切れです' }),
         });
       },
       condition: 'rebuild_clone_internal',
@@ -1360,7 +1387,13 @@ describe('Issue 51 C-12・C-18：破棄保留と保留の解除、operation_in_p
       setup: (env, p) => {
         env.launcher.destroyCloneOverride = async (req) =>
           req.clone_path === p
-            ? { ok: false, error: { code: 'internal', message: '起動係の成功応答が仕様と一致しません' } }
+            ? {
+                ok: false,
+                error: markLauncherCommunicationFailure({
+                  code: 'internal',
+                  message: '起動係の成功応答が仕様と一致しません',
+                }),
+              }
             : null;
       },
       reason: 'status_unknown',

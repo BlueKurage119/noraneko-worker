@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Commit, HubConfig, HubConfigProject, IsoTime, WorkNo } from '../contracts/common.ts';
 import { type CliKind, type PauseReason, type Phase, phaseLabel, stateLabel } from '../contracts/domain.ts';
 import type { ExternalItem } from '../contracts/envelope.ts';
-import type { LaunchFrame } from '../contracts/launcher.ts';
+import { CREATE_CLEANUP_UNCONFIRMED_MESSAGE, type LaunchFrame } from '../contracts/launcher.ts';
 import {
   AssigneeRow,
   CloneRow,
@@ -3081,7 +3081,10 @@ export class JobCoordinator {
     type Outcome = 'head_mismatch' | 'refused' | 'unknown';
     const outcome: Outcome = createRes?.ok
       ? 'head_mismatch'
-      : createRes !== null && !isLauncherCommunicationFailure(createRes.error)
+      : createRes !== null &&
+          !isLauncherCommunicationFailure(createRes.error) &&
+          // 作りかけを消せたか確かめられなかった拒否は、実体が残りうるので結果不明として扱う
+          createRes.error.message !== CREATE_CLEANUP_UNCONFIRMED_MESSAGE
         ? 'refused'
         : 'unknown';
     const condition =

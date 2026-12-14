@@ -19,6 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import {
+  CREATE_CLEANUP_UNCONFIRMED_MESSAGE,
   type DestroyCloneResult,
   LauncherResultSchema,
   LIST_MAX_ENTRIES,
@@ -867,7 +868,10 @@ describe('Issue 51 起動係の作り直し・破棄・一覧・CLI の状態・
     it('指摘02: write_file.clone のパターン文字（[ * ?）はリテラルとして除外され、別名のファイルは未追跡として数える', async () => {
       const cfg = validateLauncherConfigObject(
         baseConfig(workRoot, mirrorPath, repoPath, {
-          write_file: { clone: [HUB_FILE, 'report[1].json', 'a*b.txt'], launch_dir: ['claude-mcp.json', 'copilot-mcp.json'] },
+          write_file: {
+            clone: [HUB_FILE, 'report[1].json', 'a*b.txt'],
+            launch_dir: ['claude-mcp.json', 'copilot-mcp.json'],
+          },
         }),
       );
       const d2 = createLauncherDeps({ config: cfg });
@@ -908,6 +912,61 @@ describe('Issue 51 起動係の作り直し・破棄・一覧・CLI の状態・
       } finally {
         chmodSync(locked, 0o700);
       }
+    });
+  });
+
+  describe('指摘12: create-clone の途中失敗の片付け', () => {
+    it('途中で失敗し、作りかけを消せたと確かめられないときは、元の拒否ではなく片付け未確認の internal を返す。消せたときは元の拒否のまま', async () => {
+      const { defaultGitRunner } = await import('../../src/launcher/git.ts');
+      const [t1, t2] = nextName();
+      const tier1 = path.join(clonesDir(), t1);
+      const dir = path.join(tier1, t2);
+      const failing = createLauncherDeps({
+        config: deps.config,
+        gitRunner: async (args, opts) => {
+          if (args.includes('checkout')) {
+            // 作りかけが残り、消せない状態にする（段1に書けなくする）
+            chmodSync(tier1, 0o500);
+            return { code: 1, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+          }
+          return defaultGitRunner(args, opts);
+        },
+      });
+      const req = {
+        mirror_path: mirrorPath,
+        base_commit: baseCommit as never,
+        work_branch: BRANCH,
+        clone_path: dir,
+        author: AUTHOR,
+      };
+      try {
+        await assert.rejects(
+          () => opCreateClone(failing, req),
+          (err: unknown) =>
+            err instanceof LauncherOpError &&
+            err.code === 'internal' &&
+            err.message === CREATE_CLEANUP_UNCONFIRMED_MESSAGE,
+        );
+        assert.equal(existsSync(dir), true);
+      } finally {
+        chmodSync(tier1, 0o700);
+      }
+      // 消せたときは、元の拒否（git_failed）が返り、何も残らない
+      rmSync(dir, { recursive: true, force: true });
+      // 段1に書けなかったので、自分の印も消せずに残っている。試験として片付ける
+      rmSync(path.join(tier1, `.op-${t2}`), { force: true });
+      const ok = createLauncherDeps({
+        config: deps.config,
+        gitRunner: async (args, opts) =>
+          args.includes('checkout')
+            ? { code: 1, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }
+            : defaultGitRunner(args, opts),
+      });
+      await assert.rejects(
+        () => opCreateClone(ok, req),
+        (err: unknown) => err instanceof LauncherOpError && err.code === 'git_failed',
+      );
+      assert.equal(existsSync(dir), false);
     });
   });
 
