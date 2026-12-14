@@ -21,6 +21,7 @@ import {
   reportClonesAtStartup,
   reportLegacyHoldsAtStartup,
   runDiscardCloneCommand,
+  runMainCli,
   runStatusCommand,
   startMain,
 } from '../../src/hub/index.ts';
@@ -1153,6 +1154,28 @@ describe('Issue 51 C-09：検収の作業クローンの作り直し', () => {
     }
   });
 
+  it('C-09: 作り直しが失敗し、代わりの作成も拒否されると、前の行は superseded、新しい行は create_failed で、チケットが一時停止（cli_failure）し、通知が1件出て、検収の起動は作られない', async () => {
+    const env = await makeEnv();
+    try {
+      const { workNo, acceptRowId } = await toSecondAccept(env);
+      env.launcher.rebuildCloneOverride = async () => ({ ok: false, error: { code: 'git_failed', message: '失敗' } });
+      env.launcher.refuseCreateClone = true;
+      const accepts = launchesOfPhase(env, workNo, 'accept').length;
+      await submitBuild2(env, workNo);
+      const rows = cloneRows(env).filter((c) => c.slot_id === slotIdOf(env, workNo, 'accept'));
+      assert.equal(rows.find((c) => c.id === acceptRowId)?.status, 'superseded');
+      assert.equal(rows.filter((c) => c.status === 'create_failed').length, 1);
+      const t = ticketOf(env, workNo);
+      assert.equal(t.state, 'paused');
+      assert.equal(t.pause_reasons_json, '["cli_failure"]');
+      assert.equal(noticeCount(env, workNo, '作業クローンの作成に失敗したため'), 1);
+      assert.equal(launchesOfPhase(env, workNo, 'accept').length, accepts, '検収の起動は作られない');
+      assert.equal(opLogs(env, 'clone_rebuild').filter((l) => l.result === 'rejected').length, 1);
+    } finally {
+      await closeEnv(env);
+    }
+  });
+
   it('C-15（作り直し）: 検収の作り直しの応答の前に計画停止の待機に入り、作り直しが失敗で戻っても、結果を記録した後に新しいクローンを作らず、予約を持ち越す', async () => {
     const env = await makeEnv();
     let release: () => void = () => undefined;
@@ -1701,6 +1724,18 @@ describe('Issue 51 C-12・C-18：破棄保留と保留の解除、operation_in_p
       rmSync(v3, { recursive: true, force: true });
     } finally {
       await closeEnv(env);
+    }
+  });
+
+  it('C-12: discard-clone を --hub-dir なし・--hold なし・--confirmed なしで流すと、実際のコマンドの入口が構文の誤りとして終了コード 2 を返す（台帳に触らない）', async () => {
+    const origError = console.error;
+    console.error = () => undefined;
+    try {
+      assert.equal(await runMainCli(['discard-clone', '--hold', '1:1', '--confirmed']), 2);
+      assert.equal(await runMainCli(['discard-clone', '--hub-dir', '/nonexistent-hub', '--confirmed']), 2);
+      assert.equal(await runMainCli(['discard-clone', '--hub-dir', '/nonexistent-hub', '--hold', '1:1']), 2);
+    } finally {
+      console.error = origError;
     }
   });
 
@@ -2297,8 +2332,10 @@ describe('Issue 51 C-17：写しの参照と取消しの順序（準備の鍵）
       });
       const origCreate = env.launcher.createClone.bind(env.launcher);
       let held = false;
+      let heldPath = '';
       env.launcher.createClone = async (req) => {
         held = true;
+        heldPath = req.clone_path;
         await gate;
         return await origCreate(req);
       };
@@ -2315,6 +2352,10 @@ describe('Issue 51 C-17：写しの参照と取消しの順序（準備の鍵）
       const calls = destroyCalls(env);
       assert.equal(calls.length, rows.filter((c) => c.status === 'discarded').length);
       assert.equal(new Set(calls.map((c) => c.clone_path)).size, calls.length, '同じ行へ重ねて呼ばない');
+      // 両方0件でも通らないように、準備していた行を指名して、1回だけ呼ばれ、破棄済みになったことを確かめる
+      assert.notEqual(heldPath, '');
+      assert.equal(calls.filter((c) => c.clone_path === heldPath).length, 1);
+      assert.equal(rows.find((c) => c.path === heldPath)?.status, 'discarded');
       assert.equal(launchesOfPhase(env, workNo, 'build').length, 1, '準備は起動記録を作らずに閉じた');
     } finally {
       await closeEnv(env);
