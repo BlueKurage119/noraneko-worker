@@ -338,6 +338,22 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       reason: /hub\.pid を読めず/,
     },
     {
+      name: '普段のハブの設定が壊れていて、別のポートで動くハブを否定できない',
+      extra: (area) => {
+        writeFileSync(path.join(area.normalHubDir, 'hub-config.json'), '{ broken');
+        return {};
+      },
+      reason: /hub-config\.json）が壊れていて/,
+    },
+    {
+      name: '普段のハブの hub.pid が通常ファイルでなく読めない',
+      extra: (area) => {
+        mkdirSync(path.join(area.normalHubDir, 'hub.pid'));
+        return {};
+      },
+      reason: /hub\.pid を読めず/,
+    },
+    {
       name: '普段のポートで待ち受けているものがある',
       extra: () => ({
         probe: async (port: number) => (port === 47100 ? ('open' as const) : ('refused' as const)),

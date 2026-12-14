@@ -290,6 +290,22 @@ async function stage13(ctx: Ctx): Promise<void> {
     io.out('控えは前の試行のものです。取り直しません');
   }
 
+  // 設定を書き換える行を示す前に、普段のハブと受注者のプロセスが動いていないことを確かめる（共有の設定を動いている最中に変えない。指摘06）
+  if (plan.action === 'take') {
+    const blocked = await workAreaMoveBlocker({
+      os: env.os ?? defaultOsView(),
+      probe: env.probe ?? probePort,
+      workerUid: workerUidOf(ctx),
+      ...(env.normalHubDir !== undefined ? { normalHubDir: env.normalHubDir } : {}),
+    });
+    if (blocked !== null) {
+      throw new StopError(
+        '1-3',
+        `設定を書き換える前の点検に通りません（${blocked}）`,
+        '理由を解いてから、1本目を流し直す',
+      );
+    }
+  }
   const own = [cliStatusConfigLine(layout)];
   const lines = [...sudoLines(layout, plan.action === 'take', M51_ROSTER, true), ...own];
   const bad = own.flatMap((l) => shellLineProblems(l).map((p) => `${p}：${l}`));

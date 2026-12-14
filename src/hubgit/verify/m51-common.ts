@@ -502,10 +502,19 @@ export async function workAreaMoveBlocker(deps: WorkAreaGuardDeps): Promise<stri
   const hubDir = deps.normalHubDir ?? resolveHubHomeDir(deps.env ?? process.env, null);
   // 普段のハブ：PID ファイルが指すプロセス
   const pidPath = path.join(hubDir, 'hub.pid');
-  if (existsSync(pidPath)) {
+  // 不在（ENOENT）と、読めない・確かめられないを分ける。後者では、動いていないと言えないので移す行を示さない（指摘06）
+  let pidText: string | null = null;
+  try {
+    pidText = readFileSync(pidPath, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      return '普段のハブの hub.pid を読めず、普段のハブが動いていないことを確かめられません';
+    }
+  }
+  if (pidText !== null) {
     let rec: { pid?: unknown; process_started_at?: unknown } | null = null;
     try {
-      rec = JSON.parse(readFileSync(pidPath, 'utf8')) as { pid?: unknown; process_started_at?: unknown };
+      rec = JSON.parse(pidText) as { pid?: unknown; process_started_at?: unknown };
     } catch {
       return '普段のハブの hub.pid を読めず、普段のハブが動いていないことを確かめられません';
     }
@@ -515,9 +524,10 @@ export async function workAreaMoveBlocker(deps: WorkAreaGuardDeps): Promise<stri
       return `普段のハブ（PID ${rec.pid}）が動いています。普段のハブを stop で止めてから流し直す`;
     }
   }
-  // 普段のポートで待ち受けているもの（普段の設定の値。読めなければ既定の 47100・47101）
-  const ports = normalPorts(hubDir);
-  for (const port of ports) {
+  // 普段のポートで待ち受けているもの（普段の設定の値。設定が無ければ既定の 47100・47101。あるのに読めなければ確かめられない）
+  const normal = normalPorts(hubDir);
+  if (normal.problem !== null) return normal.problem;
+  for (const port of normal.ports) {
     const r = await deps.probe(port);
     if (r === 'open')
       return `普段のポート ${port} で待ち受けているものがあります。普段のハブを stop で止めてから流し直す`;
@@ -530,18 +540,26 @@ export async function workAreaMoveBlocker(deps: WorkAreaGuardDeps): Promise<stri
   return null;
 }
 
-function normalPorts(hubDir: string): number[] {
+function normalPorts(hubDir: string): { ports: number[]; problem: string | null } {
   const out = new Set<number>([47100, 47101]);
+  let text: string;
   try {
-    const cfg = JSON.parse(readFileSync(path.join(hubDir, 'hub-config.json'), 'utf8')) as {
-      mcp_port?: unknown;
-      ui_port?: unknown;
-    };
+    text = readFileSync(path.join(hubDir, 'hub-config.json'), 'utf8');
+  } catch (err) {
+    // 設定が無いなら既定の値だけ。あるのに読めないときは、別のポートで動くハブを否定できない
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { ports: [...out], problem: null };
+    return { ports: [...out], problem: '普段のハブの設定（hub-config.json）を読めず、普段のポートを確かめられません' };
+  }
+  try {
+    const cfg = JSON.parse(text) as { mcp_port?: unknown; ui_port?: unknown };
     for (const v of [cfg.mcp_port, cfg.ui_port]) if (typeof v === 'number' && Number.isInteger(v)) out.add(v);
   } catch {
-    // 読めなければ既定の値だけ
+    return {
+      ports: [...out],
+      problem: '普段のハブの設定（hub-config.json）が壊れていて、普段のポートを確かめられません',
+    };
   }
-  return [...out];
+  return { ports: [...out], problem: null };
 }
 
 // ---- 起動係が古いとき（段1-2）----
