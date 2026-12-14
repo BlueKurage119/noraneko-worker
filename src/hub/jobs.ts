@@ -2339,7 +2339,9 @@ export class JobCoordinator {
       return null;
     }
 
-    const existingRaw = this.deps.db.prepare('SELECT * FROM clones WHERE slot_id = ?').get(slotId);
+    const existingRaw = this.deps.db
+      .prepare("SELECT * FROM clones WHERE slot_id = ? AND status = 'active'")
+      .get(slotId);
     const cloneSuffix = generation === 1 ? `${slotId}` : `${slotId}-g${generation}`;
     const clonePath = path.posix.join(this.deps.workerRuntime.clonesDir, ticket.work_no, cloneSuffix);
 
@@ -2417,15 +2419,15 @@ export class JobCoordinator {
     if (existingRaw === undefined) {
       const res = this.deps.db
         .prepare(
-          `INSERT INTO clones (slot_id, path, owner_user, base_commit, created_at, discarded_at)
-           VALUES (?, ?, ?, ?, ?, NULL)`,
+          `INSERT INTO clones (slot_id, path, owner_user, base_commit, status, requested_at, created_at)
+           VALUES (?, ?, ?, ?, 'active', ?, ?)`,
         )
-        .run(slotId, clonePath, this.deps.config.worker_user, startCommit, now);
+        .run(slotId, clonePath, this.deps.config.worker_user, startCommit, now, now);
       return { cloneId: Number(res.lastInsertRowid), clonePath };
     }
     const existing = CloneRow.parse(existingRaw);
     this.deps.db
-      .prepare('UPDATE clones SET path = ?, base_commit = ?, created_at = ?, discarded_at = NULL WHERE id = ?')
+      .prepare('UPDATE clones SET path = ?, base_commit = ?, created_at = ? WHERE id = ?')
       .run(clonePath, startCommit, now, existing.id);
     return { cloneId: existing.id, clonePath };
   }

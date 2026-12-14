@@ -9,7 +9,7 @@ import type { HubConfig, IsoTime, WorkNo } from '../contracts/common.ts';
 import { type CliKind, type Phase, phaseLabel } from '../contracts/domain.ts';
 import { HubRunRow } from '../contracts/ledger-schema.ts';
 import { type ConfirmEndedTarget, confirmProcessEnded } from './confirm-ended.ts';
-import { openExistingLedgerV3, openLedgerReadOnly } from './ledger.ts';
+import { openExistingLedger, openLedgerReadOnly } from './ledger.ts';
 import {
   assertNotSymlinkIfExists,
   assertOwnedAndMode,
@@ -923,7 +923,7 @@ export async function runConfirmEndedCommand(
   const prevUmask = process.umask(0o077);
   let db: DatabaseSync | null = null;
   try {
-    db = openExistingLedgerV3(env.dbPath);
+    db = openExistingLedger(env.dbPath);
     const res = confirmProcessEnded(db, {
       target,
       confirmedByUid: env.currentUid,

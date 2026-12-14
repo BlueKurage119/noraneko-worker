@@ -776,10 +776,10 @@ describe('MCP 13本・権限・失効・独立性（A-05）', () => {
         .run(COMMIT_DESIGN_1_DELIV, t1.id);
       hub.db
         .prepare(
-          `INSERT INTO clones (slot_id, path, owner_user, base_commit, created_at)
-           VALUES (?, '/tmp/c-acc', 'noraneko-worker', ?, ?)`,
+          `INSERT INTO clones (slot_id, path, owner_user, base_commit, status, requested_at, created_at)
+           VALUES (?, '/tmp/c-acc', 'noraneko-worker', ?, 'active', ?, ?)`,
         )
-        .run(acceptSlot.id, COMMIT_BUILD_1_DELIV, at);
+        .run(acceptSlot.id, COMMIT_BUILD_1_DELIV, at, at);
       hub.db
         .prepare(
           `INSERT INTO assignees (slot_id, vendor, model, git_author_name, git_author_email, assigned_at, claimed_at)

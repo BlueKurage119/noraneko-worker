@@ -31,6 +31,7 @@ import {
   type LaunchedWorkerRecord,
   makeTestConfig,
 } from './fakes.ts';
+import { ledgerDdlV2 } from './legacy-ledger.ts';
 
 // Issue 50 4.1：C-01〜C-06、C-09、C-11 の受け入れ試験
 
@@ -1639,7 +1640,7 @@ describe('Issue 50 C-09・C-11：終了確認の解決・周期走査と、台�
   it('C-11: 空の版0・旧版1/2・版3の初期化と移行、証拠①②の1起動1行、Git/起動係非呼出し、ロールバック、異常/未知版拒否', async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-c11-'));
     try {
-      // 1) 空の版0 → 版3 (21表)
+      // 1) 空の版0 → 今の版 (21表)
       const emptyV0 = path.join(tmpDir, 'empty-v0.db');
       const d0 = openLedger(emptyV0);
       assert.equal((d0.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, USER_VERSION);
@@ -1652,21 +1653,19 @@ describe('Issue 50 C-09・C-11：終了確認の解決・周期走査と、台�
       rawBad0.close();
       assert.throws(() => openLedger(badV0), /既存のオブジェクトが残っているため/);
 
-      // 3) 未知の版4 → 拒否
-      const v4 = path.join(tmpDir, 'unknown-v4.db');
-      const d4 = new DatabaseSync(v4);
-      for (const ddl of LEDGER_DDL) d4.exec(ddl);
-      d4.exec('PRAGMA user_version = 4;');
-      d4.close();
-      assert.throws(() => openLedger(v4), /台帳の版が一致しません/);
+      // 3) 未知の版5 → 拒否
+      const v5 = path.join(tmpDir, 'unknown-v5.db');
+      const d5 = new DatabaseSync(v5);
+      for (const ddl of LEDGER_DDL) d5.exec(ddl);
+      d5.exec('PRAGMA user_version = 5;');
+      d5.close();
+      assert.throws(() => openLedger(v5), /台帳の版が一致しません/);
 
       // 4) 旧版2 → 版3 移行：証拠①② 1起動1行、両方該当でも1行、旧停止拒否のみでは移さない、closed wake と reserved 引継ぎ
       const v2Path = path.join(tmpDir, 'v2.db');
       const raw2 = new DatabaseSync(v2Path);
       raw2.exec('PRAGMA foreign_keys = OFF;');
-      const v2Ddl = LEDGER_DDL.filter(
-        (d) => !d.includes('launch_reservations') && !d.includes('launch_end_unconfirmed') && !d.includes('hub_runs'),
-      ).map((d) => d.replace(/,\n {2}delivery_id[\s\S]*?STRICT;/, '\n) STRICT;'));
+      const v2Ddl = ledgerDdlV2();
       for (const ddl of v2Ddl) raw2.exec(ddl);
       const now = '2026-12-09T00:00:00.000Z';
       raw2.exec(`
@@ -1720,7 +1719,7 @@ describe('Issue 50 C-09・C-11：終了確認の解決・周期走査と、台�
 
       // openLedger で移行（Git・LauncherPort は渡さないため呼ばれることは構造上不可能）
       const migDb = openLedger(v2Path, () => '2026-12-12T01:00:00.000Z');
-      assert.equal((migDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 3);
+      assert.equal((migDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, USER_VERSION);
       const leuRows = migDb
         .prepare('SELECT launch_id, reason FROM launch_end_unconfirmed ORDER BY launch_id ASC')
         .all() as Array<{ launch_id: number; reason: string }>;
