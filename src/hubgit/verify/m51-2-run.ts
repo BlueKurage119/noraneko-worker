@@ -38,6 +38,7 @@ import {
   holdLocationOf,
   type LedgerView51,
   ledgerView51,
+  looksLikeVersionLine,
   lstatOf,
   M51_PORTS,
   type M51Paths,
@@ -446,7 +447,7 @@ export async function runRun(env: Run51Env): Promise<number> {
         let text: string | null = null;
         try {
           const first = Buffer.from(r.result.output_b64, 'base64').toString('utf8').split('\n')[0]?.trim() ?? '';
-          text = /\d/.test(first) ? first.slice(0, 80) : null;
+          text = looksLikeVersionLine(first) ? first.slice(0, 80) : null;
         } catch {
           text = null;
         }

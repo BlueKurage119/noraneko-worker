@@ -489,7 +489,7 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       viaLink: { at, ok: false, code: 'path_not_allowed' },
       outside: { at, ok: false, code: 'path_not_allowed' },
     };
-    d.processGroups = { ok: true, groups: 0, hasCommand: false, truncated: false };
+    d.processGroups = { ok: true, groups: 1, hasCommand: false, truncated: false };
     d.listInvalid = { code: 2, errorCode: 'invalid_input' };
     d.cliVersion = { ok: true, exitCode: 0, timedOut: false, versionText: 'claude 2.1.0' };
     d.cliPrecondition = { at, ok: false, code: 'precondition' };
@@ -547,6 +547,39 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       judgeJ01(
         mut((x) => {
           x.digestAfter = { ...x.digestBefore, outside: 'gone' };
+        }),
+      ).status,
+      '不合格',
+    );
+    // 指摘08：権限で見えないのは不在ではない／0件の process_groups・版らしくない文字列は合格に数えない／拒否の後の中身の変化
+    assert.equal(
+      judgeJ01(
+        mut((x) => {
+          x.lstatAfterRemove = 'eacces';
+        }),
+      ).status,
+      '未実行',
+    );
+    assert.equal(
+      judgeJ03(
+        mut((x) => {
+          x.processGroups = { ok: true, groups: 0, hasCommand: false, truncated: false };
+        }),
+      ).status,
+      '未実行',
+    );
+    assert.equal(
+      judgeJ04(
+        mut((x) => {
+          x.cliVersion = { ok: true, exitCode: 0, timedOut: false, versionText: 'error 2 occurred' };
+        }),
+      ).status,
+      '不合格',
+    );
+    assert.equal(
+      judgeJ02(
+        mut((x) => {
+          x.digestAfter = { ...x.digestBefore, launches: 'changed' };
         }),
       ).status,
       '不合格',
@@ -772,7 +805,14 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       },
       list: async (req: { kind: string }) => {
         if (req.kind === 'process_groups') {
-          return { ok: true, result: { kind: 'process_groups', groups: [], truncated: false } };
+          return {
+            ok: true,
+            result: {
+              kind: 'process_groups',
+              groups: [{ pgid: 1, leader_started_at: null, process_count: 1 }],
+              truncated: false,
+            },
+          };
         }
         return {
           ok: true,

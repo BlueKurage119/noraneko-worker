@@ -439,6 +439,12 @@ export function cliStatusConfigLine(layout: M12Layout): string {
   return `sudo /bin/sh -c '${guard}' sh ${nodeArg} '${edit}' ${layout.M12.launcherConfig}`;
 }
 
+// 起動係の設定の cli_status.codex.version（J-04 は、書いていない codex が precondition になることを確かめるので、あってはならない）
+export function hasCodexStatusVersion(cfg: unknown): boolean {
+  const v = (cfg as { cli_status?: { codex?: { version?: unknown } } } | null)?.cli_status?.codex?.version;
+  return v !== undefined;
+}
+
 export function hasCliStatusVersion(cfg: unknown): boolean {
   const v = (cfg as { cli_status?: { claude?: { version?: unknown } } } | null)?.cli_status?.claude?.version;
   return Array.isArray(v);
@@ -594,7 +600,11 @@ export function judgeJ01(d: DirectEvidence): Judgement51 {
     return FAIL(`受注者が作ったクローンが removed になりません（${rm.ok ? `${rm.outcome}／${rm.reason}` : rm.code}）`);
   }
   if (d.lstatAfterRemove === null || d.listAfterRemove === null) return NOT_RUN('破棄の後の場所の観測がありません');
+  // 不在と言えるのは ENOENT だけ（権限などで見えないのは不在ではない。指摘08）
   if (d.lstatAfterRemove === 'exists') return FAIL('removed と返ったのに、監督のユーザーから場所が見えます');
+  if (d.lstatAfterRemove !== 'enoent') {
+    return NOT_RUN(`破棄の後の場所の有無を確かめられません（${d.lstatAfterRemove}。不在とは数えません）`);
+  }
   if (d.listAfterRemove.includes('removable')) return FAIL('removed と返ったのに、一覧に残っています');
   for (const key of ['dirty', 'untracked'] as const) {
     const o = d.destroy[key];
@@ -639,6 +649,13 @@ export function judgeJ02(d: DirectEvidence): Judgement51 {
     if (o === undefined) return NOT_RUN(`${key} への作り直しの拒否の観測がありません`);
     if (o.ok || o.code !== 'path_not_allowed') return FAIL(`${key} への作り直しが path_not_allowed になりません`);
   }
+  // 拒否された場所の中身が、操作の前後で変わっていないこと（拒否の区分だけで通さない。指摘08）
+  if (d.digestBefore === null || d.digestAfter === null)
+    return NOT_RUN('許していない場所の中身の前後の要約値がありません');
+  for (const key of ['linked', 'launches', 'outside', 'link']) {
+    if (d.digestBefore[key] !== d.digestAfter[key])
+      return FAIL(`作り直しの拒否の後に、許していない場所の ${key} が変わっています`);
+  }
   return {
     status: '合格',
     summary: '差分と未追跡のファイルがあるクローンが指定のコミットに戻り、許していない4か所は拒否された',
@@ -659,6 +676,9 @@ export function judgeJ03(d: DirectEvidence): Judgement51 {
   if (pg === null) return NOT_RUN('process_groups の観測がありません');
   if (!pg.ok) return FAIL('process_groups が失敗しました');
   if (pg.hasCommand) return FAIL('process_groups の応答にコマンド行が含まれています');
+  // 呼んだ起動係自身が受注者のプロセスなので、0件なら観測として成り立たない。合格に数えない（指摘08）
+  if (pg.groups === 0)
+    return NOT_RUN('process_groups が0件でした（受注者のグループが見えない観測は、確かめたことにしません）');
   if (d.listInvalid === null) return NOT_RUN('列挙にない種類の観測がありません');
   if (d.listInvalid.code !== 2 || d.listInvalid.errorCode !== 'invalid_input') {
     return FAIL('列挙にない種類が invalid_input（終了コード 2）になりません');
@@ -669,10 +689,15 @@ export function judgeJ03(d: DirectEvidence): Judgement51 {
   };
 }
 
+// 版の文字列：数字を含むだけの行ではなく、版らしい形（数字.数字）を含む行だけ
+export function looksLikeVersionLine(line: string): boolean {
+  return /\b\d+\.\d+(\.\d+)?\b/.test(line);
+}
+
 export function judgeJ04(d: DirectEvidence): Judgement51 {
   const v = d.cliVersion;
   if (v === null) return NOT_RUN('cli-status の観測がありません');
-  if (!v.ok || v.exitCode !== 0 || v.timedOut || v.versionText === null) {
+  if (!v.ok || v.exitCode !== 0 || v.timedOut || v.versionText === null || !looksLikeVersionLine(v.versionText)) {
     return FAIL('claude の version が終了コード 0 と版の文字列を返しません');
   }
   if (d.cliPrecondition === null) return NOT_RUN('codex の観測がありません');

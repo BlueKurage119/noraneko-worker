@@ -56,6 +56,7 @@ import {
   buildM51Instructions,
   cliStatusConfigLine,
   hasCliStatusVersion,
+  hasCodexStatusVersion,
   launcherReplaceGuide,
   M51_PORTS,
   M51_ROSTER,
@@ -364,6 +365,14 @@ async function stage13(ctx: Ctx): Promise<void> {
       '1-3',
       `起動係の設定が足りません（写し=${String(mirrorOk)}、brief.json=${String(briefOk)}、モデル=${String(modelOk)}、cli_status.claude.version=${String(statusOk)}）`,
       '上の起動係の設定を直す行を流し直す',
+    );
+  }
+  // J-04 は、cli_status に書いていない codex の問合せが precondition になることを確かめる。codex.version があると、確認が成り立たない
+  if (hasCodexStatusVersion(cfg)) {
+    throw new StopError(
+      '1-3',
+      '起動係の設定に cli_status.codex.version があります（J-04 の「書いていない CLI は precondition」を確かめられません）',
+      '監督が cli_status.codex.version を設定から外し（確認の後に足し直す）、1本目を流し直す',
     );
   }
   const launcherTools = cfg.clis?.claude?.allowed_tools;
