@@ -30,6 +30,13 @@ if (mode === 'fail') {
   process.exit(7);
 }
 
+if (mode === 'leaderexit') {
+  // リーダーだけ先に終わり、出力のパイプを持った孫がグループに残る（close が来ない）
+  const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' });
+  writeFileSync('pids.txt', `${process.pid} ${grandchild.pid}\n`);
+  process.exit(0);
+}
+
 if (mode === 'sleep') {
   // 同じグループに孫を残して眠る（時間切れでグループごと止まることを確かめる）
   const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });

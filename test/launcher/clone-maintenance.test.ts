@@ -705,6 +705,15 @@ describe('Issue 51 起動係の作り直し・破棄・一覧・CLI の状態・
       }
     });
 
+    it('指摘15: リーダーだけ先に終わり、出力のパイプを持つ孫が残っても、時間切れで残りのグループが止まる', async () => {
+      const d = statusDeps({ claude: { version: ['leaderexit'] } }, { cliStatusTimeoutMs: 700 });
+      rmSync(path.join(tmpRoot, 'pids.txt'), { force: true });
+      const res = await opCliStatus(d, { cli: 'claude', query: 'version' });
+      assert.equal(res.timed_out, true);
+      const [, grandchild] = readFileSync(path.join(tmpRoot, 'pids.txt'), 'utf8').trim().split(' ').map(Number);
+      assert.throws(() => process.kill(grandchild as number, 0), { code: 'ESRCH' }, `孫 ${grandchild} が残っている`);
+    });
+
     it('C-04: 設定にない CLI・問合せは precondition、列挙にない問合せは invalid_input、引数の規則に反する設定は読込みで拒否', async () => {
       const d = statusDeps({ claude: { version: ['--version'] } });
       await assert.rejects(

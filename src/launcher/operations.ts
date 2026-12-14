@@ -79,10 +79,10 @@ import {
   CLONE_SEGMENT_PATTERN,
   ensureDirUnderBase,
   isStrictlyInside,
+  type MaintainableClonePath,
   prepareNewClonePath,
   readFileNoFollow,
   resolveExistingClonePath,
-  type MaintainableClonePath,
   resolveMaintainableClonePath,
   resolveRegisteredMirrorPath,
   verifyCloneGitStructure,
@@ -96,6 +96,7 @@ import {
   resolveGroupChildPath,
   summarizeProcessGroups,
   terminateDirectProcessGroup,
+  terminateOwnedProcessGroup,
 } from './process-group.ts';
 
 const MAX_CHECK_OUTPUT_BYTES = 1024 * 1024;
@@ -2237,8 +2238,7 @@ export async function opCliStatus(deps: LauncherDeps, req: CliStatusRequest): Pr
   if (pgid === undefined) {
     throw new LauncherOpError('internal', 'CLI を起動できませんでした');
   }
-  const startedAt = await observeGroupLeader(deps.processControl, pgid, deps.processControl.selfUid());
-
+  // 待ち時間は起動から数える（プロセスの照会の時間を含める）
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<void>((resolve) => {
@@ -2253,20 +2253,20 @@ export async function opCliStatus(deps: LauncherDeps, req: CliStatusRequest): Pr
   }
 
   if (timedOut) {
-    // 時間切れ：グループごと止める
+    // 時間切れ：リーダーが先に終わっていても、残ったグループごと止める
     let verifiedGone = false;
-    if (startedAt !== null) {
-      verifiedGone = (await terminateDirectProcessGroup(deps.processControl, pgid, startedAt)).verifiedGone;
-      await Promise.race([closePromise, deps.processControl.sleep(500)]);
+    try {
+      verifiedGone = (await terminateOwnedProcessGroup(deps.processControl, pgid)).verifiedGone;
+    } catch {
+      verifiedGone = false;
     }
+    await Promise.race([closePromise, deps.processControl.sleep(500)]);
     if (!verifiedGone) {
       throw new LauncherOpError('internal', 'CLI の状態の問合せの終了を確認できませんでした');
     }
   } else {
     // 子が終わっても、孫がグループに残っていれば止める
-    if (startedAt !== null) {
-      await terminateDirectProcessGroup(deps.processControl, pgid, startedAt).catch(() => undefined);
-    }
+    await terminateOwnedProcessGroup(deps.processControl, pgid).catch(() => undefined);
   }
 
   return {

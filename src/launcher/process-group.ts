@@ -265,6 +265,41 @@ export async function terminateDirectProcessGroup(
   };
 }
 
+// 自分が起こして作ったグループを、リーダーが先に消えていても、残りのメンバーごと止める（cli-status 用。指摘15）。
+// 照合は、残りのメンバーがすべて自分の UID であることだけ（リーダーの開始時刻は使わない）
+export async function terminateOwnedProcessGroup(
+  ctrl: ProcessControl,
+  pgid: number,
+): Promise<{ readonly verifiedGone: boolean; readonly remaining: number }> {
+  const expectedUid = ctrl.selfUid();
+  const check = async (): Promise<readonly ProcessInfo[] | 'foreign'> => {
+    const members = (await ctrl.listProcesses()).filter((p) => p.pgid === pgid);
+    return members.some((p) => p.uid !== expectedUid) ? 'foreign' : members;
+  };
+  const first = await check();
+  if (first === 'foreign') {
+    return { verifiedGone: false, remaining: -1 };
+  }
+  if (first.length === 0) {
+    return { verifiedGone: true, remaining: 0 };
+  }
+  ctrl.killProcess(-pgid, 'SIGTERM');
+  let remaining = await waitForEmptyGroup(ctrl, pgid, TERM_WAIT_MS);
+  if (remaining.length === 0) {
+    return { verifiedGone: true, remaining: 0 };
+  }
+  const second = await check();
+  if (second === 'foreign') {
+    return { verifiedGone: false, remaining: -1 };
+  }
+  if (second.length === 0) {
+    return { verifiedGone: true, remaining: 0 };
+  }
+  ctrl.killProcess(-pgid, 'SIGKILL');
+  remaining = await waitForEmptyGroup(ctrl, pgid, KILL_WAIT_MS);
+  return { verifiedGone: remaining.length === 0, remaining: remaining.length };
+}
+
 export function resolveGroupChildPath(): string {
   return path.join(import.meta.dirname, 'group-child.ts');
 }
