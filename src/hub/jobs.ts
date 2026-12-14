@@ -3064,7 +3064,9 @@ export class JobCoordinator {
             "UPDATE clones SET status = 'superseded', superseded_at = ? WHERE slot_id = ? AND status = 'active' AND id <> ?",
           )
           .run(now, slotId, cloneId);
-        this.deps.db.prepare("UPDATE clones SET status = 'active', created_at = ? WHERE id = ?").run(now, cloneId);
+        this.deps.db
+          .prepare("UPDATE clones SET status = 'active', created_at = ? WHERE id = ? AND status = 'creating'")
+          .run(now, cloneId);
       });
       return { ok: true, cloneId, clonePath };
     }
@@ -3088,10 +3090,14 @@ export class JobCoordinator {
       let holdSeq = 0;
       if (outcome === 'head_mismatch') {
         this.deps.db
-          .prepare("UPDATE clones SET status = 'superseded', created_at = ?, superseded_at = ? WHERE id = ?")
+          .prepare(
+            "UPDATE clones SET status = 'superseded', created_at = ?, superseded_at = ? WHERE id = ? AND status = 'creating'",
+          )
           .run(now, now, cloneId);
       } else if (outcome === 'refused') {
-        this.deps.db.prepare("UPDATE clones SET status = 'create_failed' WHERE id = ?").run(cloneId);
+        this.deps.db
+          .prepare("UPDATE clones SET status = 'create_failed' WHERE id = ? AND status = 'creating'")
+          .run(cloneId);
       } else {
         holdSeq = markCloneHold(this.deps.db, cloneId, {
           reason: 'create_unknown',

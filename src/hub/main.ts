@@ -15,6 +15,7 @@ import {
   parseMainCliArgs,
   resolveHubHomeDir,
   runConfirmEndedCommand,
+  runDiscardCloneCommand,
   runStatusCommand,
   runStopCommand,
   writeHubPidFile,
@@ -744,6 +745,9 @@ export async function runMainCli(
   }
   if (cmd.kind === 'confirm-ended') {
     return await runConfirmEndedCommand(cmd.hubDir, cmd.target, options.commandDeps);
+  }
+  if (cmd.kind === 'discard-clone') {
+    return await runDiscardCloneCommand(cmd.hubDir, cmd.holds, options.commandDeps);
   }
   return await serveUntilDrained({
     hubDir: cmd.hubDir,

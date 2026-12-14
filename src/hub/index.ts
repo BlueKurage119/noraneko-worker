@@ -3,6 +3,7 @@ export * from './board.ts';
 export * from './chain.ts';
 export * from './confirm-ended.ts';
 export * from './control.ts';
+export * from './discard-clone.ts';
 export * from './followups.ts';
 export * from './http.ts';
 export * from './hub.ts';
