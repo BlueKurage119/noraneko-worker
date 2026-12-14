@@ -393,6 +393,16 @@ export function digestSudoLines(
   return lines;
 }
 
+// 起点のコミットを写しへ送るための、試験専用の作業番号（refs/heads/noraneko/<これ>）。回ごとに違う値
+export function m51BaseWorkNo(round: number): string {
+  return `NRK-95100${String(round).padStart(2, '0')}`;
+}
+
+// 作業の根の外の場所の、この回の目印（marker の中身）
+export function outsideMarker(t: M51Targets): string {
+  return `m51-outside-${t.group}`;
+}
+
 // 担当の権限で試験用の状態を作る行と、許していない場所の物を置く行（1行に sudo は1回）
 export function setupSudoLines(layout: M12Layout, t: M51Targets): string[] {
   const w = layout.M12.workerUser;
@@ -411,8 +421,9 @@ export function setupSudoLines(layout: M12Layout, t: M51Targets): string[] {
     `sudo -H -u ${w} ln -sfn ${t.linkTarget} ${t.link}`,
     // launches の下の場所
     as('mkdir -p "$1" && echo m51 > "$1/marker"', t.launchesProbe),
-    // 作業の根の外の場所（root が作り、受注者の持ち物にする）
-    `sudo /bin/sh -c 'mkdir -p "$1" && echo m51 > "$1/marker" && chown -R "$2" "$1"' sh ${t.outside} ${w}`,
+    // 作業の根の外の場所。不在を確かめてから排他的に作り（mkdir -p を使わない）、新設した物だけを受注者の持ち物にする。
+    // 既にあれば、この回の目印（marker の中身）と一致するときだけ続け、照合できなければ止める（既存物を root の権限で変えない。指摘03）
+    `sudo /bin/sh -c 'if [ -e "$1" ] || [ -L "$1" ]; then if [ ! -L "$1" ] && [ -f "$1/marker" ] && [ "$(cat "$1/marker")" = "$3" ]; then exit 0; fi; echo "existing path is not from this round: $1" >&2; exit 1; fi; mkdir "$1" && echo "$3" > "$1/marker" && chown "$2" "$1" "$1/marker"' sh ${t.outside} ${w} ${outsideMarker(t)}`,
   ];
 }
 
@@ -420,7 +431,12 @@ export function setupSudoLines(layout: M12Layout, t: M51Targets): string[] {
 export function cliStatusConfigLine(layout: M12Layout): string {
   const edit =
     'const fs=require("node:fs");const f=process.argv[1];const c=JSON.parse(fs.readFileSync(f,"utf8"));c.cli_status=c.cli_status||{};c.cli_status.claude=c.cli_status.claude||{};if(!Array.isArray(c.cli_status.claude.version))c.cli_status.claude.version=["--version"];fs.writeFileSync(f,JSON.stringify(c,null,2)+"\\n");';
-  return `sudo "$(command -v node)" -e '${edit}' ${layout.M12.launcherConfig}`;
+  // root で動かす Node は、設置手順書（2節）が求める管理者所有の実行ファイルに限る。持ち主が root で、グループ・その他に書けないことを、
+  // root の権限で確かめてから起こす（PATH 上の Node をそのまま root で動かさない。指摘03）
+  const guard =
+    'n="$1"; shift; [ "$(stat -f %u "${n}")" = 0 ] && [ $((0$(stat -f %Lp "${n}") & 022)) -eq 0 ] || { echo "node is not root-owned: ${n}" >&2; exit 1; }; exec "${n}" -e "$@"';
+  const nodeArg = `"$(node -e 'process.stdout.write(require("node:fs").realpathSync(process.execPath))')"`;
+  return `sudo /bin/sh -c '${guard}' sh ${nodeArg} '${edit}' ${layout.M12.launcherConfig}`;
 }
 
 export function hasCliStatusVersion(cfg: unknown): boolean {

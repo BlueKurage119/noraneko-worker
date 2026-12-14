@@ -13,6 +13,7 @@ import { runRun } from '../../src/hubgit/verify/m51-2-run.ts';
 import { runCheck } from '../../src/hubgit/verify/m51-3-check.ts';
 import {
   type CancelEvidence,
+  cliStatusConfigLine,
   type DirectEvidence,
   digestSudoLines,
   digestTargets,
@@ -29,6 +30,7 @@ import {
   m51Layout,
   m51Paths,
   m51Targets,
+  outsideMarker,
   readState51,
   setupSudoLines,
   workAreaMoveBlocker,
@@ -797,10 +799,16 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
     op === 'list' || op === 'cli-status' ? { code: 2, errorCode: 'invalid_input' } : { code: 0, errorCode: null };
 
   function fakeGit() {
+    const refs = new Map<string, string>();
     return {
       prepareMirror: async () => ({ created: true }),
       branchHead: async () => 'a'.repeat(40),
-      listMirrorRefs: async () => [] as Array<{ ref: string; commit: string }>,
+      listMirrorRefs: async () =>
+        [...refs].map(([ref, commit]) => ({ ref, commit })) as Array<{ ref: string; commit: never }>,
+      sendToMirror: async (req: { ref: string; commit: string }) => {
+        refs.set(req.ref, req.commit);
+        return { ok: true as const };
+      },
     };
   }
 
@@ -952,6 +960,136 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       again.fake.out.some((l) => l.startsWith('sudo ')),
       false,
     );
+  });
+
+  it('C-16（指摘05）: 2本目は、最初の create-clone の前に起点のコミットを写しへ送り、写し側で一致を確かめる。送れなければ作成に進まず止まる', async () => {
+    const area = await prepared();
+    const layout = area.layoutFor(1);
+    const rig = run2Rig(area, { hold: true });
+    const order: string[] = [];
+    const refs = new Map<string, string>();
+    const baseLauncher = fakeLauncher(layout, 1) as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    rig.env.launcherFor = () =>
+      ({
+        ...baseLauncher,
+        createClone: async (req: unknown) => {
+          order.push(`create:${refs.size}`);
+          return await (baseLauncher.createClone as (r: unknown) => Promise<unknown>)(req);
+        },
+      }) as unknown as LauncherPort;
+    rig.env.gitFor = () => ({
+      prepareMirror: async () => ({ created: true }),
+      branchHead: async () => 'a'.repeat(40) as never,
+      listMirrorRefs: async () => [...refs].map(([ref, commit]) => ({ ref, commit })) as never,
+      sendToMirror: async (req: { ref: string; commit: string }) => {
+        order.push('send');
+        refs.set(req.ref, req.commit);
+        return { ok: true as const };
+      },
+    });
+    rig.fake.handle = () => undefined;
+    await runRun({ ...rig.env, io: rig.fake.io });
+    assert.equal(order[0], 'send');
+    assert.equal(order[1], 'create:1', '最初の作成の時点で、写しに起点の参照がある');
+    assert.ok([...refs.keys()].every((r) => /^refs\/heads\/noraneko\/NRK-\d+$/.test(r)));
+
+    // 送れないときは、作成に進まず止まる
+    const area2 = await prepared();
+    const rig2 = run2Rig(area2, { hold: true });
+    const created: string[] = [];
+    const base2 = fakeLauncher(area2.layoutFor(1), 1) as unknown as Record<string, unknown>;
+    rig2.env.launcherFor = () =>
+      ({
+        ...base2,
+        createClone: async (req: { clone_path: string }) => {
+          created.push(req.clone_path);
+          return { ok: true, result: { head: 'a'.repeat(40) } };
+        },
+      }) as unknown as LauncherPort;
+    (rig2.env as { gitFor: unknown }).gitFor = () => ({
+      prepareMirror: async () => ({ created: true }),
+      branchHead: async () => 'a'.repeat(40) as never,
+      listMirrorRefs: async () => [] as never,
+      sendToMirror: async () => ({ ok: false as const, reason: 'fetch_failed' as const }),
+    });
+    const code = await runRun({ ...rig2.env, io: rig2.fake.io });
+    assert.notEqual(code, 0);
+    assert.equal(created.length, 0);
+    assert.match(rig2.fake.err.join('\n'), /写しへ送れません/);
+  });
+
+  it('C-16（指摘21）: 作成の成功と観測の保存の間で止まった後の流し直しは、場所が先頭・ブランチの一致する既存物なら引き継ぎ、一致しなければ止まる', async () => {
+    const area = await prepared();
+    const layout = area.layoutFor(1);
+    const t = m51Targets(layout, 1);
+    const paths = m51Paths(layout, 1);
+    mkdirSync(t.clones.removable, { recursive: true });
+    const rig = run2Rig(area, { hold: true });
+    const created: string[] = [];
+    const base = fakeLauncher(layout, 1) as unknown as Record<string, (...a: never[]) => Promise<unknown>>;
+    let branchOf = t.branch('removable');
+    rig.env.launcherFor = () =>
+      ({
+        ...base,
+        createClone: async (req: { clone_path: string }) => {
+          created.push(req.clone_path);
+          return await (base.createClone as (r: unknown) => Promise<unknown>)(req);
+        },
+        cloneStatus: async (req: { clone_path: string }) =>
+          req.clone_path === t.clones.removable
+            ? { ok: true, result: { head: 'a'.repeat(40), branch: branchOf, dirty_tracked: false, untracked: false } }
+            : await (base.cloneStatus as (r: unknown) => Promise<unknown>)(req),
+      }) as unknown as LauncherPort;
+    rig.fake.handle = (prompt, since) => {
+      if (prompt.includes('別の端末で、上の行を')) {
+        for (const phase of ['before', 'after']) {
+          if (since.some((l) => l.includes(`${phase}-dirty.txt`))) {
+            mkdirSync(paths.directDir, { recursive: true });
+            for (const key of ['dirty', 'untracked', 'linked', 'launches', 'outside', 'link']) {
+              writeFileSync(`${paths.directDir}/${phase}-${key}.txt`, `${key} same\n`);
+            }
+          }
+        }
+      }
+    };
+    assert.equal(await runRun({ ...rig.env, io: rig.fake.io }), 0, rig.fake.err.join('\n'));
+    assert.equal(created.includes(t.clones.removable), false, '既存の物は作り直さず引き継ぐ');
+    assert.equal(created.length, 4);
+
+    // ブランチが違う既存物は、この回の物と確かめられないので止まる（作らない・消さない）
+    const area2 = await prepared();
+    const t2 = m51Targets(area2.layoutFor(1), 1);
+    mkdirSync(t2.clones.removable, { recursive: true });
+    const rig2 = run2Rig(area2, { hold: true });
+    const base2 = fakeLauncher(area2.layoutFor(1), 1) as unknown as Record<string, unknown>;
+    branchOf = 'other-branch';
+    rig2.env.launcherFor = () =>
+      ({
+        ...base2,
+        cloneStatus: async () => ({
+          ok: true,
+          result: { head: 'a'.repeat(40), branch: branchOf, dirty_tracked: false, untracked: false },
+        }),
+      }) as unknown as LauncherPort;
+    assert.notEqual(await runRun({ ...rig2.env, io: rig2.fake.io }), 0);
+    assert.match(rig2.fake.err.join('\n'), /この回の作成と確かめられない/);
+    assert.equal(existsSync(t2.clones.removable), true);
+  });
+
+  it('C-16（指摘03）: 作業の根の外の行は mkdir -p・再帰の chown を使わず、既存物はこの回の目印と一致するときだけ続ける。設定の編集は管理者所有の Node の確認を通す', () => {
+    const area = makeArea();
+    const layout = area.layoutFor(1);
+    const t = m51Targets(layout, 1);
+    const outsideLine = setupSudoLines(layout, t).find((l) => l.includes(t.outside));
+    assert.ok(outsideLine !== undefined);
+    assert.doesNotMatch(outsideLine, /mkdir -p|chown -R/);
+    assert.match(outsideLine, /\[ -e "\$1" \]/);
+    assert.ok(outsideLine.includes(outsideMarker(t)));
+    const cfgLine = cliStatusConfigLine(layout);
+    assert.match(cfgLine, /stat -f %u/);
+    assert.doesNotMatch(cfgLine, /sudo "\$\(command -v node\)"/);
+    assert.deepEqual(shellLineProblems(cfgLine), []);
+    assert.deepEqual(shellLineProblems(outsideLine), []);
   });
 
   it('C-16: 3本目は J-01〜J-05 を表示し、終了を確かめたときだけ、設定を戻す行と残りを移す行を示す。結果は名前を付けて残す', async () => {

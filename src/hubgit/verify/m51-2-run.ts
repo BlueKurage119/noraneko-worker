@@ -42,6 +42,7 @@ import {
   M51_PORTS,
   type M51Paths,
   type M51State,
+  m51BaseWorkNo,
   m51Layout,
   m51Paths,
   m51Targets,
@@ -81,7 +82,7 @@ export interface Run51Env {
   limitScale?: number;
   mainPath?: string;
   launcherFor?: (layout: M12Layout) => LauncherPort;
-  gitFor?: (layout: M12Layout) => Pick<HubGitPort, 'prepareMirror' | 'branchHead' | 'listMirrorRefs'>;
+  gitFor?: (layout: M12Layout) => Pick<HubGitPort, 'prepareMirror' | 'branchHead' | 'listMirrorRefs' | 'sendToMirror'>;
   rawCallFor?: (layout: M12Layout) => (op: string, input: unknown) => RawCallResult;
   spawnHub?: (seq: number, paths: M51Paths) => HubProc51;
   // ハブ機上のコマンド（stop）を監督の UID で流す口
@@ -254,9 +255,42 @@ export async function runRun(env: Run51Env): Promise<number> {
       save();
     }
     const base = d.baseCommit;
+    // 起点のコミットを、試験専用の作業ブランチの参照で写しへ送り、写し側で一致を確かめる（空の写しのままだと create-clone の fetch が失敗する。指摘05）
+    {
+      const baseRef = `refs/heads/noraneko/${m51BaseWorkNo(st.round)}`;
+      const refs = await git.listMirrorRefs({ repo_path: M12.testRepo });
+      if (refs.find((r) => r.ref === baseRef)?.commit !== base) {
+        const sent = await git.sendToMirror({ repo_path: M12.testRepo, commit: base as never, ref: baseRef });
+        if (!sent.ok) {
+          throw new StopError(
+            '2-1',
+            `起点のコミットを写しへ送れません（${sent.reason}）`,
+            '試験用の本線と写しを確かめ、2本目を流し直す',
+          );
+        }
+        const after = await git.listMirrorRefs({ repo_path: M12.testRepo });
+        if (after.find((r) => r.ref === baseRef)?.commit !== base) {
+          throw new StopError('2-1', '写しへ送った起点のコミットが、写し側で一致しません', '2本目を流し直す');
+        }
+      }
+    }
     // 試験用のクローンを作る
     for (const [name, clonePath] of Object.entries(t.clones)) {
       if (d.created[name] !== undefined) continue;
+      // 作成の成功と観測の保存の間で止まった後の流し直し：場所が既にあれば、先頭とブランチがこの回の物と一致するときだけ引き継ぐ（指摘21）
+      if (lstatOf(clonePath) !== 'enoent') {
+        const st = await safe(() => launcher.cloneStatus({ clone_path: clonePath }));
+        if (st.ok && st.result.head === base && st.result.branch === t.branch(name)) {
+          d.created[name] = clonePath;
+          save();
+          continue;
+        }
+        throw new StopError(
+          '2-1',
+          `${name} の場所に、この回の作成と確かめられない物が既にあります`,
+          '中身を確かめ、この回の物でなければ監督が片付けてから、2本目を流し直す',
+        );
+      }
       const res = await safe(() =>
         launcher.createClone({
           mirror_path: M12.testMirror,
@@ -804,7 +838,9 @@ export async function runRun(env: Run51Env): Promise<number> {
   }
 }
 
-function defaultGitFor(layout: M12Layout): Pick<HubGitPort, 'prepareMirror' | 'branchHead' | 'listMirrorRefs'> {
+function defaultGitFor(
+  layout: M12Layout,
+): Pick<HubGitPort, 'prepareMirror' | 'branchHead' | 'listMirrorRefs' | 'sendToMirror'> {
   const gitPath = resolveGitPath();
   if (gitPath === null) throw new Error('git の場所を取れません');
   return createHubGitPort({
