@@ -329,12 +329,18 @@ export async function opCreateClone(deps: LauncherDeps, req: CreateCloneRequest)
   const safeDirs = [mirrorReal];
 
   const marker = await acquireOpMarker(deps, path.dirname(cloneTarget), path.basename(cloneTarget));
-  let cloneCreated = false;
+  // 印を取る間に別の操作が作り終えていないか確かめ直す。ここは try の外：この確かめでの拒否や例外は、
+  // 他の操作が作った既存のクローンに対するものなので、下の片付け（rmSync）に渡さない。印だけ放す
   try {
-    // 印を取る間に別の操作が作り終えていないか確かめ直す
     if (pathExistsNoFollow(cloneTarget)) {
       throw new LauncherOpError('precondition', '指定されたクローン先は既に存在します');
     }
+  } catch (err) {
+    marker.release();
+    throw err;
+  }
+  let cloneCreated = false;
+  try {
     await runGitChecked(
       deps.gitRunner,
       deps.config,

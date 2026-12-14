@@ -1199,5 +1199,38 @@ describe('Issue 51 起動係の作り直し・破棄・一覧・CLI の状態・
       assert.equal(existsSync(path.dirname(a.dir)), true);
       assert.equal(existsSync(sibling), true);
     });
+
+    it('C-18: 印を取った後に作成先が現れた（別の操作が先に作り終えた）とき、precondition で、既存のクローンと中身が残り、印も残らない', async () => {
+      const [t1, t2] = nextName();
+      const target = path.join(clonesDir(), t1, t2);
+      mkdirSync(path.dirname(target));
+      // 作成先がまだ無いと確かめた後（git の問合せの時）に、別の操作が作り終えたものとして現れる
+      let appeared = false;
+      const racing: LauncherDeps = {
+        ...deps,
+        gitRunner: async (...args) => {
+          if (!appeared) {
+            appeared = true;
+            mkdirSync(target);
+            writeFileSync(path.join(target, 'theirs.txt'), 'other-op', 'utf8');
+          }
+          return deps.gitRunner(...args);
+        },
+      };
+      await assert.rejects(
+        () =>
+          opCreateClone(racing, {
+            mirror_path: mirrorPath,
+            base_commit: baseCommit as never,
+            work_branch: BRANCH,
+            clone_path: target,
+            author: AUTHOR,
+          }),
+        (err: unknown) => err instanceof LauncherOpError && err.code === 'precondition',
+      );
+      assert.equal(appeared, true);
+      assert.equal(readFileSync(path.join(target, 'theirs.txt'), 'utf8'), 'other-op');
+      assert.equal(existsSync(markerOf(target, t2)), false);
+    });
   });
 });
