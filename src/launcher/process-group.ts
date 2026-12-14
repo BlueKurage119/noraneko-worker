@@ -266,15 +266,26 @@ export async function terminateDirectProcessGroup(
 }
 
 // 自分が起こして作ったグループを、リーダーが先に消えていても、残りのメンバーごと止める（cli-status 用。指摘15）。
-// 照合は、残りのメンバーがすべて自分の UID であることだけ（リーダーの開始時刻は使わない）
+// 照合：残りのメンバーがすべて自分の UID であること。さらに、リーダーが居るときは、起動直後に観測した
+// 開始時刻と一致すること（番号を使い回した同じ UID の別グループに送らないため）。リーダーが居ずメンバーだけ
+// 残っているなら、その番号は使い回されていない（番号はグループが空になるまで再利用されない）ので UID の照合だけで送る。
+// leaderStartedAt が null（起動直後に終わって観測できなかった）のとき、リーダーが居れば送らない
 export async function terminateOwnedProcessGroup(
   ctrl: ProcessControl,
   pgid: number,
+  leaderStartedAt: string | null,
 ): Promise<{ readonly verifiedGone: boolean; readonly remaining: number }> {
   const expectedUid = ctrl.selfUid();
   const check = async (): Promise<readonly ProcessInfo[] | 'foreign'> => {
     const members = (await ctrl.listProcesses()).filter((p) => p.pgid === pgid);
-    return members.some((p) => p.uid !== expectedUid) ? 'foreign' : members;
+    if (members.some((p) => p.uid !== expectedUid)) {
+      return 'foreign';
+    }
+    const leader = members.find((p) => p.pid === pgid);
+    if (leader !== undefined && (leaderStartedAt === null || leader.lstart !== leaderStartedAt)) {
+      return 'foreign';
+    }
+    return members;
   };
   const first = await check();
   if (first === 'foreign') {

@@ -2259,6 +2259,13 @@ export async function opCliStatus(deps: LauncherDeps, req: CliStatusRequest): Pr
   if (pgid === undefined) {
     throw new LauncherOpError('internal', 'CLI を起動できませんでした');
   }
+  // 停止の照合に使うリーダーの開始時刻を、起動直後に観測する（観測できなければ null）
+  let leaderStartedAt: string | null = null;
+  try {
+    leaderStartedAt = await observeGroupLeader(deps.processControl, pgid, deps.processControl.selfUid());
+  } catch {
+    leaderStartedAt = null;
+  }
   // 待ち時間は起動から数える（プロセスの照会の時間を含める）
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -2277,7 +2284,7 @@ export async function opCliStatus(deps: LauncherDeps, req: CliStatusRequest): Pr
     // 時間切れ：リーダーが先に終わっていても、残ったグループごと止める
     let verifiedGone = false;
     try {
-      verifiedGone = (await terminateOwnedProcessGroup(deps.processControl, pgid)).verifiedGone;
+      verifiedGone = (await terminateOwnedProcessGroup(deps.processControl, pgid, leaderStartedAt)).verifiedGone;
     } catch {
       verifiedGone = false;
     }
@@ -2287,7 +2294,7 @@ export async function opCliStatus(deps: LauncherDeps, req: CliStatusRequest): Pr
     }
   } else {
     // 子が終わっても、孫がグループに残っていれば止める
-    await terminateOwnedProcessGroup(deps.processControl, pgid).catch(() => undefined);
+    await terminateOwnedProcessGroup(deps.processControl, pgid, leaderStartedAt).catch(() => undefined);
   }
 
   return {

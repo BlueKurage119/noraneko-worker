@@ -37,7 +37,12 @@ import {
   opList,
   opRebuildClone,
 } from '../../src/launcher/operations.ts';
-import { createDefaultProcessControl, type ProcessControl } from '../../src/launcher/process-group.ts';
+import {
+  createDefaultProcessControl,
+  type ProcessControl,
+  type ProcessInfo,
+  terminateOwnedProcessGroup,
+} from '../../src/launcher/process-group.ts';
 
 const FAKE_CLI = path.resolve('test/launcher/fixtures/fake-cli.mjs');
 const FAKE_CHECK = path.resolve('test/launcher/fixtures/fake-check.mjs');
@@ -751,6 +756,62 @@ describe('Issue 51 起動係の作り直し・破棄・一覧・CLI の状態・
       assert.equal(res.timed_out, true);
       const [, grandchild] = readFileSync(path.join(tmpRoot, 'pids.txt'), 'utf8').trim().split(' ').map(Number);
       assert.throws(() => process.kill(grandchild as number, 0), { code: 'ESRCH' }, `孫 ${grandchild} が残っている`);
+    });
+
+    describe('terminateOwnedProcessGroup のリーダー照合（番号の使い回し）', () => {
+      const SELF_UID = 501;
+      function fakeCtrl(initial: ProcessInfo[]): { ctrl: ProcessControl; sent: Array<[number, string]> } {
+        let procs = initial;
+        const sent: Array<[number, string]> = [];
+        let now = 0;
+        const ctrl: ProcessControl = {
+          listProcesses: async () => procs,
+          killProcess: (target, signal) => {
+            sent.push([target, signal]);
+            if (target < 0) {
+              procs = procs.filter((p) => p.pgid !== -target);
+            }
+          },
+          selfPid: () => 1,
+          selfUid: () => SELF_UID,
+          sleep: async (ms) => {
+            now += ms;
+          },
+          nowMs: () => now,
+        };
+        return { ctrl, sent };
+      }
+      const proc = (pid: number, pgid: number, lstart: string): ProcessInfo => ({ pid, pgid, uid: SELF_UID, lstart });
+
+      it('リーダーの開始時刻が違うグループには、SIGTERM も SIGKILL も送らない', async () => {
+        const { ctrl, sent } = fakeCtrl([proc(900, 900, 'Mon Dec 14 10:00:00 2026'), proc(901, 900, 'x')]);
+        const res = await terminateOwnedProcessGroup(ctrl, 900, 'Mon Dec 14 09:00:00 2026');
+        assert.equal(res.verifiedGone, false);
+        assert.deepEqual(sent, []);
+      });
+
+      it('開始時刻を観測できなかった（null）とき、リーダーが居れば送らない', async () => {
+        const { ctrl, sent } = fakeCtrl([proc(900, 900, 'a')]);
+        const res = await terminateOwnedProcessGroup(ctrl, 900, null);
+        assert.equal(res.verifiedGone, false);
+        assert.deepEqual(sent, []);
+      });
+
+      it('リーダーの開始時刻が一致すれば止める', async () => {
+        const { ctrl, sent } = fakeCtrl([proc(900, 900, 'a'), proc(901, 900, 'b')]);
+        const res = await terminateOwnedProcessGroup(ctrl, 900, 'a');
+        assert.equal(res.verifiedGone, true);
+        assert.deepEqual(sent, [[-900, 'SIGTERM']]);
+      });
+
+      it('リーダーが先に消えて子だけ残るときは、開始時刻が観測できていてもできていなくても止める', async () => {
+        for (const observed of ['a', null]) {
+          const { ctrl, sent } = fakeCtrl([proc(901, 900, 'b')]);
+          const res = await terminateOwnedProcessGroup(ctrl, 900, observed);
+          assert.equal(res.verifiedGone, true);
+          assert.deepEqual(sent, [[-900, 'SIGTERM']]);
+        }
+      });
     });
 
     it('C-04: 設定にない CLI・問合せは precondition、列挙にない問合せは invalid_input、引数の規則に反する設定は読込みで拒否', async () => {
