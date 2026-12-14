@@ -146,6 +146,18 @@ export function migrateLedgerToCurrent(
         db.exec(ddl);
       }
       db.prepare(MIGRATION_V3_TO_V4_COPY_SQL).run(migratedAt);
+      // 元の行を1行も落とさないこと（指摘01）。件数と ID の集合が一致しなければ全体を戻す
+      const copyDiff = db
+        .prepare(
+          `SELECT
+             (SELECT COUNT(*) FROM clones) AS old_count,
+             (SELECT COUNT(*) FROM clones_v4) AS new_count,
+             (SELECT COUNT(*) FROM clones c WHERE NOT EXISTS (SELECT 1 FROM clones_v4 n WHERE n.id = c.id)) AS missing`,
+        )
+        .get() as { old_count: number; new_count: number; missing: number };
+      if (copyDiff.old_count !== copyDiff.new_count || copyDiff.missing !== 0) {
+        throw new Error('移行で clones の行が一致しません（行が落ちました）');
+      }
       hooks?.afterStep?.('v3_to_v4_copied');
       for (const ddl of MIGRATION_V3_TO_V4_FINISH_DDL) {
         db.exec(ddl);

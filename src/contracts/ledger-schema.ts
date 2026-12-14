@@ -567,9 +567,9 @@ SELECT
   NULL, NULL,
   c.discarded_at
 FROM clones c
-JOIN roster_slots rs ON rs.id = c.slot_id
-JOIN rosters r ON r.id = rs.roster_id
-JOIN tickets t ON t.id = r.ticket_id
+LEFT JOIN roster_slots rs ON rs.id = c.slot_id
+LEFT JOIN rosters r ON r.id = rs.roster_id
+LEFT JOIN tickets t ON t.id = r.ticket_id
 ORDER BY c.id;`;
 
 export const MIGRATION_V3_TO_V4_FINISH_DDL: readonly string[] = [

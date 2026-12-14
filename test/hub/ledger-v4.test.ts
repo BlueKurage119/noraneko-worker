@@ -318,6 +318,23 @@ describe('Issue 51 C-06：台帳の版4', () => {
     });
   }
 
+  it('C-06（指摘01）: 存在しない枠を指し、どの起動からも参照されない孤立クローン行は、黙って落ちず、移行が失敗して巻き戻る', () => {
+    const p = newPath();
+    const seeded = seedLedger(p, 'v3');
+    seeded.exec(
+      `INSERT INTO clones (id, slot_id, path, owner_user, base_commit, created_at, discarded_at)
+       VALUES (15, 999, '/c/orphan', 'w', '${COMMIT}', '2026-12-06T00:00:00.000Z', NULL);`,
+    );
+    seeded.exec('PRAGMA foreign_keys = ON;');
+    assert.throws(() => migrateLedgerToCurrent(seeded, 3, () => MIGRATED_AT, undefined), /外部キー検査|行が落ちました/);
+    assert.equal(foreignKeys(seeded), 1);
+    assert.equal(userVersion(seeded), 3);
+    assert.equal((seeded.prepare('SELECT COUNT(*) AS n FROM clones').get() as { n: number }).n, 5);
+    assert.equal(seeded.prepare('SELECT id FROM clones WHERE id = 15').get() !== undefined, true);
+    assert.equal(seeded.prepare("SELECT name FROM sqlite_master WHERE name = 'clones_v4'").get(), undefined);
+    seeded.close();
+  });
+
   it('C-06: 知らない版は拒否し、confirm-ended と discard-clone が使う openExistingLedger は版4を開き版3を拒否する', () => {
     const v5 = newPath();
     const d5 = new DatabaseSync(v5);
