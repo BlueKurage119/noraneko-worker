@@ -1136,6 +1136,7 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       os: { listProcesses: () => [], listCommands: () => [] },
       ledgerFor: () => rig.ledger,
       probe: async () => 'refused',
+      normalHubDir: area.normalHubDir,
     });
     const text = check.out.join('\n');
     assert.equal(code, 0, text);
@@ -1161,6 +1162,7 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       os: { listProcesses: () => [], listCommands: () => [] },
       ledgerFor: () => rig.ledger,
       probe: async () => 'refused',
+      normalHubDir: area.normalHubDir,
     });
     assert.ok(readdirNames(path.dirname(layout.FILES.state)).filter((n) => /^m51-result-r1-/.test(n)).length >= 2);
   });
@@ -1194,6 +1196,7 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       },
       ledgerFor: () => rig.ledger,
       probe: async () => 'refused',
+      normalHubDir: area.normalHubDir,
     });
     const text = check.out.join('\n');
     assert.equal(code, 1);
@@ -1204,6 +1207,78 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       false,
     );
     assert.match(text, /移す行は示しません/);
+    // 終わっていないときは、設定を戻す行も示さない（指摘07）
+    assert.equal(
+      check.out.some((l) => l.includes('launcher-config.json') && l.startsWith('sudo ')),
+      false,
+    );
+  });
+
+  it('C-16（指摘07）: 3本目は、この回で作った名前だけを移す行に入れ、終了を確かめた後でも普段のハブが動いていれば、復元行も移す行も示さない', async () => {
+    const area = await prepared();
+    const layout = area.layoutFor(1);
+    const paths = m51Paths(layout, 1);
+    const rig = run2Rig(area, { hold: false });
+    rig.fake.handle = (prompt, since) => {
+      if (prompt.includes('別の端末で、上の行を')) {
+        for (const phase of ['before', 'after']) {
+          if (since.some((l) => l.includes(`${phase}-dirty.txt`))) {
+            mkdirSync(paths.directDir, { recursive: true });
+            for (const key of ['dirty', 'untracked', 'linked', 'launches', 'outside', 'link']) {
+              writeFileSync(`${paths.directDir}/${phase}-${key}.txt`, `${key} same\n`);
+            }
+          }
+        }
+      }
+    };
+    assert.equal(await runRun({ ...rig.env, io: rig.fake.io }), 0, rig.fake.out.join('\n'));
+    const names = ['clones/m51-r1', 'clones/m51-r1/dirty', 'clones/NRK-0000099', 'launches/someone-else'];
+    const base = {
+      layoutFor: area.layoutFor,
+      argv: [] as string[],
+      ledgerFor: () => rig.ledger,
+      probe: async () => 'refused' as const,
+      normalHubDir: area.normalHubDir,
+    };
+    const a = makeIo(() =>
+      writeFileSync(workListingPath(layout), names.map((n) => `${layout.M12.workRoot}/${n}\n`).join('')),
+    );
+    await runCheck({ ...base, io: a.io, os: { listProcesses: () => [], listCommands: () => [] } });
+    const mv = a.out.filter((l) => l.startsWith('sudo /bin/sh -c') && l.includes('mv '));
+    assert.ok(mv.length > 0);
+    assert.ok(mv.some((l) => l.includes('m51-r1')));
+    assert.equal(
+      mv.some((l) => l.includes('NRK-0000099') || l.includes('someone-else')),
+      false,
+      'この回の物でない名前は移さない',
+    );
+    assert.match(a.out.join('\n'), /この回で作った物と確かめられない名前.*NRK-0000099.*someone-else/);
+
+    // 普段のハブが（別のポートで）再開している：移す行も復元行も示さない
+    writeFileSync(
+      path.join(area.normalHubDir, 'hub.pid'),
+      JSON.stringify({ pid: 777, process_started_at: 'Mon Dec 14 08:00:00 2026' }),
+    );
+    const b = makeIo(() =>
+      writeFileSync(workListingPath(layout), names.map((n) => `${layout.M12.workRoot}/${n}\n`).join('')),
+    );
+    await runCheck({
+      ...base,
+      io: b.io,
+      os: {
+        listProcesses: () => [{ pid: 777, pgid: 777, uid: SUP_UID, lstart: 'Mon Dec 14 08:00:00 2026' }],
+        listCommands: () => [],
+      },
+    });
+    assert.equal(
+      b.out.some(
+        (l) =>
+          (l.startsWith('sudo mv -f ') && l.includes('launcher-config.json')) ||
+          (l.startsWith('sudo /bin/sh -c') && l.includes('mv ')),
+      ),
+      false,
+    );
+    assert.match(b.out.join('\n'), /普段のハブ（PID 777）が動いています/);
   });
 });
 

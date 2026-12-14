@@ -44,6 +44,7 @@ import {
   outsideMoveLines,
   readState51,
   stageLabel51,
+  workAreaMoveBlocker,
 } from './m51-common.ts';
 
 // 3本目：確認と片付け（設計書 4.2 の段3-1・3-2、J-01〜J-05）。台帳を読取り専用で開き、結果ファイルの観測と照合するだけなので、
@@ -57,6 +58,15 @@ export interface Check51Env {
   os?: OsView;
   ledgerFor?: (ledgerPath: string) => LedgerView51;
   probe?: (port: number) => Promise<PortProbe>;
+  // 普段のハブの領域（試験用。既定は resolveHubHomeDir）
+  normalHubDir?: string;
+}
+
+// この回で作った名前の先頭（作業の根からの名前）。取消しのチケットの下の名前も含める
+function roundPrefixes(t: ReturnType<typeof m51Targets>, workNo: string | null): string[] {
+  const out = [`clones/${t.group}`, `clones/${t.group}-target`, `clones/${t.group}-link`, `launches/${t.group}-probe`];
+  if (workNo !== null) out.push(`clones/${workNo}`);
+  return out;
 }
 
 const J_IDS = ['J-01', 'J-02', 'J-03', 'J-04', 'J-05'] as const;
@@ -217,11 +227,25 @@ export async function runCheck(env: Check51Env): Promise<number> {
     writeState50(statePath, st);
   }
 
-  // 片付けの案内（表示だけ。共有の作業領域や以前の回の領域を消す行は示さない。作業領域の残りは移す）
+  // 片付けの案内（表示だけ。共有の作業領域や以前の回の領域を消す行は示さない。作業領域の残りは移す）。
+  // 設定の復元行と移す行は、終了を確かめられ、かつ、いま普段のハブ・受注者のプロセスが動いていないと照合できたときだけ示す（指摘07）
+  const guideBlocker = allEnded
+    ? await workAreaMoveBlocker({
+        os,
+        probe,
+        workerUid: ev.workerUid,
+        ...(env.normalHubDir !== undefined ? { normalHubDir: env.normalHubDir } : {}),
+      })
+    : '終わっていない物があります';
+  const mayGuide = guideBlocker === null;
   io.out(
-    '片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で上から1行ずつ流してください。示すのは、この回の起動係の設定を戻す行、設定を戻した後に残す項目（cli_status）を足し直す行、作業領域の残りを移す行です。共有の作業領域や以前の回の領域を消す行は示しません）：',
+    '片付け（sudo の行は表示するだけです。確かめてから、監督が別の端末で上から1行ずつ流してください。示すのは、この回の起動係の設定を戻す行、設定を戻した後に残す項目（cli_status）を足し直す行、この回で作った物の移す行です。共有の作業領域や以前の回の領域を消す行は示しません）：',
   );
-  if (backupRestorable(layout, st)) {
+  if (!mayGuide) {
+    io.out(
+      `設定を戻す行と、作業領域の移す行は示しません（${guideBlocker}）。止まったこと・普段のハブが動いていないことを確かめてから、3本目を流し直してください`,
+    );
+  } else if (backupRestorable(layout, st)) {
     showSudoBlock(io, [backupRestoreLine(layout), cliStatusConfigLine(layout)]);
   } else {
     io.out(
@@ -229,11 +253,20 @@ export async function runCheck(env: Check51Env): Promise<number> {
     );
   }
   const dest = path.join(workEvidenceRoot(layout), `m51-r${st.round}`);
-  const moves = listing.ok ? listing.names : [];
-  if (allEnded) {
+  if (mayGuide) {
+    // この回で作った名前（作成した場所・取消しのチケットの下）だけを移す候補にする。それ以外は、示すだけで移さない
+    const mine = roundPrefixes(t, ev.cancel.workNo);
+    const listed = listing.ok ? listing.names : [];
+    const moves = listed.filter((n) => mine.some((p) => n === p || n.startsWith(`${p}/`)));
+    const others = listed.filter((n) => !moves.includes(n));
+    if (others.length > 0) {
+      io.out(
+        `この回で作った物と確かめられない名前（移す行には入れません。監督が中身を確かめてください）：${others.join('、')}`,
+      );
+    }
     if (moves.length > 0) {
       io.out(
-        `共有の作業領域の残りを、消さずに証拠の置き場（${dest}）へ移す行です。上の一覧の名前が、この回の物だけであることを確かめてから流してください。普段のハブで動かしているチケットの物があれば、移さずに止めて、首席へ知らせてください。次の回の1本目は、残りがあると止まります：`,
+        `共有の作業領域の、この回で作った名前だけを、消さずに証拠の置き場（${dest}）へ移す行です。上の一覧の名前を確かめてから流してください。次の回の1本目は、残りがあると止まります：`,
       );
       showWorkAreaMoveLines(io, layout, dest, moves);
     }
@@ -241,10 +274,6 @@ export async function runCheck(env: Check51Env): Promise<number> {
       io.out('作業の根の外に置いた試験用の物（outside）を、消さずに移す行です：');
       showSudoBlock(io, outsideMoveLines(t, dest));
     }
-  } else if (moves.length > 0 || ev.direct.setupDone) {
-    io.out(
-      '終わっていない物があるので、作業領域の残りを移す行は示しません。止まったことを確かめてから、3本目を流し直してください',
-    );
   }
 
   io.out(itemLine(items));
