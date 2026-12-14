@@ -973,6 +973,60 @@ describe('Issue 51 起動係の作り直し・破棄・一覧・CLI の状態・
       }
     });
 
+    it('指摘04: 対象がまだ無くても生きている印があれば destroy-clone・rebuild-clone は operation_in_progress（not_found にしない）。印が無ければ not_found', async () => {
+      const child = await liveChild();
+      try {
+        const [t1, t2] = nextName();
+        const fresh = path.join(clonesDir(), t1, t2);
+        mkdirSync(path.dirname(fresh));
+        await assert.rejects(() => destroy(fresh), { code: 'not_found' });
+        writeFileSync(markerOf(fresh, t2), JSON.stringify({ pid: child.pid, started_at: child.startedAt }));
+        await assert.rejects(() => destroy(fresh), inProgress);
+        await assert.rejects(
+          () =>
+            opRebuildClone(deps, {
+              clone_path: fresh,
+              mirror_path: mirrorPath,
+              target_commit: baseCommit as never,
+              work_branch: BRANCH,
+              author: AUTHOR,
+            }),
+          inProgress,
+        );
+      } finally {
+        child.stop();
+      }
+    });
+
+    it('指摘04: 古い印を2つの操作が同時に回収しても、片方だけが取り直し、取り直された印は他方に消されない。解放は自分の印だけ', async () => {
+      const dead = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+      const deadPid = dead.pid as number;
+      await new Promise((resolve) => dead.once('close', resolve));
+      const [t1, t2] = nextName();
+      const dir1 = path.join(clonesDir(), t1);
+      mkdirSync(dir1);
+      writeFileSync(path.join(dir1, `.op-${t2}`), JSON.stringify({ pid: deadPid, started_at: 'x' }));
+      const results = await Promise.allSettled([
+        acquireOpMarker(deps, dir1, t2),
+        acquireOpMarker(deps, dir1, t2),
+        acquireOpMarker(deps, dir1, t2),
+      ]);
+      const ok = results.filter((r) => r.status === 'fulfilled');
+      assert.equal(ok.length, 1);
+      for (const r of results) {
+        if (r.status === 'rejected') {
+          assert.match(String(r.reason), /operation_in_progress/);
+        }
+      }
+      assert.equal(existsSync(path.join(dir1, `.op-${t2}`)), true);
+      assert.equal(existsSync(path.join(dir1, `.op-${t2}.reclaim`)), false);
+      // 自分のものでない印は、解放で消さない
+      const mine = (ok[0] as PromiseFulfilledResult<{ release(): void }>).value;
+      writeFileSync(path.join(dir1, `.op-${t2}`), JSON.stringify({ pid: 1, started_at: 'other' }));
+      mine.release();
+      assert.equal(existsSync(path.join(dir1, `.op-${t2}`)), true);
+    });
+
     it('C-18 ③: 作られて60秒未満の空の印では operation_in_progress', async () => {
       const a = await makeClone();
       writeFileSync(markerOf(a.dir, a.t2), '');

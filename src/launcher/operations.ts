@@ -82,6 +82,7 @@ import {
   prepareNewClonePath,
   readFileNoFollow,
   resolveExistingClonePath,
+  type MaintainableClonePath,
   resolveMaintainableClonePath,
   resolveRegisteredMirrorPath,
   verifyCloneGitStructure,
@@ -178,16 +179,52 @@ export async function acquireOpMarker(deps: LauncherDeps, dir: string, name: str
         if (await isOpMarkerLive(deps, markerPath)) {
           throw operationInProgressError();
         }
-        // 起動係ごと落ちた残り：消して取り直す
+        // 起動係ごと落ちた残り：消して取り直す。古い印の回収は、回収用の排他（.reclaim）の下で、生死を確かめ直してから行う
+        // （2プロセスが同じ古い印を読んでも、片方が取り直した新しい印をもう片方が消さないため。指摘04）
+        const lockPath = `${markerPath}.reclaim`;
+        let lockFd: number;
         try {
-          unlinkSync(markerPath);
-        } catch {
-          // 既に消えていれば取り直しで進む
+          lockFd = openSync(
+            lockPath,
+            fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,
+            0o600,
+          );
+        } catch (lockErr) {
+          if ((lockErr as NodeJS.ErrnoException).code === 'EEXIST') {
+            // 別の回収が進行中（古い回収用の印が残っていても、60秒を過ぎれば残りとして消す）
+            try {
+              if (Date.now() - lstatSync(lockPath).mtimeMs >= EMPTY_MARKER_GRACE_MS) {
+                unlinkSync(lockPath);
+              }
+            } catch {
+              // 無視
+            }
+            throw operationInProgressError();
+          }
+          throw new LauncherOpError('internal', '作業中の印を回収できません');
+        }
+        try {
+          closeSync(lockFd);
+          if (await isOpMarkerLive(deps, markerPath)) {
+            throw operationInProgressError();
+          }
+          try {
+            unlinkSync(markerPath);
+          } catch {
+            // 既に消えていれば取り直しで進む
+          }
+        } finally {
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            // 無視
+          }
         }
         continue;
       }
       throw new LauncherOpError('internal', '作業中の印を作れません');
     }
+    let ownData: Buffer = Buffer.alloc(0);
     try {
       const pid = deps.processControl.selfPid();
       let startedAt: string | null = null;
@@ -201,6 +238,7 @@ export async function acquireOpMarker(deps: LauncherDeps, dir: string, name: str
       while (offset < data.length) {
         offset += writeSync(fd, data, offset, data.length - offset);
       }
+      ownData = data;
     } catch {
       try {
         closeSync(fd);
@@ -223,7 +261,10 @@ export async function acquireOpMarker(deps: LauncherDeps, dir: string, name: str
         }
         released = true;
         try {
-          unlinkSync(markerPath);
+          // 自分が置いた印だけを消す（別の操作が取り直した印は消さない。指摘04）
+          if (readFileNoFollow(markerPath).equals(ownData)) {
+            unlinkSync(markerPath);
+          }
         } catch {
           // 既に無ければよい
         }
@@ -242,6 +283,25 @@ function pathExistsNoFollow(target: string): boolean {
       return false;
     }
     throw new LauncherOpError('internal', 'クローン先の確認に失敗しました');
+  }
+}
+
+// 作り直し・破棄の場所の解決。対象がまだ無くても、同じ場所に生きている作成の印があれば、not_found ではなく
+// operation_in_progress にする（作成が印を置いた後、Git が対象を作る前の隙。指摘04）
+async function resolveMaintainableOrInProgress(deps: LauncherDeps, clonePath: string): Promise<MaintainableClonePath> {
+  try {
+    return resolveMaintainableClonePath(deps.config, clonePath);
+  } catch (err) {
+    if (err instanceof LauncherOpError && err.code === 'not_found') {
+      const [tier1Name, tier2Name] = path.relative(deps.config.clonesRoot, clonePath).split(path.sep);
+      if (tier1Name !== undefined && tier2Name !== undefined) {
+        const marker = path.join(deps.config.clonesRoot, tier1Name, `${OP_MARKER_PREFIX}${tier2Name}`);
+        if (await isOpMarkerLive(deps, marker)) {
+          throw operationInProgressError();
+        }
+      }
+    }
+    throw err;
   }
 }
 
@@ -1782,7 +1842,7 @@ export async function opRebuildClone(deps: LauncherDeps, req: RebuildCloneReques
   validateAuthor(req.author);
   const mirrorReal = resolveRegisteredMirrorPath(deps.config, req.mirror_path);
   const workRef = await validateWorkBranch(deps.gitRunner, deps.config, deps.userInfo, req.work_branch);
-  const place = resolveMaintainableClonePath(deps.config, req.clone_path);
+  const place = await resolveMaintainableOrInProgress(deps, req.clone_path);
   const safeDirs = [mirrorReal];
 
   const marker = await acquireOpMarker(deps, place.tier1Dir, place.tier2Name);
@@ -1963,7 +2023,7 @@ function removeTreeNoFollow(target: string, ownerUid: number): void {
 
 // 11. destroy-clone（Issue 51 の 2.1.3）
 export async function opDestroyClone(deps: LauncherDeps, req: DestroyCloneRequest): Promise<DestroyCloneResult> {
-  const place = resolveMaintainableClonePath(deps.config, req.clone_path);
+  const place = await resolveMaintainableOrInProgress(deps, req.clone_path);
   const marker = await acquireOpMarker(deps, place.tier1Dir, place.tier2Name);
   let removed = false;
   let result: DestroyCloneResult;
