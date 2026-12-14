@@ -10,6 +10,8 @@ export interface GitExecResult {
   readonly signal: NodeJS.Signals | null;
   readonly stdout: Buffer;
   readonly stderr: Buffer;
+  // maxOutputBytes を超えたので子を止めた（出力は上限までで切れている）
+  readonly truncated?: boolean;
 }
 
 export type GitRunner = (
@@ -18,6 +20,8 @@ export type GitRunner = (
     readonly gitPath: string;
     readonly env: Record<string, string>;
     readonly stdin?: Buffer | string;
+    // 出力（stdout と stderr の合計）の上限。超えたら子を止めて truncated を返す（指定なしは無制限）
+    readonly maxOutputBytes?: number;
   },
 ) => Promise<GitExecResult>;
 
@@ -30,8 +34,24 @@ export const defaultGitRunner: GitRunner = (args, options) =>
     });
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
-    child.stdout?.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+    const limit = options.maxOutputBytes;
+    let total = 0;
+    let truncated = false;
+    const collect = (chunks: Buffer[]) => (chunk: Buffer) => {
+      if (truncated) {
+        return;
+      }
+      if (limit !== undefined && total + chunk.length > limit) {
+        chunks.push(chunk.subarray(0, Math.max(0, limit - total)));
+        truncated = true;
+        child.kill('SIGKILL');
+        return;
+      }
+      total += chunk.length;
+      chunks.push(chunk);
+    };
+    child.stdout?.on('data', collect(stdoutChunks));
+    child.stderr?.on('data', collect(stderrChunks));
     child.on('error', (err) => reject(err));
     child.on('close', (code, signal) => {
       resolve({
@@ -39,6 +59,7 @@ export const defaultGitRunner: GitRunner = (args, options) =>
         signal,
         stdout: Buffer.concat(stdoutChunks),
         stderr: Buffer.concat(stderrChunks),
+        ...(truncated ? { truncated: true } : {}),
       });
     });
     if (options.stdin !== undefined && child.stdin) {
@@ -85,6 +106,7 @@ export async function runGit(
     readonly extraEnv?: Record<string, string>;
     readonly repoDir?: string;
     readonly transferSafeDirs?: readonly string[];
+    readonly maxOutputBytes?: number;
   },
 ): Promise<GitExecResult> {
   const fullArgs: string[] = [...commonGitConfigArgs()];
@@ -106,6 +128,7 @@ export async function runGit(
       gitPath: config.gitPath,
       env,
       ...(extra?.stdin !== undefined ? { stdin: extra.stdin } : {}),
+      ...(extra?.maxOutputBytes !== undefined ? { maxOutputBytes: extra.maxOutputBytes } : {}),
     });
   } catch {
     throw new LauncherOpError('git_failed', 'Git の起動に失敗しました');
@@ -297,13 +320,24 @@ export async function revParseCommit(
 // 未追跡のファイルが1つでもあるか（Issue 51 の 2.1.6）。
 // --exclude-standard は使わない：クローンの中の .gitignore だけに従い、.git/info/exclude には従わない。
 // ハブが書き出すファイル（write_file.clone の相対パス）は、名前を指定して除外する。名前は使わず有無だけを返す
+// 除外パターンに入れる相対パスの、パターン文字（* ? [ \）をエスケープする。リテラルのファイルだけを除外する（指摘02）
+export function escapeExcludePattern(rel: string): string {
+  return rel.replace(/[\\*?[]/g, (c) => `\\${c}`);
+}
+
+// 未追跡の検査の出力の上限（存在の有無だけが要るので小さくてよい）
+const UNTRACKED_OUTPUT_LIMIT = 64 * 1024;
+
+// strictUnreadable：読めないディレクトリの警告だけで「未追跡あり」とせず、確かめられないものとして例外にする
+// （破棄の前の検査用。指摘19）
 export async function hasUntrackedFiles(
   runner: GitRunner,
   config: ValidatedLauncherConfig,
   userInfo: UserEnvInfo,
   cloneReal: string,
+  options?: { readonly strictUnreadable?: boolean },
 ): Promise<boolean> {
-  const excludes = config.raw.write_file.clone.map((rel) => `--exclude=/${rel}`);
+  const excludes = config.raw.write_file.clone.map((rel) => `--exclude=/${escapeExcludePattern(rel)}`);
   const res = await runGit(
     runner,
     config,
@@ -317,13 +351,27 @@ export async function hasUntrackedFiles(
       '--no-empty-directory',
       '-z',
     ],
-    { repoDir: cloneReal },
+    { repoDir: cloneReal, maxOutputBytes: UNTRACKED_OUTPUT_LIMIT },
   );
+  // 上限で止めた場合は、名前が1つ以上出ているので未追跡あり
+  if (res.truncated === true && res.stdout.length > 0) {
+    return true;
+  }
   if (res.code !== 0) {
     throw new LauncherOpError('git_failed', '未追跡ファイルの確認に失敗しました');
   }
-  // 読めないディレクトリ（担当が権限を外した未追跡のディレクトリ）は、中身を見られないので未追跡ありとして扱う
-  return res.stdout.length > 0 || res.stderr.toString('utf8').includes('could not open directory');
+  if (res.stdout.length > 0) {
+    return true;
+  }
+  // 読めないディレクトリ（担当が権限を外した未追跡のディレクトリ）は、中身を見られない。
+  // 通常は未追跡ありとして扱うが、破棄の前の検査では確かめられないものとして例外にする
+  if (res.stderr.toString('utf8').includes('could not open directory')) {
+    if (options?.strictUnreadable === true) {
+      throw new LauncherOpError('git_failed', '未追跡ファイルを確かめられません（読めないディレクトリ）');
+    }
+    return true;
+  }
+  return false;
 }
 
 export interface IndexInspection {

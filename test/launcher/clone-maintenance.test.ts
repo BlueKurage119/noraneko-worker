@@ -816,6 +816,54 @@ describe('Issue 51 起動係の作り直し・破棄・一覧・CLI の状態・
     });
   });
 
+  describe('指摘02・19: 未追跡の数え方', () => {
+    it('指摘02: write_file.clone のパターン文字（[ * ?）はリテラルとして除外され、別名のファイルは未追跡として数える', async () => {
+      const cfg = validateLauncherConfigObject(
+        baseConfig(workRoot, mirrorPath, repoPath, {
+          write_file: { clone: [HUB_FILE, 'report[1].json', 'a*b.txt'], launch_dir: ['claude-mcp.json', 'copilot-mcp.json'] },
+        }),
+      );
+      const d2 = createLauncherDeps({ config: cfg });
+      const dir = path.join(clonesDir(), 'Tesc', 'c1');
+      await opCreateClone(d2, {
+        mirror_path: mirrorPath,
+        base_commit: baseCommit as never,
+        work_branch: BRANCH,
+        clone_path: dir,
+        author: AUTHOR,
+      });
+      // リテラルのファイルだけなら未追跡ではない
+      writeFileSync(path.join(dir, 'report[1].json'), '{}', 'utf8');
+      writeFileSync(path.join(dir, 'a*b.txt'), 'x', 'utf8');
+      assert.equal((await opCloneStatus(d2, { clone_path: dir })).untracked, false);
+      // パターンとして一致してしまう別名は、未追跡として数える
+      writeFileSync(path.join(dir, 'report1.json'), '{}', 'utf8');
+      assert.equal((await opCloneStatus(d2, { clone_path: dir })).untracked, true);
+      const res = await opDestroyClone(d2, { clone_path: dir, allow_uncommitted: false });
+      assert.equal(res.outcome, 'kept');
+      assert.equal(existsSync(path.join(dir, 'report1.json')), true);
+    });
+
+    it('指摘19: 読めない未追跡ディレクトリだけなら、破棄は kept・status_unknown（untracked は null）で、消さない', async () => {
+      const a = await makeClone();
+      const locked = path.join(a.dir, 'locked-dir');
+      mkdirSync(locked);
+      writeFileSync(path.join(locked, 'x'), 'x', 'utf8');
+      chmodSync(locked, 0o000);
+      try {
+        const res = await destroy(a.dir);
+        assert.equal(res.outcome, 'kept');
+        assert.equal(res.reason, 'status_unknown');
+        assert.equal(res.untracked, null);
+        assert.equal(existsSync(a.dir), true);
+        // clone-status 側は従来どおり未追跡ありとして扱う
+        assert.equal((await opCloneStatus(deps, { clone_path: a.dir })).untracked, true);
+      } finally {
+        chmodSync(locked, 0o700);
+      }
+    });
+  });
+
   describe('C-18: 場所ごとの作業中の印', () => {
     // 生きている別プロセス（試験が起こした子）
     async function liveChild(): Promise<{ pid: number; startedAt: string; stop: () => void }> {

@@ -1920,14 +1920,18 @@ async function inspectCloneForDestroy(deps: LauncherDeps, cloneReal: string): Pr
     if (index.hasUnmerged) {
       let untracked: boolean | null = null;
       try {
-        untracked = await hasUntrackedFiles(deps.gitRunner, deps.config, deps.userInfo, cloneReal);
+        untracked = await hasUntrackedFiles(deps.gitRunner, deps.config, deps.userInfo, cloneReal, {
+          strictUnreadable: true,
+        });
       } catch {
         untracked = null;
       }
       return { verdict: 'uncommitted', dirtyTracked: true, untracked };
     }
     const dirtyTracked = await hasTrackedDiff(deps.gitRunner, deps.config, deps.userInfo, cloneReal);
-    const untracked = await hasUntrackedFiles(deps.gitRunner, deps.config, deps.userInfo, cloneReal);
+    const untracked = await hasUntrackedFiles(deps.gitRunner, deps.config, deps.userInfo, cloneReal, {
+      strictUnreadable: true,
+    });
     return { verdict: dirtyTracked || untracked ? 'uncommitted' : 'clean', dirtyTracked, untracked };
   } catch {
     return unknown;
