@@ -26,6 +26,7 @@ import {
   type DrainRequestResult,
   type HubInstance,
   reportClonesAtStartup,
+  reportLegacyHoldsAtStartup,
   validateHubConfig,
 } from './hub.ts';
 import type { WorkerRuntime } from './jobs.ts';
@@ -618,6 +619,7 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
         }
       }
 
+      reportLegacyHoldsAtStartup(hub.db, options.startupOutput ?? ((line) => console.log(line)));
       // 起動係の一覧（clones）を1回だけ問い合わせ、台帳にない名前などを出す。失敗しても起動を続ける（Issue 51 の 2.1.4）
       await reportClonesAtStartup({
         db: hub.db,

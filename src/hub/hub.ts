@@ -70,6 +70,22 @@ export const STARTUP_LIST_TIMEOUT_MS = 10_000;
 // 契約の一覧の上限（2000件）まで名前を出す（指摘17）
 const STARTUP_LIST_NAME_LIMIT = 2000;
 
+// 版4への移行で作った保留（legacy_terminal）のうち、まだ解いていないものの件数を標準出力に出す（2.8。通知はしない。指摘14）
+export function reportLegacyHoldsAtStartup(db: DatabaseSync, log: (line: string) => void): void {
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM clones
+       WHERE status = 'discard_hold' AND hold_reason = 'legacy_terminal'
+         AND NOT (released_at IS NOT NULL AND released_hold_seq = hold_seq)`,
+    )
+    .get() as { n: number };
+  if (row.n > 0) {
+    log(
+      `起動時の作業クローン: 版4より前に終わったチケットのクローンが、破棄保留（legacy_terminal）で${row.n}件あります（通知はしていません。status で確かめ、示された discard-clone の行で保留を解くと、ハブが消します）`,
+    );
+  }
+}
+
 // ハブの起動のとき（写しの照合の後、待受けの前）に、起動係の一覧（clones）を1回だけ問い合わせ、
 // 台帳にない名前と、台帳で破棄済みの行と同じ名前を、数と名前で出す。消さない・通知しない。
 // 失敗・時間切れ・不正な応答では、その旨を1行出して、ハブの起動を続ける（Issue 51 の 2.1.4）

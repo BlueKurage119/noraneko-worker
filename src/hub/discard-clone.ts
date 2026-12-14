@@ -233,7 +233,12 @@ export interface HeldCloneView {
   released: boolean;
 }
 
-export function listHeldClones(db: DatabaseSync): HeldCloneView[] {
+// 版3の台帳（clones に status の欄がない）では、保留の欄はまだ無い。そのときは null を返す（status が版3でも停止の情報を出せるように）
+export function listHeldClones(db: DatabaseSync): HeldCloneView[] | null {
+  const cols = db.prepare('PRAGMA table_info(clones)').all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'status')) {
+    return null;
+  }
   const rows = db
     .prepare(
       `SELECT c.id AS id, c.hold_seq AS hold_seq, t.work_no AS work_no, c.path AS path, c.hold_reason AS reason,

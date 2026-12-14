@@ -940,7 +940,9 @@ export async function runStatusCommand(hubDirInput: string | null, deps?: Comman
     }
 
     // 破棄保留の作業クローン（Issue 51 の 2.8）。作業番号ごとに、保留をまとめて解く1行（今の組を埋めたもの）を添える
-    if (heldClones.length === 0) {
+    if (heldClones === null) {
+      lines.push('破棄保留の作業クローン: （台帳が版3のため、保留の欄はまだありません。版4への移行の後に出ます）');
+    } else if (heldClones.length === 0) {
       lines.push('破棄保留の作業クローン: なし');
     } else {
       lines.push(`破棄保留の作業クローン（${heldClones.length}件）:`);

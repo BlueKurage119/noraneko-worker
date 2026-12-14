@@ -19,6 +19,7 @@ import {
   hashToken,
   parseMainCliArgs,
   reportClonesAtStartup,
+  reportLegacyHoldsAtStartup,
   runDiscardCloneCommand,
   runStatusCommand,
   startMain,
@@ -1698,6 +1699,53 @@ describe('Issue 51 C-12・C-18：破棄保留と保留の解除、operation_in_p
       const cap4 = { out: [] as string[], err: [] as string[] };
       assert.equal(await runDiscardCloneCommand(v3, [{ id: 1, seq: 1 }], d(cap4)), 1);
       rmSync(v3, { recursive: true, force: true });
+    } finally {
+      await closeEnv(env);
+    }
+  });
+
+  it('指摘14: 版3の台帳でも status が停止の情報を出し（保留の欄は版4のみ）、起動時に移行した保留の件数が標準出力に出る', async () => {
+    const v3 = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'noraneko-i51-v3s-')));
+    try {
+      chmodSync(v3, 0o700);
+      writeFileSync(path.join(v3, 'hub-config.json'), JSON.stringify(makeTestConfig()), { mode: 0o600 });
+      const raw = new DatabaseSync(path.join(v3, 'ledger.db'));
+      for (const ddl of ledgerDdlV3()) raw.exec(ddl);
+      raw.exec('PRAGMA user_version = 3;');
+      raw.close();
+      chmodSync(path.join(v3, 'ledger.db'), 0o600);
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runStatusCommand(v3, {
+        uidDeps: testUidDeps,
+        out: (l) => out.push(l),
+        err: (l) => err.push(l),
+      });
+      assert.equal(code, 0, err.join('\n'));
+      const text = out.join('\n');
+      assert.match(text, /終了未確認: なし/);
+      assert.match(text, /台帳が版3のため/);
+    } finally {
+      rmSync(v3, { recursive: true, force: true });
+    }
+
+    const env = await makeEnv();
+    try {
+      const none: string[] = [];
+      reportLegacyHoldsAtStartup(env.hub.db, (l) => none.push(l));
+      assert.deepEqual(none, []);
+      const { workNo, buildPath } = await cancelledWithBuildClone(env);
+      accepted(await cancel(env, workNo));
+      await env.hub.jobs.drainJobs();
+      env.hub.db
+        .prepare(
+          "UPDATE clones SET status = 'discard_hold', discarded_at = NULL, hold_seq = 1, hold_at = ?, hold_reason = 'legacy_terminal' WHERE path = ?",
+        )
+        .run(env.clock.now(), buildPath);
+      const lines: string[] = [];
+      reportLegacyHoldsAtStartup(env.hub.db, (l) => lines.push(l));
+      assert.equal(lines.length, 1);
+      assert.match(lines[0] ?? '', /legacy_terminal.*1件/);
     } finally {
       await closeEnv(env);
     }
