@@ -70,6 +70,23 @@ const McpFileClone = z
   })
   .strict();
 
+// CLI の状態の問合せの引数の並び（Issue 51 の 2.1.5）。0〜8個、各要素は1〜64文字で NUL・改行を含まない
+const CliStatusArgs = z
+  .array(
+    z
+      .string()
+      .min(1)
+      .max(64)
+      .refine((a) => !a.includes('\0') && !a.includes('\n') && !a.includes('\r'), 'NUL・改行を含められません'),
+  )
+  .max(8);
+
+const CliStatusQueries = z
+  .object({
+    version: CliStatusArgs.optional(),
+  })
+  .strict();
+
 const ModelString = z.string().regex(MODEL_PATTERN, 'モデル名の形式が不正です');
 
 export const LauncherConfigSchema = z
@@ -129,6 +146,16 @@ export const LauncherConfigSchema = z
       })
       .strict(),
     check_executables: z.array(NonEmptyAbsPath),
+    // CLI の状態の問合せで許す引数の並び（省略可。省略すると cli-status はすべて precondition になる）
+    cli_status: z
+      .object({
+        claude: CliStatusQueries.optional(),
+        codex: CliStatusQueries.optional(),
+        copilot: CliStatusQueries.optional(),
+        agy: CliStatusQueries.optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 

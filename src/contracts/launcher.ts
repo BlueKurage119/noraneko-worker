@@ -20,6 +20,9 @@ export const LauncherOperationName = z.enum([
 ]);
 export type LauncherOperationName = z.infer<typeof LauncherOperationName>;
 
+// 同じ場所で前の操作が続いているときの precondition の文に入れる印（Issue 51 の 2.1.9）。ハブは文の包含で見分ける
+export const OPERATION_IN_PROGRESS = 'operation_in_progress';
+
 // 起動係のエラー区分（6.2）
 export const LauncherErrorCode = z.enum([
   'invalid_input',

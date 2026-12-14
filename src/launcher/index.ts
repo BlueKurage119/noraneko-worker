@@ -8,11 +8,15 @@ import { currentUserEnvInfo, LauncherOpError, type UserEnvInfo, type ValidatedLa
 import { defaultGitRunner, type GitRunner } from './git.ts';
 import {
   type LauncherDeps,
+  opCliStatus,
   opCloneStatus,
   opCreateClone,
+  opDestroyClone,
   opKillProcessGroup,
   opLaunchCli,
+  opList,
   opMakeDeliveryCommit,
+  opRebuildClone,
   opRunChecks,
   opVerifyAccess,
   opVerifyInstructions,
@@ -117,6 +121,18 @@ export async function dispatchStandardOperation(
       break;
     case 'verify-access':
       result = await opVerifyAccess(deps, validatedReq as Parameters<typeof opVerifyAccess>[1]);
+      break;
+    case 'rebuild-clone':
+      result = await opRebuildClone(deps, validatedReq as Parameters<typeof opRebuildClone>[1]);
+      break;
+    case 'destroy-clone':
+      result = await opDestroyClone(deps, validatedReq as Parameters<typeof opDestroyClone>[1]);
+      break;
+    case 'list':
+      result = await opList(deps, validatedReq as Parameters<typeof opList>[1]);
+      break;
+    case 'cli-status':
+      result = await opCliStatus(deps, validatedReq as Parameters<typeof opCliStatus>[1]);
       break;
   }
   return LauncherResultSchema[op].parse(result);

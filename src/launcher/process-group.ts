@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import path from 'node:path';
-import type { KillProcessGroupResult } from '../contracts/launcher.ts';
+import type { KillProcessGroupResult, ProcessGroupListEntry } from '../contracts/launcher.ts';
 import { LauncherOpError } from './config.ts';
 
 export interface ProcessInfo {
@@ -267,4 +267,23 @@ export async function terminateDirectProcessGroup(
 
 export function resolveGroupChildPath(): string {
   return path.join(import.meta.dirname, 'group-child.ts');
+}
+
+// 同じ UID のプロセスをプロセスグループごとにまとめる（Issue 51 の 2.1.4）。コマンド行・引数は読まない
+export function summarizeProcessGroups(procs: readonly ProcessInfo[], uid: number): ProcessGroupListEntry[] {
+  const groups = new Map<number, { count: number; leaderStartedAt: string | null }>();
+  for (const p of procs) {
+    if (p.uid !== uid) {
+      continue;
+    }
+    const g = groups.get(p.pgid) ?? { count: 0, leaderStartedAt: null };
+    g.count += 1;
+    if (p.pid === p.pgid) {
+      g.leaderStartedAt = p.lstart;
+    }
+    groups.set(p.pgid, g);
+  }
+  return [...groups.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([pgid, g]) => ({ pgid, leader_started_at: g.leaderStartedAt, process_count: g.count }));
 }

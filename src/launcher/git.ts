@@ -293,3 +293,82 @@ export async function revParseCommit(
   }
   return parsed.data;
 }
+
+// 未追跡のファイルが1つでもあるか（Issue 51 の 2.1.6）。
+// --exclude-standard は使わない：クローンの中の .gitignore だけに従い、.git/info/exclude には従わない。
+// ハブが書き出すファイル（write_file.clone の相対パス）は、名前を指定して除外する。名前は使わず有無だけを返す
+export async function hasUntrackedFiles(
+  runner: GitRunner,
+  config: ValidatedLauncherConfig,
+  userInfo: UserEnvInfo,
+  cloneReal: string,
+): Promise<boolean> {
+  const excludes = config.raw.write_file.clone.map((rel) => `--exclude=/${rel}`);
+  const res = await runGit(
+    runner,
+    config,
+    userInfo,
+    [
+      'ls-files',
+      '--others',
+      '--exclude-per-directory=.gitignore',
+      ...excludes,
+      '--directory',
+      '--no-empty-directory',
+      '-z',
+    ],
+    { repoDir: cloneReal },
+  );
+  if (res.code !== 0) {
+    throw new LauncherOpError('git_failed', '未追跡ファイルの確認に失敗しました');
+  }
+  // 読めないディレクトリ（担当が権限を外した未追跡のディレクトリ）は、中身を見られないので未追跡ありとして扱う
+  return res.stdout.length > 0 || res.stderr.toString('utf8').includes('could not open directory');
+}
+
+export interface IndexInspection {
+  // インデックスにサブモジュール（モード 160000）がある
+  readonly hasSubmodule: boolean;
+  // assume-unchanged 又は skip-worktree の印のある項目がある（変更が差分の検査に出ない）
+  readonly hasHiddenChangeMark: boolean;
+  // 未マージの項目がある
+  readonly hasUnmerged: boolean;
+}
+
+// インデックスを読み、差分を正しく判定できない構成を調べる（Issue 51 の 2.1.6。破棄の前だけで使う）
+export async function inspectIndex(
+  runner: GitRunner,
+  config: ValidatedLauncherConfig,
+  userInfo: UserEnvInfo,
+  cloneReal: string,
+): Promise<IndexInspection> {
+  const res = await runGit(runner, config, userInfo, ['ls-files', '-s', '-v', '-z'], { repoDir: cloneReal });
+  if (res.code !== 0) {
+    throw new LauncherOpError('git_failed', 'インデックスを読めません');
+  }
+  let hasSubmodule = false;
+  let hasHiddenChangeMark = false;
+  let hasUnmerged = false;
+  for (const entry of res.stdout.toString('utf8').split('\0')) {
+    if (entry.length === 0) {
+      continue;
+    }
+    // 形：<印> <モード> <ハッシュ> <ステージ>\t<パス>
+    const tab = entry.indexOf('\t');
+    const head = (tab === -1 ? entry : entry.slice(0, tab)).split(' ');
+    const tag = head[0] ?? '';
+    const mode = head[1] ?? '';
+    const stage = head[3] ?? '';
+    if (mode === '160000') {
+      hasSubmodule = true;
+    }
+    // -v の印：小文字は assume-unchanged、S・s は skip-worktree
+    if (tag === 'S' || (tag.length === 1 && tag >= 'a' && tag <= 'z')) {
+      hasHiddenChangeMark = true;
+    }
+    if (stage !== '0') {
+      hasUnmerged = true;
+    }
+  }
+  return { hasSubmodule, hasHiddenChangeMark, hasUnmerged };
+}
