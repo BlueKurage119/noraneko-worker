@@ -3,11 +3,8 @@
 import { writeFileSync } from 'node:fs';
 
 const op = process.argv[process.argv.length - 1];
-let input = '';
 process.stdin.setEncoding('utf8');
-process.stdin.on('data', (c) => {
-  input += c;
-});
+process.stdin.on('data', () => {});
 process.stdin.on('end', () => {
   if (process.env.FAKE_LAUNCHER_PID_FILE) {
     writeFileSync(process.env.FAKE_LAUNCHER_PID_FILE, String(process.pid));
