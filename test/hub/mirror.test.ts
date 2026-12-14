@@ -248,6 +248,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
           setup: () => void;
           expectedOp: string;
           expectedCondition: string;
+          expectedState?: string;
           checkDetail?: (d: Record<string, unknown>) => void;
         }[] = [
           {
@@ -328,6 +329,8 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
             },
             expectedOp: 'send_to_mirror',
             expectedCondition: 'mirror_send_failed',
+            // Issue 51 の 2.9：状態遷移による予約の、写しへの送付の失敗は一時停止にする
+            expectedState: 'paused',
           },
         ];
 
@@ -390,7 +393,7 @@ describe('M1-1 ハブの本線の写し受け入れテスト（自動09〜13）'
           const ticketAfter = hub.db.prepare('SELECT state FROM tickets WHERE id = ?').get(ticketRow.id) as {
             state: string;
           };
-          assert.equal(ticketAfter.state, 'opened');
+          assert.equal(ticketAfter.state, fc.expectedState ?? 'opened');
 
           const rejLog = hub.db
             .prepare(

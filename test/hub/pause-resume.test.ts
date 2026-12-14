@@ -35,6 +35,7 @@ import {
   type LaunchedWorkerRecord,
   makeTestConfig,
 } from './fakes.ts';
+import { CLONES_V3_DDL } from './legacy-ledger.ts';
 
 // Issue 28（一時停止からの再開、取消し、A-14e）の受け入れ試験 B-01〜B-22
 
@@ -1114,7 +1115,10 @@ describe('Issue 28 B-02〜B-06: 一時停止の判子と、起動を止める処
       assert.equal(approvalCount(env, 'resume_command'), 1);
       assert.equal(
         conditionOf(
-          await env.hub.stamps.submitResume({ ...rInput, shown_clones: [{ phase: 'build', dirty: true }] }, SESS),
+          await env.hub.stamps.submitResume(
+            { ...rInput, shown_clones: [{ phase: 'build', dirty: true, untracked: false }] },
+            SESS,
+          ),
         ),
         'idempotency_conflict',
       );
@@ -1406,7 +1410,7 @@ describe('Issue 28 B-07〜B-12: 再開の判子', () => {
         assert.notEqual(input.shown_clones.find((c) => c.phase === 'build')?.dirty, v.dirty, v.name);
         const summary = noticeSummaries(env, workNo, '監督の指令で再開しました')[0] ?? '';
         assert.ok(summary.includes(`追跡済みファイルの未コミット差分：`), summary);
-        assert.ok(summary.includes(`製造の枠：${v.word}`), `${v.name}: ${summary}`);
+        assert.ok(summary.includes(`製造の枠：追跡済みファイルの未コミット差分：${v.word}`), `${v.name}: ${summary}`);
         // 宛先は統括担当と監督の両方
         assert.equal(noticeCount(env, workNo, '監督の指令で再開しました'), 1, v.name);
       } finally {
@@ -1417,7 +1421,7 @@ describe('Issue 28 B-07〜B-12: 再開の判子', () => {
 });
 
 describe('Issue 28 B-13〜B-14: 取消しの判子', () => {
-  it('B-13: 製造中の取消しで起動が止まり、作業クローンは残る。一時停止中のチケットにも成立する', async () => {
+  it('B-13: 製造中の取消しで起動が止まり、作業クローンは破棄される（台帳の行は残る）。一時停止中のチケットにも成立する', async () => {
     const env = await makeEnv();
     try {
       const { workNo, build } = await toBuilding(env);
@@ -1434,21 +1438,17 @@ describe('Issue 28 B-13〜B-14: 取消しの判子', () => {
       assert.equal(approvalCount(env, 'cancel'), 1);
       await env.hub.jobs.drainJobs();
       assert.equal(launchById(env, build.launchId).end_reason, 'killed');
-      assert.equal(
-        (env.hub.db.prepare('SELECT COUNT(*) AS n FROM clones WHERE discarded_at IS NOT NULL').get() as { n: number })
-          .n,
-        0,
-      );
-      // 元のクローンの行は残っている（行の数が変わらず、どれも discarded_at が NULL）
+      // Issue 51 の 2.6：担当の終了の後に作業クローンは破棄される。台帳の行は消えない（行の数が変わらず、どれも discarded）
       assert.equal((env.hub.db.prepare('SELECT COUNT(*) AS n FROM clones').get() as { n: number }).n, cloneRowsBefore);
       assert.equal(
-        (env.hub.db.prepare('SELECT COUNT(*) AS n FROM clones WHERE discarded_at IS NULL').get() as { n: number }).n,
+        (env.hub.db.prepare("SELECT COUNT(*) AS n FROM clones WHERE status = 'discarded'").get() as { n: number }).n,
         cloneRowsBefore,
       );
       assert.equal(noticeCount(env, workNo, '監督の指令で取り消しました'), 1);
       assert.ok(
         noticeSummaries(env, workNo, '監督の指令で取り消しました')[0]?.includes('追跡済みファイルの未コミット差分'),
       );
+      assert.ok(noticeSummaries(env, workNo, '監督の指令で取り消しました')[0]?.includes('未追跡のファイル'));
       assert.equal(launchesOf(env, workNo).length, launchesBefore);
     } finally {
       await closeEnv(env);
@@ -1488,20 +1488,18 @@ describe('Issue 28 B-15〜B-16: 作業クローンの作成の拒否での一時
   for (const phase of ['build', 'design'] as const) {
     it(`B-15: 状態遷移による予約（${phase}）で作成が拒否されると一時停止になり、片付けの後の再開でやり直せる`, async () => {
       const env = await makeEnv();
-      env.launcher.strictClonePaths = true;
       try {
         const workNo = await openTicket(env);
         const state = phase === 'design' ? 'opened' : 'building';
-        const clonePathOf = (slotId: number) => path.posix.join(`${env.tmpDir}/clones`, workNo, `${slotId}`);
         if (phase === 'design') {
-          // 設計の枠は、新しい台帳では枠 1
-          env.launcher.occupiedClonePaths.add(clonePathOf(1));
+          // 設計の枠は、新しい台帳では枠 1。作成は「既に存在」で拒否される
+          env.launcher.refuseCreateClone = true;
           await proposeRoster(env, workNo);
           assert.equal(slotIdOf(env, workNo, 'design'), 1);
         } else {
           await proposeRoster(env, workNo);
           await deliverDesign(env, workNo);
-          env.launcher.occupiedClonePaths.add(clonePathOf(slotIdOf(env, workNo, 'build')));
+          env.launcher.refuseCreateClone = true;
           await approveDesign(env, workNo);
         }
         const slotPhase = phase;
@@ -1515,7 +1513,7 @@ describe('Issue 28 B-15〜B-16: 作業クローンの作成の拒否での一時
         assert.equal(noticeCount(env, workNo, 'チケットを一時停止しました（理由：cli_failure'), 1);
         const failedPath = env.launcher.calls.filter((c) => c.op === 'createClone').at(-1)?.detail?.clone_path;
 
-        // ② 占有を残したまま再開すると、もう一度同じ場所が選ばれて拒否され、一時停止に戻る
+        // ② 拒否が続いたまま再開すると、（別の名前で）もう一度拒否され、一時停止に戻る
         const res2 = accepted(await resumeWithCheck(env, workNo));
         assert.equal(res2.launch_scheduled, true);
         await env.hub.jobs.drainJobs();
@@ -1523,11 +1521,20 @@ describe('Issue 28 B-15〜B-16: 作業クローンの作成の拒否での一時
         assert.equal(t2.state, 'paused');
         assert.equal(t2.pause_reasons_json, '["cli_failure"]');
         assert.equal(launchesOfPhase(env, workNo, slotPhase).length, 0);
-        assert.equal(env.launcher.calls.filter((c) => c.op === 'createClone').at(-1)?.detail?.clone_path, failedPath);
+        // Issue 51 の 2.3 の 1：名前は試みのたびに変わる（前の試みの場所とは重ならない）
+        assert.notEqual(
+          env.launcher.calls.filter((c) => c.op === 'createClone').at(-1)?.detail?.clone_path,
+          failedPath,
+        );
+        assert.equal(
+          (env.hub.db.prepare("SELECT COUNT(*) AS n FROM clones WHERE status = 'create_failed'").get() as { n: number })
+            .n,
+          2,
+        );
         assert.equal(transitionCount(env, workNo, 20, 'hub_pause'), 2);
 
-        // ③ 占有を外して（監督の片付け）再開すると、起動記録ができる
-        env.launcher.occupiedClonePaths.clear();
+        // ③ 拒否が解けた後に再開すると、ハブ機の片付けなしに、起動記録ができる
+        env.launcher.refuseCreateClone = false;
         const res3 = accepted(await resumeWithCheck(env, workNo));
         assert.equal(res3.launch_scheduled, true);
         await env.hub.jobs.drainJobs();
@@ -1961,6 +1968,16 @@ describe('Issue 28 B-19〜B-21: ハブの再起動の後（Issue 50 の凍結撤
           started_at      TEXT NOT NULL,
           ended_at        TEXT
         ) STRICT;
+        UPDATE launches SET clone_id = (
+          SELECT MAX(c2.id) FROM clones c2 WHERE c2.slot_id = (SELECT c1.slot_id FROM clones c1 WHERE c1.id = launches.clone_id)
+        );
+        CREATE TABLE clones_keep AS
+          SELECT id, slot_id, path, owner_user, base_commit, COALESCE(created_at, requested_at) AS created_at, discarded_at
+          FROM clones WHERE id IN (SELECT MAX(id) FROM clones GROUP BY slot_id);
+        DROP TABLE clones;
+        ${CLONES_V3_DDL}
+        INSERT INTO clones SELECT * FROM clones_keep;
+        DROP TABLE clones_keep;
         PRAGMA user_version = 2;
         PRAGMA foreign_keys = ON;
       `);

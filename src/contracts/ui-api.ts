@@ -204,11 +204,13 @@ export const StateShownTarget = z
   .strict();
 export type StateShownTarget = z.infer<typeof StateShownTarget>;
 
-// 枠ごとの、作業クローンの追跡済みファイルの未コミット差分（true あり、false なし、null 不明）
+// 枠ごとの、作業クローンの追跡済みファイルの未コミット差分（dirty）と未追跡のファイル（untracked）。
+// true あり、false なし、null 不明（確かめられない）。ファイル名と中身は出さない（Issue 51 の 2.10）
 export const CloneDirtyView = z
   .object({
     phase: Phase,
     dirty: z.boolean().nullable(),
+    untracked: z.boolean().nullable(),
   })
   .strict();
 export type CloneDirtyView = z.infer<typeof CloneDirtyView>;

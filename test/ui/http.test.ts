@@ -978,14 +978,14 @@ describe('Issue 28 B-22: 一時停止・再開・取消しの判子の API', () 
     idempotency_key: 'idem-resume-0001',
     work_no: WORK_NO,
     shown_target: { state: 'paused', last_transition_seq: 4 },
-    shown_clones: [{ phase: 'build', dirty: false }],
+    shown_clones: [{ phase: 'build', dirty: false, untracked: false }],
   };
   const cancelBody = {
     idempotency_key: 'idem-cancel-0001',
     work_no: WORK_NO,
     shown_target: { state: 'designing', last_transition_seq: 3 },
     reason: '試験の取消し',
-    shown_clones: [{ phase: 'design', dirty: null }],
+    shown_clones: [{ phase: 'design', dirty: null, untracked: null }],
   };
   const postPaths = ['/api/stamps/pause', '/api/stamps/resume', '/api/stamps/cancel'] as const;
   const bodies: Record<(typeof postPaths)[number], unknown> = {
@@ -1125,9 +1125,9 @@ describe('Issue 28 B-22: 一時停止・再開・取消しの判子の API', () 
       const check = await get(`/api/tickets/${WORK_NO}/stamp-check`);
       assert.equal(check.status, 200);
       const checkJson = check.json<{
-        hub: { clones: Array<{ phase: string; dirty: boolean | null }>; frozen: boolean };
+        hub: { clones: Array<{ phase: string; dirty: boolean | null; untracked: boolean | null }>; frozen: boolean };
       }>();
-      assert.deepEqual(checkJson.hub.clones, [{ phase: 'build', dirty: false }]);
+      assert.deepEqual(checkJson.hub.clones, [{ phase: 'build', dirty: false, untracked: false }]);
       assert.equal(checkJson.hub.frozen, false);
       assert.deepEqual(fake.getStampCheckCalls, [WORK_NO]);
 

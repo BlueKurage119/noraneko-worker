@@ -60,6 +60,12 @@ export interface LauncherCallOptions {
 // 時間切れの結果の文（区分は internal）。ハブは文の一致で時間切れを見分ける
 export const LAUNCHER_TIMEOUT_MESSAGE = '起動係の応答が時間切れです';
 
+// ポートが作った通信の失敗（実行できない・応答なし・時間切れ・不正な応答）か。ポートの文はすべて「起動係の」で始まる。
+// 起動係自身の拒否（区分 internal を含む）と見分けるのに使う（Issue 51 の 2.3 の 2）
+export function isLauncherCommunicationFailure(error: { code: string; message: string }): boolean {
+  return error.code === 'internal' && error.message.startsWith('起動係の');
+}
+
 // launch-cli の失敗時にハブへ返す終了確認結果（Issue 50 の 2.3）
 export type LaunchStopOutcome =
   | { status: 'stopped' }

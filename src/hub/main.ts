@@ -20,7 +20,13 @@ import {
   writeHubPidFile,
 } from './control.ts';
 import { type ReservedMcpServer, reserveMcpPort } from './http.ts';
-import { createHub, type DrainRequestResult, type HubInstance, validateHubConfig } from './hub.ts';
+import {
+  createHub,
+  type DrainRequestResult,
+  type HubInstance,
+  reportClonesAtStartup,
+  validateHubConfig,
+} from './hub.ts';
 import type { WorkerRuntime } from './jobs.ts';
 import {
   assertOwnedAndMode,
@@ -57,6 +63,8 @@ export interface StartMainOptions {
   uidDeps?: UidLookupDeps;
   inspectProcess?: (pid: number) => OsProcessInfo | null;
   shouldAbortStart?: () => boolean;
+  // 起動のときの作業クローンの一覧の出力先（省略時は標準出力。Issue 51 の 2.1.4）
+  startupOutput?: (line: string) => void;
 }
 
 export interface MainHandle {
@@ -608,6 +616,14 @@ export async function startMain(options: StartMainOptions = {}): Promise<MainHan
           throw new Error(`写しと監督のリポジトリの権限が要件を満たしません (${project.name}): ${reasons.join('、')}`);
         }
       }
+
+      // 起動係の一覧（clones）を1回だけ問い合わせ、台帳にない名前などを出す。失敗しても起動を続ける（Issue 51 の 2.1.4）
+      await reportClonesAtStartup({
+        db: hub.db,
+        launcher,
+        clonesDir: workerRuntime.clonesDir,
+        log: options.startupOutput ?? ((line) => console.log(line)),
+      });
 
       // 付随ファイルの権限も 0600 に保つ
       for (const target of dbFiles) {

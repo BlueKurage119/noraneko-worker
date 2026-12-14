@@ -376,10 +376,12 @@ describe('Issue 50 C-01〜C-02：起動時の照合と再開・凍結撤去', ()
           (r1.hub.db.prepare('SELECT COUNT(*) AS c FROM launch_end_unconfirmed').get() as { c: number }).c,
           5,
         );
+        // クローンの保持：取消し済みの E の分だけが、担当の終了の後の片付けで破棄済みになる（Issue 51 の 2.6）。
+        // 終了未確認の起動があるチケットのクローンは、終了確認まで破棄しない
         assert.equal(
           (r1.hub.db.prepare('SELECT COUNT(*) AS c FROM clones WHERE discarded_at IS NOT NULL').get() as { c: number })
             .c,
-          0,
+          1,
         );
         const wBWake = r1.hub.db
           .prepare(
@@ -1341,7 +1343,7 @@ describe('Issue 50 C-03：確定の境界（準備完了後・起動行確定前
     }
   });
 
-  it('C-03: 準備完了後・起動行確定前の中断で、同じ場所に準備物が残っていれば、起動せず一時停止（cli_failure）し、起動行を作らない', async () => {
+  it('C-03: 準備完了後・起動行確定前の中断では、新しい名前で作り直して起動まで進み、前の準備物の行は superseded で残る', async () => {
     const env = await createRestartableEnv();
     let release: () => void = () => undefined;
     try {
@@ -1354,14 +1356,17 @@ describe('Issue 50 C-03：確定の境界（準備完了後・起動行確定前
       const r = reopenHubRaw(env, { launcher: next });
       try {
         await r.hub.jobs.drainJobs();
-        assert.equal(next.launched.length, 0);
-        assert.equal((r.hub.db.prepare('SELECT COUNT(*) AS n FROM launches').get() as { n: number }).n, 0);
+        // Issue 51 の 2.3 の 1・2.4：名前は試みのたびに変わるので、前の準備物と重ならず拒否されない
+        assert.equal(next.launched.length, 1);
         const t = r.hub.db.prepare('SELECT state, pause_reasons_json FROM tickets WHERE work_no = ?').get(workNo) as {
           state: string;
           pause_reasons_json: string;
         };
-        assert.equal(t.state, 'paused');
-        assert.deepEqual(JSON.parse(t.pause_reasons_json), ['cli_failure']);
+        assert.notEqual(t.state, 'paused');
+        const statuses = (
+          r.hub.db.prepare('SELECT status FROM clones ORDER BY id ASC').all() as Array<{ status: string }>
+        ).map((x) => x.status);
+        assert.deepEqual(statuses, ['superseded', 'active']);
       } finally {
         await r.hub.close();
       }

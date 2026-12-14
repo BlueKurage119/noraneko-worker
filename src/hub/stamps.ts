@@ -67,6 +67,18 @@ export interface StampServiceDeps {
 // 投稿・通知の要約に載せる理由は、先頭から200字（符号位置）までとし、超える分は切って末尾に「…」を付ける。
 // 全文は承認記録の入力に残る（Issue 28 の 2.2、2.5）
 const REASON_CLIP_LENGTH = 200;
+// 再開の通知の、作業クローンの扱いの文。枠の種類で言い分ける（Issue 51 の 2.10。判断2 の案 A）
+function resumeCloneNote(views: readonly CloneDirtyView[]): string {
+  const notes: string[] = [];
+  if (views.length === 0 || views.some((v) => v.phase !== 'accept')) {
+    notes.push('未コミット差分は新しい起動へ引き継がれません。前の作業クローンは残し、完了・取消しのときに破棄します');
+  }
+  if (views.some((v) => v.phase === 'accept')) {
+    notes.push('検収の作業クローンは、次の起動のときに作り直し、残っていた変更は捨てます（有無だけを記録します）');
+  }
+  return notes.join('。');
+}
+
 function clipReason(reason: string): string {
   const chars = [...reason];
   return chars.length <= REASON_CLIP_LENGTH ? reason : `${chars.slice(0, REASON_CLIP_LENGTH).join('')}…`;
@@ -812,26 +824,31 @@ export class HubStampService implements StampService {
 
   // ---- 一時停止・再開・取消しの判子（Issue 28） ----
 
-  // 作業クローンの追跡済みファイルの未コミット差分を、枠ごとに起動係へ問い合わせる（トランザクションの外で呼ぶ）
+  // 作業クローンの追跡済みファイルの未コミット差分と未追跡のファイルを、枠ごとに起動係へ問い合わせる（トランザクションの外で呼ぶ）。
+  // 最新の編成の枠ごとに、その枠の今のクローン（status = 'active'）だけを見る（Issue 51 の 2.10）
   private async collectCloneViews(ticketId: number): Promise<CloneDirtyView[]> {
     const latest = getLatestRosterWithSlots(this.deps.db, ticketId);
     if (latest === null) return [];
     const views: CloneDirtyView[] = [];
     for (const slot of latest.slots) {
-      const raw = this.deps.db.prepare('SELECT * FROM clones WHERE slot_id = ? AND discarded_at IS NULL').get(slot.id);
+      const raw = this.deps.db.prepare("SELECT * FROM clones WHERE slot_id = ? AND status = 'active'").get(slot.id);
       if (raw === undefined) {
-        views.push({ phase: slot.phase, dirty: null });
+        views.push({ phase: slot.phase, dirty: null, untracked: null });
         continue;
       }
       const clone = CloneRow.parse(raw);
       let dirty: boolean | null = null;
+      let untracked: boolean | null = null;
       try {
         const res = await this.deps.launcher.cloneStatus({ clone_path: clone.path });
         dirty = res.ok ? res.result.dirty_tracked : null;
+        // 古い起動係の応答は untracked を持たない。確かめられないものとして扱う
+        untracked = res.ok ? (res.result.untracked ?? null) : null;
       } catch {
         dirty = null;
+        untracked = null;
       }
-      views.push({ phase: slot.phase, dirty });
+      views.push({ phase: slot.phase, dirty, untracked });
     }
     return views;
   }
@@ -1223,7 +1240,10 @@ export class HubStampService implements StampService {
   private dirtyWords(views: readonly CloneDirtyView[]): string {
     if (views.length === 0) return '作業クローンなし';
     return views
-      .map((v) => `${phaseLabel[v.phase]}の枠：${v.dirty === true ? 'あり' : v.dirty === false ? 'なし' : '不明'}`)
+      .map(
+        (v) =>
+          `${phaseLabel[v.phase]}の枠：追跡済みファイルの未コミット差分：${v.dirty === true ? 'あり' : v.dirty === false ? 'なし' : '不明'}、未追跡のファイル：${v.untracked === true ? 'あり' : v.untracked === false ? 'なし' : '確かめられない'}`,
+      )
       .join('、');
   }
 
@@ -1464,14 +1484,26 @@ export class HubStampService implements StampService {
           authorKind: 'hub',
           authorRef: 'hub',
           to: ['orchestrator', 'supervisor'],
-          summary: `作業番号 ${ticket.work_no}：監督の指令で取り消しました（理由：${clipReason(reason)}）。止める起動：${this.launchIdsWords(stopIds)}。追跡済みファイルの未コミット差分：${this.dirtyWords(checkedClones)}。作業クローンと作業ブランチは残しています${bootNote}`,
+          summary: `作業番号 ${ticket.work_no}：監督の指令で取り消しました（理由：${clipReason(reason)}）。止める起動：${this.launchIdsWords(stopIds)}。作業クローンの状態：${this.dirtyWords(checkedClones)}。作業クローンは、担当の終了の後に、前の世代も含めて破棄します。未コミットの差分・未追跡のファイルがあるものは破棄保留にして知らせます。本線の作業ブランチは残します${bootNote}`,
           refs: [],
           at,
         });
         return {
           out: { state: 'cancelled', transition_no: 24, approval_record_seq: rec.seq, stopping_launch_ids: stopIds },
           approvalRecordSeq: rec.seq,
-          after: () => this.deps.jobs.stopTicketLaunches(ticket.id),
+          after: () => {
+            this.deps.jobs.stopTicketLaunches(ticket.id);
+            // 取消しでも、本線の写しのそのチケットの参照を消す。担当の終了も、作業クローンの破棄も待たない（Issue 51 の 2.7）
+            const projectRaw = this.deps.db.prepare('SELECT * FROM projects WHERE id = ?').get(ticket.project_id);
+            if (projectRaw !== undefined) {
+              this.deps.jobs.scheduleMirrorCleanup({
+                ticketId: ticket.id,
+                workNo: ticket.work_no,
+                repoPath: ProjectRow.parse(projectRaw).repo_path,
+                kind: 'cancelled',
+              });
+            }
+          },
         };
       },
     });
@@ -1611,7 +1643,7 @@ export class HubStampService implements StampService {
           authorKind: 'hub',
           authorRef: 'hub',
           to: ['orchestrator', 'supervisor'],
-          summary: `作業番号 ${ticket.work_no}：監督の指令で再開しました。戻った状態：${stateLabel[backTo]}。追跡済みファイルの未コミット差分：${this.dirtyWords(checkedClones)}。起動の予約：${scheduledLaunch ? 'あり' : 'なし'}${followupSummaryNote}。未コミット差分は新しい起動へ引き継がれません。前の作業クローンは残っています`,
+          summary: `作業番号 ${ticket.work_no}：監督の指令で再開しました。戻った状態：${stateLabel[backTo]}。作業クローンの状態：${this.dirtyWords(checkedClones)}。起動の予約：${scheduledLaunch ? 'あり' : 'なし'}${followupSummaryNote}。${resumeCloneNote(checkedClones)}`,
           refs: [],
           at,
         });

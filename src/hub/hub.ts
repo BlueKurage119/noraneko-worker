@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { HubConfig, IsoTime, Sha256Hex, WorkNo } from '../contracts/common.ts';
 import { type CliKind, type PauseReason, type Phase, phaseLabel, stateLabel } from '../contracts/domain.ts';
@@ -12,7 +13,7 @@ import {
   RosterSlotRow,
   TicketRow,
 } from '../contracts/ledger-schema.ts';
-import type { HubGitPort, LauncherPort, StampService } from '../contracts/ports.ts';
+import { type HubGitPort, LAUNCHER_TIMEOUT_MESSAGE, type LauncherPort, type StampService } from '../contracts/ports.ts';
 import {
   type AuthenticatedCaller,
   evaluateLaunchValidity,
@@ -35,7 +36,8 @@ import {
   removeOwnHubPidFile,
   verifyRunningHubProcess,
 } from './control.ts';
-import { HubEvents } from './events.ts';
+import { buildHoldNoticeText, markCloneHold } from './discard-clone.ts';
+import { HubEvents, insertSupervisorNotice } from './events.ts';
 import { cancelTicketPendingReservationsAndWakes, recordDeliveryFollowupFailed } from './followups.ts';
 import { type McpHttpServer, type ReservedMcpServer, startMcpHttpServer } from './http.ts';
 import { JobCoordinator, type WorkerRuntime } from './jobs.ts';
@@ -63,6 +65,80 @@ function getOwnProcessStartedAt(pid: number): string {
   return 'unknown';
 }
 
+// ハブの起動のときの作業クローンの一覧の問合せの待ち時間の上限（Issue 51 の 2.1.4）
+export const STARTUP_LIST_TIMEOUT_MS = 10_000;
+const STARTUP_LIST_NAME_LIMIT = 50;
+
+// ハブの起動のとき（写しの照合の後、待受けの前）に、起動係の一覧（clones）を1回だけ問い合わせ、
+// 台帳にない名前と、台帳で破棄済みの行と同じ名前を、数と名前で出す。消さない・通知しない。
+// 失敗・時間切れ・不正な応答では、その旨を1行出して、ハブの起動を続ける（Issue 51 の 2.1.4）
+export async function reportClonesAtStartup(params: {
+  db: DatabaseSync;
+  launcher: LauncherPort;
+  clonesDir: string;
+  log: (line: string) => void;
+}): Promise<void> {
+  const { db, launcher, clonesDir, log } = params;
+  let res: Awaited<ReturnType<LauncherPort['list']>>;
+  try {
+    res = await launcher.list({ kind: 'clones' }, { timeoutMs: STARTUP_LIST_TIMEOUT_MS });
+  } catch {
+    log('起動時の作業クローンの一覧: 起動係の呼出しが例外で終わったため、台帳との照合を行いません');
+    return;
+  }
+  if (!res.ok) {
+    if (res.error.message === LAUNCHER_TIMEOUT_MESSAGE) {
+      log(
+        `起動時の作業クローンの一覧: 起動係の応答が時間切れ（${STARTUP_LIST_TIMEOUT_MS / 1000}秒）のため、台帳との照合を行いません`,
+      );
+    } else {
+      log(`起動時の作業クローンの一覧: 取得に失敗したため、台帳との照合を行いません（${res.error.code}）`);
+    }
+    return;
+  }
+  if (res.result.kind !== 'clones') {
+    log('起動時の作業クローンの一覧: 応答の種類が不正なため、台帳との照合を行いません');
+    return;
+  }
+  const rows = db.prepare('SELECT path, status FROM clones').all() as Array<{ path: string; status: string }>;
+  const known = new Set<string>();
+  const discarded = new Set<string>();
+  for (const r of rows) {
+    const rel = path.posix.relative(clonesDir, r.path);
+    (r.status === 'discarded' ? discarded : known).add(rel);
+  }
+  const notInLedger: string[] = [];
+  const discardedButPresent: string[] = [];
+  for (const entry of res.result.entries) {
+    if (known.has(entry.name)) continue;
+    if (discarded.has(entry.name)) {
+      discardedButPresent.push(entry.name);
+    } else {
+      notInLedger.push(entry.name);
+    }
+  }
+  const truncated = res.result.truncated;
+  const total = truncated ? `${res.result.entries.length}件以上（打切り）` : `${res.result.entries.length}件`;
+  const atLeast = truncated ? '少なくとも ' : '';
+  const names = (list: readonly string[]): string =>
+    list.length === 0
+      ? ''
+      : `：${list.slice(0, STARTUP_LIST_NAME_LIMIT).join('、')}${
+          list.length > STARTUP_LIST_NAME_LIMIT ? `、ほか${list.length - STARTUP_LIST_NAME_LIMIT}件` : ''
+        }`;
+  log(`起動時の作業クローンの一覧: clones/ の下 ${total}`);
+  if (notInLedger.length > 0) {
+    log(
+      `起動時の作業クローンの一覧: 台帳にない名前が${atLeast}${notInLedger.length}件あります（消していません。中身を確かめて、監督が片付けてください）${names(notInLedger)}`,
+    );
+  }
+  if (discardedButPresent.length > 0) {
+    log(
+      `起動時の作業クローンの一覧: 台帳で破棄済みの行と同じ名前が${atLeast}${discardedButPresent.length}件残っています（消していません）${names(discardedButPresent)}`,
+    );
+  }
+}
+
 export interface CreateHubOptions {
   dbPath: string;
   config: HubConfig;
@@ -87,6 +163,8 @@ export interface CreateHubOptions {
   // CLI の出力の保存で伏せる文字列（統括のトークン・合言葉）と、ハブのログへ1行書く関数
   redactStrings?: readonly string[];
   log?: (line: string) => void;
+  // 片付けの走査の30秒の控えに使う単調な時刻（ミリ秒。試験で進められる）
+  nowMs?: () => number;
 }
 
 export interface DrainRequestResult {
@@ -385,6 +463,54 @@ export function createHub(options: CreateHubOptions): HubInstance {
         });
       }
 
+      // Issue 51 の 2.3 の 2：作成の応答の前にハブが止まって creating のまま残った行を、create_unknown の保留にして通知する。
+      // 前の運転の起動係がまだ作成を続けていることがあるので、not_found を見て破棄済みにはしない
+      const creatingRows = db
+        .prepare(
+          `SELECT c.id AS id, c.path AS path, t.id AS ticket_id, t.work_no AS work_no
+           FROM clones c
+           JOIN roster_slots rs ON rs.id = c.slot_id
+           JOIN rosters r ON r.id = rs.roster_id
+           JOIN tickets t ON t.id = r.ticket_id
+           WHERE c.status = 'creating'
+           ORDER BY c.id ASC`,
+        )
+        .all() as Array<{ id: number; path: string; ticket_id: number; work_no: WorkNo }>;
+      for (const c of creatingRows) {
+        const holdSeq = markCloneHold(db, c.id, {
+          reason: 'create_unknown',
+          dirtyTracked: null,
+          untracked: null,
+          at: bootAt,
+        });
+        recordOperationLog(db, {
+          at: bootAt,
+          callerKind: 'hub',
+          callerRef: 'hub',
+          operation: 'boot_clone_create_unknown',
+          target: `clone:${c.id}`,
+          result: 'accepted',
+          rejectCategory: null,
+          detail: { ticket_id: c.ticket_id, hold_seq: holdSeq },
+        });
+        const clonesRoot = options.workerRuntime.clonesDir;
+        insertSupervisorNotice(db, {
+          ticketId: c.ticket_id,
+          summary: buildHoldNoticeText({
+            workNo: c.work_no,
+            location: `clones/${path.posix.relative(clonesRoot, c.path)}`,
+            reason: 'create_unknown',
+            hubDir: options.hubHomeDir,
+            cloneId: c.id,
+            holdSeq,
+          }),
+          at: bootAt,
+        });
+        bootSummaryLogs.push(
+          `${c.work_no}: 作業クローン（番号 ${c.id}）の作成の結果が分からないため破棄保留にしました`,
+        );
+      }
+
       // 2.2 の 5：残った旧 reserved（launch_id と終了時刻を持たない行）を pending にそろえる
       db.prepare("UPDATE wake_requests SET status = 'pending' WHERE status = 'reserved'").run();
 
@@ -573,6 +699,7 @@ export function createHub(options: CreateHubOptions): HubInstance {
       events,
       ...(options.redactStrings === undefined ? {} : { redactStrings: options.redactStrings }),
       ...(options.log === undefined ? {} : { log: options.log }),
+      ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
     });
 
     const ctx: OperationContext = {

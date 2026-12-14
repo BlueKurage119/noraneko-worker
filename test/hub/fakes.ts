@@ -383,6 +383,8 @@ export class FakeLauncherPort implements LauncherPort {
   // true のとき、createClone は既にある場所（作成済み、又は occupiedClonePaths）への作成を拒否する（起動係と同じ。Issue 28）
   strictClonePaths = false;
   readonly occupiedClonePaths = new Set<string>();
+  // true のとき、createClone は場所にかかわらず「既に存在」の拒否を返す（起動係の拒否の代用。Issue 51）
+  refuseCreateClone = false;
   // 設定すると、createClone が返す先頭をこの値にする（clone_head_mismatch の試験用）
   createCloneHeadOverride: Commit | null = null;
   private pgidSeq = 1000;
@@ -414,6 +416,9 @@ export class FakeLauncherPort implements LauncherPort {
       commit: req.base_commit,
       detail: { mirror_path: req.mirror_path, clone_path: req.clone_path, author: req.author },
     });
+    if (this.refuseCreateClone) {
+      return { ok: false, error: { code: 'precondition', message: '指定されたクローン先は既に存在します（試験用）' } };
+    }
     if (this.strictClonePaths && (this.clones.has(req.clone_path) || this.occupiedClonePaths.has(req.clone_path))) {
       return { ok: false, error: { code: 'precondition', message: '作成先が既にあります（試験用）' } };
     }

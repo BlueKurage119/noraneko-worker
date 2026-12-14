@@ -17,7 +17,15 @@ import {
   TicketRow,
   WakeRequestRow,
 } from '../contracts/ledger-schema.ts';
-import type { HubGitPort, LauncherPort, LaunchStopOutcome, MergeEvidence } from '../contracts/ports.ts';
+import {
+  type HubGitPort,
+  isLauncherCommunicationFailure,
+  LAUNCHER_TIMEOUT_MESSAGE,
+  type LauncherPort,
+  type LauncherResult,
+  type LaunchStopOutcome,
+  type MergeEvidence,
+} from '../contracts/ports.ts';
 import {
   ChecksEndUnconfirmedError,
   LAUNCH_OUTPUT_DIR_NAME,
@@ -27,7 +35,12 @@ import {
 import { generateTokenPair, type RandomBytesFn } from './auth.ts';
 import { buildCheckRunViews } from './board.ts';
 import { sha256Hex } from './chain.ts';
-import { hasSlotEndUnconfirmed, listTicketUnconfirmedCheckRuns } from './confirm-ended.ts';
+import {
+  hasSlotEndUnconfirmed,
+  listTicketUnconfirmedCheckRuns,
+  listTicketUnconfirmedLaunches,
+} from './confirm-ended.ts';
+import { buildHoldNoticeText, markCloneHold } from './discard-clone.ts';
 import type { HubEvents } from './events.ts';
 import { insertSupervisorNotice } from './events.ts';
 import {
@@ -109,6 +122,8 @@ export interface JobsDeps {
   redactStrings?: readonly string[];
   // ハブのログへ1行書く（省略時は何も書かない。ハブの起動 main.ts が標準エラーへ書く関数を渡す）。出力の中身は渡さない
   log?: (line: string) => void;
+  // 片付けの走査の30秒の控えに使う単調な時刻（ミリ秒。省略時は Date.now。試験で進められる）
+  nowMs?: () => number;
 }
 
 // 回答のためだけの起動の指示（2.5.3）
@@ -144,6 +159,16 @@ type PrecheckOk = {
 
 type PrecheckResult = { ok: false; reason: string } | PrecheckOk;
 
+// 起動係が「同じ場所で前の操作が続いている」と返したか（Issue 51 の 2.1.9）
+function isOperationInProgress(error: { code: string; message: string }): boolean {
+  return error.code === 'precondition' && error.message.includes('operation_in_progress');
+}
+
+// 古い起動係が、新しい操作名を未知として返したか（Issue 51 の 2.1.6）
+function isUnknownOperationError(error: { code: string; message: string }): boolean {
+  return error.code === 'invalid_input' && error.message.includes('未知の操作名');
+}
+
 export class JobCoordinator {
   private readonly deps: JobsDeps;
   private readonly ticketLocks = new Set<number>();
@@ -173,6 +198,13 @@ export class JobCoordinator {
   private mergeCheckRunning = false;
   private launchScanQueued = false;
   private followupScanQueued = false;
+  // 準備の鍵（Issue 51 の 2.7）。作業番号ごとのメモリ上の直列化。値は待っている者の列
+  private readonly prepLocks = new Map<WorkNo, Array<() => void>>();
+  // 片付けの走査（Issue 51 の 2.6 の 3）
+  private discardRunning = false;
+  private readonly discardBackoffUntil = new Map<number, number>();
+  // 古い起動係を見つけたら、その運転の間は片付けの走査を止める（2.6 の表）
+  private launcherOutdatedForDiscard = false;
   private scannerPausedForTest = false;
   private stopped = false;
   // 台帳を閉じた後は、遅れて戻った外部処理の結果で台帳に触れない（計画停止の閉鎖。Issue 50 の 2.5 の 6）
@@ -278,6 +310,43 @@ export class JobCoordinator {
     }
   }
 
+  // 準備の鍵（Issue 51 の 2.7）。待たずに試す。取れなければ null
+  tryAcquirePrepLock(workNo: WorkNo): (() => void) | null {
+    if (this.prepLocks.has(workNo)) return null;
+    this.prepLocks.set(workNo, []);
+    return this.makePrepRelease(workNo);
+  }
+
+  // 準備の鍵を、取れるまで待って取る
+  async acquirePrepLock(workNo: WorkNo): Promise<() => void> {
+    const waiters = this.prepLocks.get(workNo);
+    if (waiters === undefined) {
+      this.prepLocks.set(workNo, []);
+      return this.makePrepRelease(workNo);
+    }
+    return await new Promise<() => void>((resolve) => {
+      waiters.push(() => resolve(this.makePrepRelease(workNo)));
+    });
+  }
+
+  private makePrepRelease(workNo: WorkNo): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const waiters = this.prepLocks.get(workNo);
+      const next = waiters?.shift();
+      if (next !== undefined) {
+        // 鍵は持ったまま、次に待っていた者へ渡す
+        next();
+        return;
+      }
+      this.prepLocks.delete(workNo);
+      // 鍵が取れずに飛ばされた片付けの候補を、次の周期で拾う
+      this.notifyPeriodicScan();
+    };
+  }
+
   // 納品・判定用の DT-12 ID をプロセス内で重複なく予約する（§7.2.2）
   reserveDeliveryId(callerKind: string, callerRef: string, idemKey: string): number {
     const mapKey = `${callerKind}\n${callerRef}\n${idemKey}`;
@@ -378,6 +447,8 @@ export class JobCoordinator {
       const startedFollowup =
         this.canStartNewWork() && !this.scannerPausedForTest ? this.triggerFollowupScanPass() : false;
       const startedLaunch = this.canStartNewWork() && !this.scannerPausedForTest ? this.triggerLaunchScanPass() : false;
+      const startedDiscard =
+        this.canStartNewWork() && !this.scannerPausedForTest ? this.triggerDiscardScanPass() : false;
       if (this.activeTasks.size > 0) {
         await Promise.allSettled([...this.activeTasks]);
         const after = this.readDrainProgressKey();
@@ -387,7 +458,7 @@ export class JobCoordinator {
         lastProgress = after;
         continue;
       }
-      if (!startedFollowup && !startedLaunch) {
+      if (!startedFollowup && !startedLaunch && !startedDiscard) {
         break;
       }
       const after = this.readDrainProgressKey();
@@ -467,6 +538,7 @@ export class JobCoordinator {
   notifyPeriodicScan(): void {
     this.notifyDeliveryFollowupScanner();
     this.notifyLaunchScanner();
+    this.notifyDiscardScanner();
   }
 
   // 納品・判定後のプロセス終了要求（§7.1.8）
@@ -987,22 +1059,39 @@ export class JobCoordinator {
 
       if (!this.canStartNewWork()) return;
 
+      // 写しへの送付の間だけ準備の鍵を持つ（Issue 51 の 2.7 の 2）。取った後に、送る直前の状態を読み直す
+      const releasePrep = await this.acquirePrepLock(ticket.work_no);
+      let sendFailed = false;
       try {
-        const sendRes = await this.deps.git.sendToMirror({
-          repo_path: cfgProject.repo_path,
-          commit: initial.delivery_commit,
-          ref: `refs/noraneko/checks/${ticket.work_no}`,
-        });
-        if (!sendRes.ok) {
-          this.recordBuildChecksFailure({
-            deliveryId,
-            ticketId: ticket.id,
-            condition: 'mirror_send_failed',
-            stage: 'checks',
+        if (!this.canStartNewWork()) return;
+        const sendCheck = checkActiveTurn();
+        if (sendCheck.kind === 'cancel') {
+          withImmediateTransaction(this.deps.db, () => {
+            recordDeliveryFollowupCancelled(this.deps.db, {
+              deliveryId,
+              ticketId: ticket.id,
+              phase: 'build',
+              reason: sendCheck.reason,
+              at: this.deps.now(),
+            });
           });
           return;
         }
-      } catch {
+        if (sendCheck.kind === 'wait') return;
+        try {
+          const sendRes = await this.deps.git.sendToMirror({
+            repo_path: cfgProject.repo_path,
+            commit: initial.delivery_commit,
+            ref: `refs/noraneko/checks/${ticket.work_no}`,
+          });
+          sendFailed = !sendRes.ok;
+        } catch {
+          sendFailed = true;
+        }
+      } finally {
+        releasePrep();
+      }
+      if (sendFailed) {
         this.recordBuildChecksFailure({
           deliveryId,
           ticketId: ticket.id,
@@ -1522,6 +1611,287 @@ export class JobCoordinator {
     });
   }
 
+  // ---- 作業クローンの破棄の走査（Issue 51 の 2.6）----
+
+  private nowMs(): number {
+    return (this.deps.nowMs ?? Date.now)();
+  }
+
+  // 片付けの走査を促す（確定後・1秒ごとの周期走査から呼ぶ）
+  notifyDiscardScanner(): void {
+    if (
+      !this.canStartNewWork() ||
+      this.scannerPausedForTest ||
+      this.discardRunning ||
+      this.launcherOutdatedForDiscard
+    ) {
+      return;
+    }
+    const task = (async () => {
+      await Promise.resolve();
+      if (!this.canStartNewWork() || this.scannerPausedForTest) return;
+      this.triggerDiscardScanPass();
+    })();
+    this.trackTask(task);
+  }
+
+  // 破棄の候補（チケットが done・cancelled で、active・superseded、又は保留を解いた行）を id の小さい順に返す
+  private readDiscardCandidates(): Array<{ cloneId: number; ticketId: number }> {
+    const rows = this.deps.db
+      .prepare(
+        `SELECT c.id AS clone_id, r.ticket_id AS ticket_id
+         FROM clones c
+         JOIN roster_slots rs ON rs.id = c.slot_id
+         JOIN rosters r ON r.id = rs.roster_id
+         JOIN tickets t ON t.id = r.ticket_id
+         WHERE t.state IN ('done', 'cancelled')
+           AND (c.status IN ('active', 'superseded')
+                OR (c.status = 'discard_hold' AND c.released_at IS NOT NULL AND c.released_hold_seq = c.hold_seq))
+         ORDER BY c.id ASC`,
+      )
+      .all() as Array<{ clone_id: number; ticket_id: number }>;
+    return rows.map((r) => ({ cloneId: r.clone_id, ticketId: r.ticket_id }));
+  }
+
+  private triggerDiscardScanPass(): boolean {
+    if (
+      !this.canStartNewWork() ||
+      this.scannerPausedForTest ||
+      this.discardRunning ||
+      this.launcherOutdatedForDiscard
+    ) {
+      return false;
+    }
+    const now = this.nowMs();
+    const candidates = this.readDiscardCandidates().filter(
+      (c) => (this.discardBackoffUntil.get(c.cloneId) ?? 0) <= now,
+    );
+    if (candidates.length === 0) return false;
+    // 起動係を同時に呼ぶのは1本だけ
+    this.discardRunning = true;
+    this.trackTask(
+      this.runDiscardPass(candidates).finally(() => {
+        this.discardRunning = false;
+      }),
+    );
+    return true;
+  }
+
+  private async runDiscardPass(candidates: Array<{ cloneId: number; ticketId: number }>): Promise<void> {
+    for (const cand of candidates) {
+      if (!this.canStartNewWork() || this.launcherOutdatedForDiscard || this.ledgerDetached) return;
+      // 鍵をすぐに取れない候補は飛ばし、次の周期で見直す（待たない）
+      const ticketRow = this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(cand.ticketId);
+      if (ticketRow === undefined) continue;
+      const ticket = TicketRow.parse(ticketRow);
+      if (!this.tryAcquireTicketLock(cand.ticketId)) {
+        this.pendingScanAfterUnlock.add(cand.ticketId);
+        continue;
+      }
+      let releasePrep: (() => void) | null = null;
+      try {
+        releasePrep = this.tryAcquirePrepLock(ticket.work_no);
+        if (releasePrep === null) continue;
+        await this.discardOneClone(cand.cloneId, ticket);
+      } finally {
+        releasePrep?.();
+        this.releaseTicketLock(cand.ticketId);
+      }
+    }
+  }
+
+  private async discardOneClone(cloneId: number, ticketAtScan: TicketRow): Promise<void> {
+    // 鍵の内側で、行と条件を読み直す
+    const raw = this.deps.db.prepare('SELECT * FROM clones WHERE id = ?').get(cloneId);
+    if (raw === undefined) return;
+    const clone = CloneRow.parse(raw);
+    const ticket = TicketRow.parse(this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketAtScan.id));
+    if (ticket.state !== 'done' && ticket.state !== 'cancelled') return;
+    const releasedHold =
+      clone.status === 'discard_hold' && clone.released_at !== null && clone.released_hold_seq === clone.hold_seq;
+    if (clone.status !== 'active' && clone.status !== 'superseded' && !releasedHold) return;
+    if ((this.discardBackoffUntil.get(cloneId) ?? 0) > this.nowMs()) return;
+
+    // 待つもの：終わっていない起動、終了未確認の起動、停止の処理中（担当のプロセスがクローンに書いているおそれ）
+    const openLaunch = this.deps.db
+      .prepare('SELECT 1 AS x FROM launches WHERE ticket_id = ? AND ended_at IS NULL LIMIT 1')
+      .get(ticket.id);
+    if (openLaunch !== undefined) return;
+    if (listTicketUnconfirmedLaunches(this.deps.db, ticket.id).length > 0) return;
+    if (this.isStopping(ticket.id)) return;
+
+    const allowUncommitted = releasedHold;
+    // 呼ぶ前に記録する（捨てる前に記録）
+    withImmediateTransaction(this.deps.db, () => {
+      recordOperationLog(this.deps.db, {
+        at: this.deps.now(),
+        callerKind: 'hub',
+        callerRef: 'hub',
+        operation: 'clone_discard_started',
+        target: `clone:${cloneId}`,
+        result: 'in_progress',
+        rejectCategory: null,
+        detail: { allow_uncommitted: allowUncommitted, ticket_id: ticket.id },
+      });
+    });
+
+    let res: Awaited<ReturnType<LauncherPort['destroyClone']>>;
+    try {
+      // 時間の上限は付けない（大きなクローンを消すのに時間がかかるため）
+      res = await this.deps.launcher.destroyClone({ clone_path: clone.path, allow_uncommitted: allowUncommitted });
+    } catch {
+      res = { ok: false, error: { code: 'internal', message: 'destroy-clone の呼出しが例外で終わりました' } };
+    }
+    // 台帳を閉じた後は記録できない。次の運転で同じ行をもう一度処理する
+    if (this.ledgerDetached) return;
+
+    const now = this.deps.now();
+    const location = `clones/${path.posix.relative(this.deps.workerRuntime.clonesDir, clone.path)}`;
+    const hold = (params: {
+      reason: 'uncommitted' | 'status_unknown' | 'remove_failed';
+      dirty: boolean | null;
+      untracked: boolean | null;
+      category: 'precondition' | 'transient';
+      detail: Record<string, unknown>;
+    }) => {
+      withImmediateTransaction(this.deps.db, () => {
+        const holdSeq = markCloneHold(this.deps.db, cloneId, {
+          reason: params.reason,
+          dirtyTracked: params.dirty,
+          untracked: params.untracked,
+          at: now,
+        });
+        recordOperationLog(this.deps.db, {
+          at: now,
+          callerKind: 'hub',
+          callerRef: 'hub',
+          operation: 'clone_discard',
+          target: `clone:${cloneId}`,
+          result: 'rejected',
+          rejectCategory: params.category,
+          detail: {
+            ...params.detail,
+            hold_reason: params.reason,
+            hold_seq: holdSeq,
+            allow_uncommitted: allowUncommitted,
+          },
+        });
+        insertSupervisorNotice(this.deps.db, {
+          ticketId: ticket.id,
+          summary: buildHoldNoticeText({
+            workNo: ticket.work_no,
+            location,
+            reason: params.reason,
+            hubDir: this.deps.hubHomeDir,
+            cloneId,
+            holdSeq,
+          }),
+          at: now,
+        });
+      });
+    };
+    const discarded = (detail: Record<string, unknown>) => {
+      withImmediateTransaction(this.deps.db, () => {
+        this.deps.db.prepare("UPDATE clones SET status = 'discarded', discarded_at = ? WHERE id = ?").run(now, cloneId);
+        recordOperationLog(this.deps.db, {
+          at: now,
+          callerKind: 'hub',
+          callerRef: 'hub',
+          operation: 'clone_discard',
+          target: `clone:${cloneId}`,
+          result: 'accepted',
+          rejectCategory: null,
+          detail: { ...detail, after_release: allowUncommitted },
+        });
+      });
+    };
+
+    if (res.ok) {
+      const r = res.result;
+      if (r.outcome === 'removed') {
+        discarded({ dirty_tracked: r.dirty_tracked, untracked: r.untracked });
+      } else if (r.outcome === 'kept' && r.reason === 'uncommitted') {
+        hold({
+          reason: 'uncommitted',
+          dirty: r.dirty_tracked,
+          untracked: r.untracked,
+          category: 'precondition',
+          detail: { dirty_tracked: r.dirty_tracked, untracked: r.untracked },
+        });
+      } else if (r.outcome === 'kept') {
+        hold({
+          reason: 'status_unknown',
+          dirty: r.dirty_tracked,
+          untracked: r.untracked,
+          category: 'transient',
+          detail: { condition: 'status_unknown' },
+        });
+      } else {
+        hold({
+          reason: 'remove_failed',
+          dirty: r.dirty_tracked,
+          untracked: r.untracked,
+          category: 'transient',
+          detail: { condition: 'remove_failed' },
+        });
+      }
+      return;
+    }
+
+    const err = res.error;
+    if (err.code === 'not_found') {
+      discarded({ already_gone: true });
+      return;
+    }
+    if (isOperationInProgress(err)) {
+      // 保留にしない。その行は30秒の間は候補にしない（メモリ上の控え）
+      this.discardBackoffUntil.set(cloneId, this.nowMs() + 30_000);
+      withImmediateTransaction(this.deps.db, () => {
+        recordOperationLog(this.deps.db, {
+          at: now,
+          callerKind: 'hub',
+          callerRef: 'hub',
+          operation: 'clone_discard',
+          target: `clone:${cloneId}`,
+          result: 'rejected',
+          rejectCategory: 'transient',
+          detail: { condition: 'operation_in_progress', allow_uncommitted: allowUncommitted },
+        });
+      });
+      return;
+    }
+    if (isUnknownOperationError(err)) {
+      // 古い起動係：行を変えず、保留にもしない。その運転で1回だけ知らせ、走査を止める
+      this.launcherOutdatedForDiscard = true;
+      withImmediateTransaction(this.deps.db, () => {
+        recordOperationLog(this.deps.db, {
+          at: now,
+          callerKind: 'hub',
+          callerRef: 'hub',
+          operation: 'clone_discard',
+          target: `clone:${cloneId}`,
+          result: 'rejected',
+          rejectCategory: 'transient',
+          detail: { condition: 'launcher_outdated', allow_uncommitted: allowUncommitted },
+        });
+        insertSupervisorNotice(this.deps.db, {
+          ticketId: ticket.id,
+          summary:
+            '起動係が古いので作業クローンの破棄を止めています。置き直してからハブを起動し直してください（手順は docs/setup/launcher-setup.md の6節）',
+          at: now,
+        });
+      });
+      return;
+    }
+    hold({
+      reason: 'status_unknown',
+      dirty: null,
+      untracked: null,
+      category: 'transient',
+      detail: { condition: `destroy_clone_${err.code}`, timed_out: err.message === LAUNCHER_TIMEOUT_MESSAGE },
+    });
+  }
+
   // ---- 2.4 台帳の予約を1回だけ実行する走査 ----
 
   private readLaunchCandidates(): LaunchCandidate[] {
@@ -1619,6 +1989,8 @@ export class JobCoordinator {
       }
       let preparedLaunchId: number | null = null;
       let launched = false;
+      // 準備の鍵（写しへの送付の直前に ensureCloneForLaunch が取る）。起動記録の確定か準備を閉じる確定の後、ここで放す
+      const prepHolder: { release: (() => void) | null } = { release: null };
       try {
         if (!this.canStartNewWork()) return;
         if (this.isSlotStopping(cand.slotId) || hasSlotEndUnconfirmed(this.deps.db, cand.slotId)) return;
@@ -1706,24 +2078,70 @@ export class JobCoordinator {
         // 起点コミットの決定（§7.1.3）
         const startCommit = await this.resolveStartCommit(ticket, project, slot.phase);
         if (startCommit === null) {
+          // 計画停止の待機に入った後に戻った失敗は記録せず、待ちを次の運転へ持ち越す
+          if (!this.canStartNewWork()) return;
+          this.failPreparation({
+            ticket,
+            slotId: slot.id,
+            isWake: selectedWakeIds.length > 0,
+            operation: 'resolve_start_commit',
+            condition: 'start_commit_missing',
+            whatFailed: '起点コミットを決められなかった',
+          });
           closeUnlessCarried('start_commit_missing');
           return;
+        }
+
+        // 検収の対象の版の照合（Issue 51 の 2.5 の 0）。クローンに触る前に止める
+        if (slot.phase === 'accept') {
+          const targetCheck = this.checkAcceptTarget(ticket.id, startCommit);
+          if (!targetCheck.ok) {
+            if (!this.canStartNewWork()) return;
+            this.failPreparation({
+              ticket,
+              slotId: slot.id,
+              isWake: selectedWakeIds.length > 0,
+              operation: 'resolve_start_commit',
+              condition: targetCheck.condition,
+              whatFailed: `検収の対象の版を決められなかった（${targetCheck.detail}）`,
+            });
+            closeUnlessCarried('accept_target_mismatch');
+            return;
+          }
         }
 
         // クローン作成・D-2 再起動時新クローン（§7.1.3）。世代は起動の直前の最大値から数える
         const nextGen = maxGen + 1;
         const isWake = selectedWakeIds.length > 0;
-        const cloneResult = await this.ensureCloneForLaunch(
+        const stillValid = (): boolean => {
+          if (transitionResRow !== null) {
+            const latest = this.deps.db
+              .prepare('SELECT status FROM launch_reservations WHERE id = ?')
+              .get(transitionResRow.id) as { status: string } | undefined;
+            return latest?.status === 'waiting';
+          }
+          if (selectedWakeIds.length > 0) {
+            const rows = this.deps.db
+              .prepare(`SELECT status FROM wake_requests WHERE id IN (${selectedWakeIds.map(() => '?').join(',')})`)
+              .all(...selectedWakeIds) as Array<{ status: string }>;
+            return rows.length === selectedWakeIds.length && rows.every((r) => r.status === 'pending');
+          }
+          return true;
+        };
+        const cloneResult = await this.ensureCloneForLaunch({
           ticket,
           project,
-          slot.id,
-          nextGen,
+          slotId: slot.id,
+          phase: slot.phase,
+          generation: nextGen,
           startCommit,
           assignee,
           isWake,
-        );
-        if (cloneResult === null) {
-          closeUnlessCarried('clone_prepare_failed');
+          stillValid,
+          prep: prepHolder,
+        });
+        if (!cloneResult.ok) {
+          closeUnlessCarried(cloneResult.reason);
           return;
         }
 
@@ -2037,6 +2455,8 @@ export class JobCoordinator {
         if (preparedLaunchId !== null && !launched) {
           this.briefs.delete(preparedLaunchId);
         }
+        prepHolder.release?.();
+        prepHolder.release = null;
         this.releaseTicketLock(cand.ticketId);
       }
     } finally {
@@ -2213,19 +2633,112 @@ export class JobCoordinator {
     });
   }
 
-  private async ensureCloneForLaunch(
-    ticket: TicketRow,
-    project: ProjectRow,
-    slotId: number,
-    generation: number,
+  // 検収の対象の版を決める（Issue 51 の 2.5 の 0）。最新の製造納品の delivery_commit を対象にし、
+  // 起点の決定が返した本線の作業ブランチの先頭と比べる
+  private checkAcceptTarget(
+    ticketId: number,
     startCommit: Commit,
-    assignee: AssigneeRow,
-    isWake: boolean,
-  ): Promise<{ cloneId: number; clonePath: string } | null> {
+  ): { ok: true; target: Commit } | { ok: false; condition: string; detail: string } {
+    const latestBuild = this.deps.db
+      .prepare(
+        "SELECT delivery_commit FROM deliveries WHERE ticket_id = ? AND kind = 'deliverable' AND phase = 'build' ORDER BY id DESC LIMIT 1",
+      )
+      .get(ticketId) as { delivery_commit: Commit | null } | undefined;
+    if (latestBuild === undefined || latestBuild.delivery_commit === null) {
+      return {
+        ok: false,
+        condition: 'accept_target_missing',
+        detail: `製造納品の納品コミットがありません。本線の作業ブランチの先頭=${startCommit}`,
+      };
+    }
+    if (latestBuild.delivery_commit !== startCommit) {
+      return {
+        ok: false,
+        condition: 'accept_target_mismatch',
+        detail: `製造納品のコミット=${latestBuild.delivery_commit}、本線の作業ブランチの先頭=${startCommit}`,
+      };
+    }
+    return { ok: true, target: latestBuild.delivery_commit };
+  }
+
+  // 起動の前の失敗の扱い（Issue 51 の 2.9）。状態遷移による予約は一時停止（cli_failure）、起こす仕事（回答・wake）は通知だけ。
+  // 起動記録は作らず、操作記録（条件つき）に残す
+  private failPreparation(params: {
+    ticket: TicketRow;
+    slotId: number;
+    isWake: boolean;
+    operation: string;
+    condition: string;
+    whatFailed: string;
+    detail?: Record<string, unknown>;
+  }): void {
+    const now = this.deps.now();
+    let otherOpenLaunches: LaunchRow[] = [];
+    withImmediateTransaction(this.deps.db, () => {
+      recordOperationLog(this.deps.db, {
+        at: now,
+        callerKind: 'hub',
+        callerRef: 'hub',
+        operation: params.operation,
+        target: `slot:${params.slotId}`,
+        result: 'rejected',
+        rejectCategory: 'transient',
+        detail: { condition: params.condition, ...(params.detail ?? {}) },
+      });
+      const current = TicketRow.parse(this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(params.ticket.id));
+      if (params.isWake || current.state === 'done' || current.state === 'cancelled') {
+        insertPost(this.deps.db, {
+          ticketId: params.ticket.id,
+          kind: 'notice',
+          authorKind: 'hub',
+          authorRef: 'hub',
+          to: ['orchestrator', 'supervisor'],
+          summary: `${params.whatFailed}ため、枠 ${params.slotId} の起動を行いませんでした（${params.condition}）${
+            params.isWake ? '。質問した担当に、もう一度投稿させると、起動をやり直します' : ''
+          }`,
+          refs: [],
+          at: now,
+        });
+        return;
+      }
+      insertPost(this.deps.db, {
+        ticketId: params.ticket.id,
+        kind: 'notice',
+        authorKind: 'hub',
+        authorRef: 'hub',
+        to: ['orchestrator', 'supervisor'],
+        summary: `${params.whatFailed}ため、枠 ${params.slotId} の起動を行わず、チケットを一時停止しました（理由：cli_failure。${params.condition}）。再開すると、別の場所に作り直します`,
+        refs: [],
+        at: now,
+      });
+      otherOpenLaunches = this.applyFailurePauseAndRevokeOthers(current, now, null);
+    });
+    for (const other of otherOpenLaunches) {
+      const killReason: 'delivered' | 'verdict' | 'killed' =
+        other.revoke_reason === 'delivered' || other.revoke_reason === 'verdict' ? other.revoke_reason : 'killed';
+      this.scheduleKillLaunch(other.id, killReason);
+    }
+  }
+
+  private async ensureCloneForLaunch(params: {
+    ticket: TicketRow;
+    project: ProjectRow;
+    slotId: number;
+    phase: Phase;
+    generation: number;
+    startCommit: Commit;
+    assignee: AssigneeRow;
+    isWake: boolean;
+    // 準備の鍵を取った後の、送る直前の予約の読み直し（2.7）
+    stillValid: () => boolean;
+    prep: { release: (() => void) | null };
+  }): Promise<{ ok: true; cloneId: number; clonePath: string } | { ok: false; reason: string }> {
+    const { ticket, project, slotId, generation, startCommit, assignee, isWake } = params;
     const projectCfg = this.deps.config.projects.find((p) => p.name === project.name);
     if (projectCfg === undefined) {
       throw new Error(`設定にプロジェクトが見つかりません: ${project.name}`);
     }
+    const prepareFailed = { ok: false as const, reason: 'clone_prepare_failed' };
 
     let accessRes: Awaited<ReturnType<LauncherPort['verifyAccess']>>;
     try {
@@ -2244,7 +2757,7 @@ export class JobCoordinator {
 
     if (!accessOk) {
       // 計画停止の待機に入った後に戻った失敗は記録せず、待ちを次の運転へ持ち越す（Issue 50 の 2.5 の 2）
-      if (!this.canStartNewWork()) return null;
+      if (!this.canStartNewWork()) return prepareFailed;
       const now = this.deps.now();
       let condition: string;
       const detail: Record<string, unknown> = {};
@@ -2286,7 +2799,7 @@ export class JobCoordinator {
           at: now,
         });
       });
-      return null;
+      return prepareFailed;
     }
 
     recordOperationLog(this.deps.db, {
@@ -2300,6 +2813,19 @@ export class JobCoordinator {
       detail: null,
     });
 
+    // 準備の鍵を取る（2.7）。写しへの送付の直前から、起動記録の確定か準備を閉じる確定まで持つ（放すのは呼出し元）
+    params.prep.release = await this.acquirePrepLock(ticket.work_no);
+    if (!this.canStartNewWork()) return prepareFailed;
+    const lockedTicket = TicketRow.parse(this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id));
+    if (
+      lockedTicket.state === 'done' ||
+      lockedTicket.state === 'cancelled' ||
+      lockedTicket.state === 'paused' ||
+      !params.stillValid()
+    ) {
+      return { ok: false, reason: 'precondition_changed' };
+    }
+
     let sendOk = false;
     try {
       const sendRes = await this.deps.git.sendToMirror({
@@ -2312,43 +2838,209 @@ export class JobCoordinator {
       sendOk = false;
     }
     if (!sendOk) {
-      if (!this.canStartNewWork()) return null;
+      if (!this.canStartNewWork()) return prepareFailed;
+      this.failPreparation({
+        ticket,
+        slotId,
+        isWake,
+        operation: 'send_to_mirror',
+        condition: 'mirror_send_failed',
+        whatFailed: '本線の写しへの作業ブランチ送付に失敗した',
+      });
+      return prepareFailed;
+    }
+
+    // 検収の枠は、今の枠の作業クローンを作り直す（2.5）。失敗したら前の行を superseded にして新しい世代を作る
+    if (params.phase === 'accept') {
+      const activeRaw = this.deps.db
+        .prepare("SELECT * FROM clones WHERE slot_id = ? AND status = 'active'")
+        .get(slotId);
+      if (activeRaw !== undefined) {
+        const rebuilt = await this.rebuildAcceptClone({
+          ticket,
+          slotId,
+          isWake,
+          active: CloneRow.parse(activeRaw),
+          targetCommit: startCommit,
+          mirrorPath: projectCfg.mirror_path,
+          assignee,
+        });
+        if (rebuilt.kind === 'ok') {
+          if (!this.canStartNewWork()) return prepareFailed;
+          return { ok: true, cloneId: rebuilt.cloneId, clonePath: rebuilt.clonePath };
+        }
+        if (rebuilt.kind === 'carried') return prepareFailed;
+        // 'fallback'：前の行は superseded にした。新しい世代を作る
+      }
+    }
+
+    return await this.createNewClone({
+      ticket,
+      slotId,
+      generation,
+      startCommit,
+      assignee,
+      isWake,
+      mirrorPath: projectCfg.mirror_path,
+    });
+  }
+
+  // 検収の作業クローンの作り直し（Issue 51 の 2.5 の 2〜4）
+  private async rebuildAcceptClone(params: {
+    ticket: TicketRow;
+    slotId: number;
+    isWake: boolean;
+    active: CloneRow;
+    targetCommit: Commit;
+    mirrorPath: string;
+    assignee: AssigneeRow;
+  }): Promise<{ kind: 'ok'; cloneId: number; clonePath: string } | { kind: 'carried' } | { kind: 'fallback' }> {
+    const { active, targetCommit } = params;
+    const supersedeAndFallback = (condition: string, detail: Record<string, unknown>): { kind: 'fallback' } => {
       const now = this.deps.now();
       withImmediateTransaction(this.deps.db, () => {
+        this.deps.db
+          .prepare("UPDATE clones SET status = 'superseded', superseded_at = ? WHERE id = ? AND status = 'active'")
+          .run(now, active.id);
         recordOperationLog(this.deps.db, {
           at: now,
           callerKind: 'hub',
           callerRef: 'hub',
-          operation: 'send_to_mirror',
-          target: `slot:${slotId}`,
+          operation: 'clone_rebuild',
+          target: `clone:${active.id}`,
           result: 'rejected',
           rejectCategory: 'transient',
-          detail: { condition: 'mirror_send_failed' },
-        });
-        insertPost(this.deps.db, {
-          ticketId: ticket.id,
-          kind: 'notice',
-          authorKind: 'hub',
-          authorRef: 'hub',
-          to: ['orchestrator', 'supervisor'],
-          summary: `本線の写しへの作業ブランチ送付に失敗したため、枠 ${slotId} の起動を行いませんでした（mirror_send_failed）`,
-          refs: [],
-          at: now,
+          detail: { condition, ...detail },
         });
       });
-      return null;
+      return { kind: 'fallback' };
+    };
+
+    // 捨てる前に、あったことだけを記録する（案 A）。問合せが失敗した、又は確かめられないときは作り直さない
+    let statusRes: Awaited<ReturnType<LauncherPort['cloneStatus']>>;
+    try {
+      statusRes = await this.deps.launcher.cloneStatus({ clone_path: active.path });
+    } catch {
+      statusRes = { ok: false, error: { code: 'internal', message: 'clone-status の呼出しが例外で終わりました' } };
+    }
+    if (this.ledgerDetached || !this.canStartNewWork()) return { kind: 'carried' };
+    if (!statusRes.ok || statusRes.result.untracked === undefined) {
+      return supersedeAndFallback('clone_status_unavailable', {
+        ...(statusRes.ok ? {} : { launcher_code: statusRes.error.code }),
+      });
+    }
+    const hadDirtyTracked = statusRes.result.dirty_tracked;
+    const hadUntracked = statusRes.result.untracked;
+    withImmediateTransaction(this.deps.db, () => {
+      recordOperationLog(this.deps.db, {
+        at: this.deps.now(),
+        callerKind: 'hub',
+        callerRef: 'hub',
+        operation: 'clone_rebuild_started',
+        target: `clone:${active.id}`,
+        result: 'in_progress',
+        rejectCategory: null,
+        detail: {
+          had_dirty_tracked: hadDirtyTracked,
+          had_untracked: hadUntracked,
+          from_commit: statusRes.ok ? statusRes.result.head : null,
+          to_commit: targetCommit,
+        },
+      });
+    });
+
+    let rebuildRes: LauncherResult<{
+      head: Commit;
+      had_dirty_tracked: boolean;
+      had_untracked: boolean;
+      fetched: boolean;
+    }>;
+    try {
+      rebuildRes = await this.deps.launcher.rebuildClone({
+        clone_path: active.path,
+        mirror_path: params.mirrorPath,
+        target_commit: targetCommit,
+        work_branch: params.ticket.work_branch,
+        author: { name: params.assignee.git_author_name, email: params.assignee.git_author_email },
+      });
+    } catch {
+      rebuildRes = { ok: false, error: { code: 'internal', message: 'rebuild-clone の呼出しが例外で終わりました' } };
+    }
+    if (this.ledgerDetached) return { kind: 'carried' };
+
+    if (rebuildRes.ok && rebuildRes.result.head === targetCommit) {
+      const now = this.deps.now();
+      withImmediateTransaction(this.deps.db, () => {
+        this.deps.db
+          .prepare('UPDATE clones SET base_commit = ?, rebuilt_at = ?, rebuild_count = rebuild_count + 1 WHERE id = ?')
+          .run(targetCommit, now, active.id);
+        recordOperationLog(this.deps.db, {
+          at: now,
+          callerKind: 'hub',
+          callerRef: 'hub',
+          operation: 'clone_rebuild',
+          target: `clone:${active.id}`,
+          result: 'accepted',
+          rejectCategory: null,
+          detail: {
+            had_dirty_tracked: rebuildRes.ok ? rebuildRes.result.had_dirty_tracked : null,
+            had_untracked: rebuildRes.ok ? rebuildRes.result.had_untracked : null,
+            fetched: rebuildRes.ok ? rebuildRes.result.fetched : null,
+          },
+        });
+      });
+      return { kind: 'ok', cloneId: active.id, clonePath: active.path };
+    }
+    const condition = rebuildRes.ok
+      ? 'rebuild_head_mismatch'
+      : isOperationInProgress(rebuildRes.error)
+        ? 'operation_in_progress'
+        : `rebuild_clone_${rebuildRes.error.code}`;
+    return supersedeAndFallback(condition, {});
+  }
+
+  // 作業クローンを新しく作る（Issue 51 の 2.3）。作成を頼む前に creating の行を確定し、応答ごとに行を決める
+  private async createNewClone(params: {
+    ticket: TicketRow;
+    slotId: number;
+    generation: number;
+    startCommit: Commit;
+    assignee: AssigneeRow;
+    isWake: boolean;
+    mirrorPath: string;
+  }): Promise<{ ok: true; cloneId: number; clonePath: string } | { ok: false; reason: string }> {
+    const { ticket, slotId, generation, startCommit, assignee, isWake } = params;
+    const prepareFailed = { ok: false as const, reason: 'clone_prepare_failed' };
+
+    // 名前は <枠番号>-g<世代>-<乱数8桁の16進>。台帳にある場所とは重ならないものを選ぶ（2.3 の 1）
+    let clonePath = '';
+    let cloneName = '';
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      cloneName = `${slotId}-g${generation}-${this.deps.rng(4).toString('hex')}`;
+      clonePath = path.posix.join(this.deps.workerRuntime.clonesDir, ticket.work_no, cloneName);
+      const dup = this.deps.db.prepare('SELECT 1 FROM clones WHERE path = ?').get(clonePath);
+      if (dup === undefined) break;
+      clonePath = '';
+    }
+    if (clonePath === '') {
+      throw new Error('作業クローンの名前を決められませんでした');
     }
 
-    const existingRaw = this.deps.db
-      .prepare("SELECT * FROM clones WHERE slot_id = ? AND status = 'active'")
-      .get(slotId);
-    const cloneSuffix = generation === 1 ? `${slotId}` : `${slotId}-g${generation}`;
-    const clonePath = path.posix.join(this.deps.workerRuntime.clonesDir, ticket.work_no, cloneSuffix);
+    const requestedAt = this.deps.now();
+    const cloneId = withImmediateTransaction(this.deps.db, () => {
+      const res = this.deps.db
+        .prepare(
+          `INSERT INTO clones (slot_id, generation, path, owner_user, base_commit, status, requested_at)
+           VALUES (?, ?, ?, ?, ?, 'creating', ?)`,
+        )
+        .run(slotId, generation, clonePath, this.deps.config.worker_user, startCommit, requestedAt);
+      return Number(res.lastInsertRowid);
+    });
 
     let createRes: Awaited<ReturnType<LauncherPort['createClone']>> | null;
     try {
       createRes = await this.deps.launcher.createClone({
-        mirror_path: projectCfg.mirror_path,
+        mirror_path: params.mirrorPath,
         base_commit: startCommit,
         work_branch: ticket.work_branch,
         clone_path: clonePath,
@@ -2360,76 +3052,112 @@ export class JobCoordinator {
     } catch {
       createRes = null;
     }
-    if (createRes === null || !createRes.ok || createRes.result.head !== startCommit) {
-      if (!this.canStartNewWork()) return null;
-      const now = this.deps.now();
-      const condition =
-        createRes === null
-          ? 'create_clone_exception'
-          : !createRes.ok
-            ? `create_clone_${createRes.error.code}`
-            : 'clone_head_mismatch';
-      let otherOpenLaunches: LaunchRow[] = [];
+    // 台帳を閉じた後に戻った結果は記録できない。creating のまま残り、次のハブの起動の照合が create_unknown の保留にする
+    if (this.ledgerDetached) return prepareFailed;
+
+    const now = this.deps.now();
+    if (createRes?.ok && createRes.result.head === startCommit) {
+      // 成功：同じ確定で、その枠の前の active を superseded にして、この行を active にする
       withImmediateTransaction(this.deps.db, () => {
-        recordOperationLog(this.deps.db, {
+        this.deps.db
+          .prepare(
+            "UPDATE clones SET status = 'superseded', superseded_at = ? WHERE slot_id = ? AND status = 'active' AND id <> ?",
+          )
+          .run(now, slotId, cloneId);
+        this.deps.db.prepare("UPDATE clones SET status = 'active', created_at = ? WHERE id = ?").run(now, cloneId);
+      });
+      return { ok: true, cloneId, clonePath };
+    }
+
+    // 失敗の区分（2.3 の 2）：拒否と分かるものは create_failed、先頭の不一致は superseded、それ以外は create_unknown
+    type Outcome = 'head_mismatch' | 'refused' | 'unknown';
+    const outcome: Outcome = createRes?.ok
+      ? 'head_mismatch'
+      : createRes !== null && !isLauncherCommunicationFailure(createRes.error)
+        ? 'refused'
+        : 'unknown';
+    const condition =
+      createRes === null
+        ? 'create_clone_exception'
+        : !createRes.ok
+          ? `create_clone_${createRes.error.code}`
+          : 'clone_head_mismatch';
+    const drain = !this.canStartNewWork();
+    let otherOpenLaunches: LaunchRow[] = [];
+    withImmediateTransaction(this.deps.db, () => {
+      let holdSeq = 0;
+      if (outcome === 'head_mismatch') {
+        this.deps.db
+          .prepare("UPDATE clones SET status = 'superseded', created_at = ?, superseded_at = ? WHERE id = ?")
+          .run(now, now, cloneId);
+      } else if (outcome === 'refused') {
+        this.deps.db.prepare("UPDATE clones SET status = 'create_failed' WHERE id = ?").run(cloneId);
+      } else {
+        holdSeq = markCloneHold(this.deps.db, cloneId, {
+          reason: 'create_unknown',
+          dirtyTracked: null,
+          untracked: null,
           at: now,
-          callerKind: 'hub',
-          callerRef: 'hub',
-          operation: 'create_clone',
-          target: `slot:${slotId}`,
-          result: 'rejected',
-          rejectCategory: 'transient',
-          detail: { condition },
         });
-        const current = TicketRow.parse(this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id));
-        if (isWake || current.state === 'done' || current.state === 'cancelled') {
-          insertPost(this.deps.db, {
-            ticketId: ticket.id,
-            kind: 'notice',
-            authorKind: 'hub',
-            authorRef: 'hub',
-            to: ['orchestrator', 'supervisor'],
-            summary: `作業クローンの作成に失敗したため、枠 ${slotId} の起動を行いませんでした（${condition}）`,
-            refs: [],
-            at: now,
-          });
-          return;
-        }
+        insertSupervisorNotice(this.deps.db, {
+          ticketId: ticket.id,
+          summary: buildHoldNoticeText({
+            workNo: ticket.work_no,
+            location: `clones/${path.posix.relative(this.deps.workerRuntime.clonesDir, clonePath)}`,
+            reason: 'create_unknown',
+            hubDir: this.deps.hubHomeDir,
+            cloneId,
+            holdSeq,
+          }),
+          at: now,
+        });
+      }
+      // 計画停止の待機に入った後の失敗は、行だけ記録して、予約の扱いは次の運転へ持ち越す
+      if (drain) return;
+      recordOperationLog(this.deps.db, {
+        at: now,
+        callerKind: 'hub',
+        callerRef: 'hub',
+        operation: 'create_clone',
+        target: `slot:${slotId}`,
+        result: 'rejected',
+        rejectCategory: 'transient',
+        detail: { condition, clone_id: cloneId },
+      });
+      const current = TicketRow.parse(this.deps.db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id));
+      if (isWake || current.state === 'done' || current.state === 'cancelled') {
         insertPost(this.deps.db, {
           ticketId: ticket.id,
           kind: 'notice',
           authorKind: 'hub',
           authorRef: 'hub',
           to: ['orchestrator', 'supervisor'],
-          summary: `作業クローンの作成に失敗したため、枠 ${slotId} の起動を行わず、チケットを一時停止しました（理由：cli_failure。${condition}）。作業クローンの場所：clones/${ticket.work_no}/${cloneSuffix}。前の試みで残ったものがあれば、ハブ機で片付けてから再開してください`,
+          summary: `作業クローンの作成に失敗したため、枠 ${slotId} の起動を行いませんでした（${condition}）${
+            isWake ? '。質問した担当に、もう一度投稿させると、起動をやり直します' : ''
+          }`,
           refs: [],
           at: now,
         });
-        otherOpenLaunches = this.applyFailurePauseAndRevokeOthers(current, now, null);
-      });
-      for (const other of otherOpenLaunches) {
-        const killReason: 'delivered' | 'verdict' | 'killed' =
-          other.revoke_reason === 'delivered' || other.revoke_reason === 'verdict' ? other.revoke_reason : 'killed';
-        this.scheduleKillLaunch(other.id, killReason);
+        return;
       }
-      return null;
+      insertPost(this.deps.db, {
+        ticketId: ticket.id,
+        kind: 'notice',
+        authorKind: 'hub',
+        authorRef: 'hub',
+        to: ['orchestrator', 'supervisor'],
+        summary: `作業クローンの作成に失敗したため、枠 ${slotId} の起動を行わず、チケットを一時停止しました（理由：cli_failure。${condition}）。作業クローンの場所：clones/${ticket.work_no}/${cloneName}。再開すると、別の場所に作り直します`,
+        refs: [],
+        at: now,
+      });
+      otherOpenLaunches = this.applyFailurePauseAndRevokeOthers(current, now, null);
+    });
+    for (const other of otherOpenLaunches) {
+      const killReason: 'delivered' | 'verdict' | 'killed' =
+        other.revoke_reason === 'delivered' || other.revoke_reason === 'verdict' ? other.revoke_reason : 'killed';
+      this.scheduleKillLaunch(other.id, killReason);
     }
-
-    const now = this.deps.now();
-    if (existingRaw === undefined) {
-      const res = this.deps.db
-        .prepare(
-          `INSERT INTO clones (slot_id, path, owner_user, base_commit, status, requested_at, created_at)
-           VALUES (?, ?, ?, ?, 'active', ?, ?)`,
-        )
-        .run(slotId, clonePath, this.deps.config.worker_user, startCommit, now, now);
-      return { cloneId: Number(res.lastInsertRowid), clonePath };
-    }
-    const existing = CloneRow.parse(existingRaw);
-    this.deps.db
-      .prepare('UPDATE clones SET path = ?, base_commit = ?, created_at = ? WHERE id = ?')
-      .run(clonePath, startCommit, now, existing.id);
-    return { cloneId: existing.id, clonePath };
+    return prepareFailed;
   }
 
   private async verifyBaseInstructions(ticket: TicketRow, project: ProjectRow, clonePath: string): Promise<boolean> {
@@ -3079,18 +3807,29 @@ export class JobCoordinator {
         ticketId: ticket.id,
         workNo: ticket.work_no,
         repoPath: project.repo_path,
+        kind: 'done',
       });
     }
   }
 
-  private scheduleMirrorCleanup(params: { ticketId: number; workNo: WorkNo; repoPath: string }): void {
+  // 本線の写しの、そのチケットの参照を消す。完了（No.14）と取消し（No.24）の確定の後に呼ぶ（Issue 51 の 2.7）。
+  // 準備の鍵を取って（ほかの鍵を持たずに待つ）消すので、取消しの前に始まった準備の写しへの送付と順序が付く
+  scheduleMirrorCleanup(params: {
+    ticketId: number;
+    workNo: WorkNo;
+    repoPath: string;
+    kind?: 'done' | 'cancelled';
+  }): void {
+    const label = params.kind === 'cancelled' ? '取消し後' : '完了後';
     const task = (async () => {
+      const release = await this.acquirePrepLock(params.workNo);
       try {
         await this.deps.git.deleteMirrorRefs({
           repo_path: params.repoPath,
           work_no: params.workNo,
         });
       } catch {
+        if (this.ledgerDetached) return;
         const now = this.deps.now();
         withImmediateTransaction(this.deps.db, () => {
           recordOperationLog(this.deps.db, {
@@ -3109,11 +3848,13 @@ export class JobCoordinator {
             authorKind: 'hub',
             authorRef: 'hub',
             to: ['orchestrator', 'supervisor'],
-            summary: `完了後の本線の写し参照の消去に失敗しました（作業番号=${params.workNo}）。次回のハブ起動時に照合して消去します`,
+            summary: `${label}の本線の写し参照の消去に失敗しました（作業番号=${params.workNo}）。次回のハブ起動時に照合して消去します`,
             refs: [],
             at: now,
           });
         });
+      } finally {
+        release();
       }
     })();
     this.trackTask(task);

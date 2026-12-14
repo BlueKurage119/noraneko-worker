@@ -918,6 +918,10 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
     return v === true ? 'あり' : v === false ? 'なし' : '不明';
   }
 
+  function untrackedLabel(v) {
+    return v === true ? 'あり' : v === false ? 'なし' : '確かめられない';
+  }
+
   function lifecycleHostFor(workNo) {
     if (lifecycle.workNo !== workNo || lifecycle.node === null) {
       lifecycle.workNo = workNo;
@@ -1008,7 +1012,19 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
 
     function clonesText() {
       if (!check.clones || check.clones.length === 0) return '作業クローンなし';
-      return check.clones.map((c) => c.phase + '：' + dirtyLabel(c.dirty)).join(' / ');
+      return check.clones.map((c) => c.phase + '：追跡済みファイルの未コミット差分：' + dirtyLabel(c.dirty) + '、未追跡のファイル：' + untrackedLabel(c.untracked)).join(' / ');
+    }
+
+    function resumeNote() {
+      const clones = check.clones || [];
+      const notes = [];
+      if (clones.length === 0 || clones.some((c) => c.phase !== 'accept')) {
+        notes.push('未コミット差分は新しい起動へ引き継がれません。前の作業クローンは残し、完了・取消しのときに破棄します');
+      }
+      if (clones.some((c) => c.phase === 'accept')) {
+        notes.push('検収の作業クローンは、次の起動のときに作り直し、残っていた変更は捨てます（有無だけを記録します）');
+      }
+      return notes.join('。');
     }
 
     host.appendChild(makeEl('h3', null, '一時停止・再開・取消し'));
@@ -1025,7 +1041,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       const resumeBtn = makeEl('button', 'primary', '再開');
       resumeBtn.type = 'button';
       resumeBtn.addEventListener('click', () => {
-        if (!window.confirm('作業番号 ' + workNo + ' を再開します。追跡済みファイルの未コミット差分: ' + clonesText() + '。未コミット差分は新しい起動へ引き継がれません。よろしいですか。')) return;
+        if (!window.confirm('作業番号 ' + workNo + ' を再開します。作業クローンの状態: ' + clonesText() + '。' + resumeNote() + '。よろしいですか。')) return;
         void send('/api/stamps/resume', {
           idempotency_key: crypto.randomUUID(),
           work_no: workNo,
@@ -1067,7 +1083,7 @@ export function renderStampUiPage(options: { readonly authenticated: boolean }):
       cancelBtn.addEventListener('click', () => {
         const reason = cancelInput.value.trim();
         if (reason.length === 0) { showResult('取消しの理由を入力してください。'); return; }
-        if (!window.confirm('作業番号 ' + workNo + ' を取り消します（元に戻せません）。追跡済みファイルの未コミット差分: ' + clonesText() + '。作業クローンと作業ブランチは残します。よろしいですか。')) return;
+        if (!window.confirm('作業番号 ' + workNo + ' を取り消します（元に戻せません）。作業クローンの状態: ' + clonesText() + '。作業クローンは、担当の終了の後に、前の世代も含めて破棄します。未コミットの差分・未追跡のファイルがあるものは破棄保留にして知らせます。本線の作業ブランチは残します。よろしいですか。')) return;
         void send('/api/stamps/cancel', {
           idempotency_key: crypto.randomUUID(),
           work_no: workNo,
