@@ -305,6 +305,23 @@ describe('Issue 50 C-01〜C-02：起動時の照合と再開・凍結撤去', ()
       assert.equal(cancelE.outcome, 'accepted', JSON.stringify(cancelE));
       await env1.hub.jobs.drainJobs();
       env1.hub.db.prepare('UPDATE launches SET ended_at = NULL, end_reason = NULL WHERE id = ?').run(lE.launchId);
+      // 担当が終了を確かめられていない状態で、クローンが残っているものとして再起動する（指摘16）。
+      // 取消しの片付けが再起動の前に走っていても、台帳の行を未破棄へ戻し、再起動の後に消されないことを確かめる
+      env1.hub.db
+        .prepare(
+          `UPDATE clones SET status = 'active', discarded_at = NULL
+           WHERE slot_id IN (SELECT rs.id FROM roster_slots rs JOIN rosters r ON r.id = rs.roster_id
+                             JOIN tickets t ON t.id = r.ticket_id WHERE t.work_no = ?)`,
+        )
+        .run(wE);
+      const cloneRowsE = env1.hub.db
+        .prepare(
+          `SELECT c.id, c.path, c.status FROM clones c
+           JOIN roster_slots rs ON rs.id = c.slot_id JOIN rosters r ON r.id = rs.roster_id
+           JOIN tickets t ON t.id = r.ticket_id WHERE t.work_no = ? ORDER BY c.id`,
+        )
+        .all(wE) as Array<{ id: number; path: string; status: string }>;
+      assert.ok(cloneRowsE.length > 0 && cloneRowsE.every((c) => c.status === 'active'));
 
       // wB へ待ちの wake 予約（走査で起動させず pending のまま再起動へ残す）
       env1.hub.jobs.setScannerPausedForTest(true);
@@ -376,13 +393,22 @@ describe('Issue 50 C-01〜C-02：起動時の照合と再開・凍結撤去', ()
           (r1.hub.db.prepare('SELECT COUNT(*) AS c FROM launch_end_unconfirmed').get() as { c: number }).c,
           5,
         );
-        // クローンの保持：取消し済みの E の分だけが、担当の終了の後の片付けで破棄済みになる（Issue 51 の 2.6）。
-        // 終了未確認の起動があるチケットのクローンは、終了確認まで破棄しない
+        // クローンの保持：終了未確認の起動があるチケット（E を含む）のクローンは、終了確認まで破棄しない（Issue 51 の 2.6）。
+        // 再起動の後も、どの行も破棄済みにならず、destroy-clone は1回も呼ばれず、E の行の ID・場所・状態が保たれる
         assert.equal(
           (r1.hub.db.prepare('SELECT COUNT(*) AS c FROM clones WHERE discarded_at IS NOT NULL').get() as { c: number })
             .c,
-          1,
+          0,
         );
+        assert.equal(r1.launcher.calls.filter((c) => c.op === 'destroyClone').length, 0);
+        const afterE = r1.hub.db
+          .prepare(
+            `SELECT c.id, c.path, c.status FROM clones c
+             JOIN roster_slots rs ON rs.id = c.slot_id JOIN rosters r ON r.id = rs.roster_id
+             JOIN tickets t ON t.id = r.ticket_id WHERE t.work_no = ? ORDER BY c.id`,
+          )
+          .all(wE) as Array<{ id: number; path: string; status: string }>;
+        assert.deepEqual(afterE, cloneRowsE);
         const wBWake = r1.hub.db
           .prepare(
             'SELECT status, close_reason FROM wake_requests WHERE ticket_id = (SELECT id FROM tickets WHERE work_no = ?)',
