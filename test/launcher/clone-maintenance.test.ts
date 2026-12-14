@@ -506,6 +506,18 @@ describe('Issue 51 起動係の作り直し・破棄・一覧・CLI の状態・
       );
     });
 
+    it('指摘20: .git/config の構文が不正なクローンは、作り直しで precondition（git_failed ではない）、破棄で kept・status_unknown', async () => {
+      const a = await makeClone();
+      writeFileSync(path.join(a.dir, '.git', 'config'), '[core\n  bare = = =\n', 'utf8');
+      await assert.rejects(
+        () => rebuild(a.dir),
+        (err: unknown) => err instanceof LauncherOpError && err.code === 'precondition',
+      );
+      const res = await destroy(a.dir);
+      assert.equal(res.outcome, 'kept');
+      assert.equal(res.reason, 'status_unknown');
+    });
+
     it('C-02: ④以降で失敗させると、拒否の文に①の有無が入る（中身は入らない）', async () => {
       const a = await makeClone();
       writeFileSync(path.join(a.dir, 'README.md'), 'changed\n', 'utf8');

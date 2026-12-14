@@ -1785,6 +1785,8 @@ export class JobCoordinator {
             hubDir: this.deps.hubHomeDir,
             cloneId,
             holdSeq,
+            dirtyTracked: params.dirty,
+            untracked: params.untracked,
           }),
           at: now,
         });
@@ -1888,7 +1890,11 @@ export class JobCoordinator {
       dirty: null,
       untracked: null,
       category: 'transient',
-      detail: { condition: `destroy_clone_${err.code}`, timed_out: err.message === LAUNCHER_TIMEOUT_MESSAGE },
+      detail: {
+        condition: `destroy_clone_${err.code}`,
+        code: err.code,
+        timed_out: err.message === LAUNCHER_TIMEOUT_MESSAGE,
+      },
     });
   }
 

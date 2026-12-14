@@ -33,6 +33,21 @@ const HOLD_REASON_TEXT: Record<CloneHoldReason, string> = {
   legacy_terminal: '版4より前に終わったチケットのクローンです',
 };
 
+// 通知の理由の文。未コミットは、確かめられた差分・未追跡の値で言い分ける
+function noticeReasonText(params: {
+  reason: CloneHoldReason;
+  dirtyTracked?: boolean | null | undefined;
+  untracked?: boolean | null | undefined;
+}): string {
+  if (params.reason === 'uncommitted') {
+    const state = (v: boolean | null | undefined): string => (v === true ? 'あり' : v === false ? 'なし' : '不明');
+    if (params.dirtyTracked === true || params.untracked === true) {
+      return `未コミットの差分、又は未追跡のファイルがあります（差分：${state(params.dirtyTracked)}、未追跡：${state(params.untracked)}）`;
+    }
+  }
+  return HOLD_REASON_TEXT[params.reason];
+}
+
 export function holdReasonText(reason: CloneHoldReason): string {
   return HOLD_REASON_TEXT[reason];
 }
@@ -79,9 +94,12 @@ export function buildHoldNoticeText(params: {
   hubDir: string;
   cloneId: number;
   holdSeq: number;
+  // 確かめられた差分・未追跡の有無（分かる場合だけ理由の文に反映する）
+  dirtyTracked?: boolean | null;
+  untracked?: boolean | null;
 }): string {
   const command = formatDiscardCloneCommand(params.hubDir, [{ id: params.cloneId, seq: params.holdSeq }]);
-  return `作業番号 ${params.workNo}：作業クローン ${params.location} を破棄保留にしました（理由：${HOLD_REASON_TEXT[params.reason]}）。ハブ機で、監督のユーザーで中身を読んで確かめてください。残す必要がなければ、次のコマンドで保留を解くと、ハブが次の走査で消します：${command}`;
+  return `作業番号 ${params.workNo}：作業クローン ${params.location} を破棄保留にしました（理由：${noticeReasonText(params)}）。ハブ機で、監督のユーザーで中身を読んで確かめてください。残す必要がなければ、次のコマンドで保留を解くと、ハブが次の走査で消します：${command}`;
 }
 
 export type ReleaseCloneHoldsResult =

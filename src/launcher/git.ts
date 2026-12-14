@@ -221,13 +221,22 @@ export async function verifyCloneGitConfig(
     throw new LauncherOpError('path_not_allowed', 'クローンの .git/config は通常ファイルである必要があります');
   }
 
-  const out = await runGitChecked(
-    runner,
-    config,
-    userInfo,
-    ['config', '--file', gitConfigPath, '--no-includes', '--null', '--list'],
-    'クローンの .git/config を読めません',
-  );
+  const listed = await runGit(runner, config, userInfo, [
+    'config',
+    '--file',
+    gitConfigPath,
+    '--no-includes',
+    '--null',
+    '--list',
+  ]);
+  if (listed.code !== 0) {
+    // 設定の構文が不正なのは、クローンの形・設定が正しくない場合（path_not_allowed）。呼出し自体の失敗（git_failed）と分ける
+    if (listed.stderr.toString('utf8').includes('bad config')) {
+      throw new LauncherOpError('path_not_allowed', 'クローンの .git/config の構文が不正です');
+    }
+    throw new LauncherOpError('git_failed', 'クローンの .git/config を読めません');
+  }
+  const out = listed.stdout;
 
   const rawText = out.toString('utf8');
   const entries = rawText.split('\0').filter((e) => e.length > 0);

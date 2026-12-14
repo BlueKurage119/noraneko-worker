@@ -1294,6 +1294,10 @@ describe('Issue 51 C-12・C-18：破棄保留と保留の解除、operation_in_p
     reason: string;
     dirty?: number | null;
     untracked?: number | null;
+    // 操作記録の detail.code（拒否の区分を独立した項目で残す。指摘20）
+    code?: string;
+    // 通知の文に入るべき文字列（確かめた差分・未追跡の値。指摘20）
+    notice?: string;
   }> = [
     {
       name: '追跡済みファイルの差分',
@@ -1307,6 +1311,7 @@ describe('Issue 51 C-12・C-18：破棄保留と保留の解除、operation_in_p
       reason: 'uncommitted',
       dirty: 1,
       untracked: 0,
+      notice: '差分：あり、未追跡：なし',
     },
     {
       name: '未追跡のファイルだけ',
@@ -1317,6 +1322,7 @@ describe('Issue 51 C-12・C-18：破棄保留と保留の解除、operation_in_p
       reason: 'uncommitted',
       dirty: 0,
       untracked: 1,
+      notice: '差分：なし、未追跡：あり',
     },
     {
       name: 'kept の status_unknown',
@@ -1337,6 +1343,7 @@ describe('Issue 51 C-12・C-18：破棄保留と保留の解除、operation_in_p
           req.clone_path === p ? { ok: false, error: { code: 'path_not_allowed', message: '場所が不正' } } : null;
       },
       reason: 'status_unknown',
+      code: 'path_not_allowed',
     },
     {
       name: '例外',
@@ -1386,8 +1393,12 @@ describe('Issue 51 C-12・C-18：破棄保留と保留の解除、operation_in_p
         assert.equal(row?.hold_seq, 1);
         if (hc.dirty !== undefined) assert.equal(row?.hold_dirty_tracked, hc.dirty);
         if (hc.untracked !== undefined) assert.equal(row?.hold_untracked, hc.untracked);
+        if (hc.code !== undefined) {
+          assert.equal(opLogs(env, 'clone_discard').find((l) => l.result === 'rejected')?.detail.code, hc.code);
+        }
         const notices = supervisorNotices(env, workNo, '破棄保留にしました');
         assert.equal(notices.length, 1);
+        if (hc.notice !== undefined) assert.ok(notices[0]?.includes(hc.notice), notices[0]);
         assert.ok(notices[0]?.includes(workNo) && notices[0]?.includes(`clones/${workNo}/`), notices[0]);
         assert.ok(
           notices[0]?.includes(
