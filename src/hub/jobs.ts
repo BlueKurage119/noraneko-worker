@@ -2082,7 +2082,13 @@ export class JobCoordinator {
         const assignee = this.ensureAssignee(slot, slot.phase);
 
         // 起点コミットの決定（§7.1.3）
-        const startCommit = await this.resolveStartCommit(ticket, project, slot.phase);
+        // 参照の解決が例外になる場合（シンボリック参照など）も、起点を決められなかった経路で扱う（指摘13）
+        let startCommit: Commit | null;
+        try {
+          startCommit = await this.resolveStartCommit(ticket, project, slot.phase);
+        } catch {
+          startCommit = null;
+        }
         if (startCommit === null) {
           // 計画停止の待機に入った後に戻った失敗は記録せず、待ちを次の運転へ持ち越す
           if (!this.canStartNewWork()) return;
@@ -2143,6 +2149,7 @@ export class JobCoordinator {
           startCommit,
           assignee,
           isWake,
+          purpose,
           stillValid,
           prep: prepHolder,
         });
@@ -2735,6 +2742,8 @@ export class JobCoordinator {
     startCommit: Commit;
     assignee: AssigneeRow;
     isWake: boolean;
+    // 起動の目的。回答だけの起動は、検収の枠でも新しいクローンを作る（2.3 の 5。前のクローンを作り直して変更を捨てない）
+    purpose: 'work' | 'answer';
     // 準備の鍵を取った後の、送る直前の予約の読み直し（2.7）
     stillValid: () => boolean;
     prep: { release: (() => void) | null };
@@ -2856,8 +2865,11 @@ export class JobCoordinator {
       return prepareFailed;
     }
 
+    // 送付の間に計画停止の待機に入っていれば、新しい作成を始めず、予約を次の運転へ持ち越す（2.5 の 6・2.9。指摘11）
+    if (!this.canStartNewWork()) return prepareFailed;
+
     // 検収の枠は、今の枠の作業クローンを作り直す（2.5）。失敗したら前の行を superseded にして新しい世代を作る
-    if (params.phase === 'accept') {
+    if (params.phase === 'accept' && params.purpose === 'work') {
       const activeRaw = this.deps.db
         .prepare("SELECT * FROM clones WHERE slot_id = ? AND status = 'active'")
         .get(slotId);
@@ -2876,7 +2888,8 @@ export class JobCoordinator {
           return { ok: true, cloneId: rebuilt.cloneId, clonePath: rebuilt.clonePath };
         }
         if (rebuilt.kind === 'carried') return prepareFailed;
-        // 'fallback'：前の行は superseded にした。新しい世代を作る
+        // 'fallback'：前の行は superseded にした。新しい世代を作る。ただし、結果を記録した後に待機へ入っていれば、作らずに持ち越す
+        if (!this.canStartNewWork()) return prepareFailed;
       }
     }
 

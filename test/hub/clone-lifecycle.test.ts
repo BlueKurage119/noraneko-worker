@@ -918,7 +918,7 @@ describe('Issue 51 C-09：検収の作業クローンの作り直し', () => {
     return { workNo, acceptRowId: row.id };
   }
 
-  async function submitBuild2(env: Env, workNo: WorkNo): Promise<void> {
+  async function submitBuild2(env: Env, workNo: WorkNo, drainAfter = true): Promise<void> {
     const rec = recOf(env, workNo, 'build');
     const conn = await connectInMemoryMcp(env.hub, rec.token, env.orchToken);
     try {
@@ -940,7 +940,7 @@ describe('Issue 51 C-09：検収の作業クローンの作り直し', () => {
     } finally {
       await conn.close();
     }
-    await env.hub.jobs.drainJobs();
+    if (drainAfter) await env.hub.jobs.drainJobs();
   }
 
   it('C-09: 2回目の検収の起動で、clone-status の結果が clone_rebuild_started に確定した後に rebuild-clone が最新の製造納品のコミットで1回呼ばれ、同じ行の base_commit・rebuilt_at・rebuild_count・操作記録（有無だけ）が残る', async () => {
@@ -1148,6 +1148,41 @@ describe('Issue 51 C-09：検収の作業クローンの作り直し', () => {
       assert.ok(notices[0]?.includes(COMMIT_BUILD_2_DELIV) && notices[0]?.includes(COMMIT_DESIGN_1), notices[0]);
       assert.equal(launchesOfPhase(env, workNo, 'accept').length, 1);
     } finally {
+      await closeEnv(env);
+    }
+  });
+
+  it('C-15（作り直し）: 検収の作り直しの応答の前に計画停止の待機に入り、作り直しが失敗で戻っても、結果を記録した後に新しいクローンを作らず、予約を持ち越す', async () => {
+    const env = await makeEnv();
+    let release: () => void = () => undefined;
+    try {
+      const { workNo, acceptRowId } = await toSecondAccept(env);
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      env.launcher.rebuildCloneOverride = async () => {
+        await gate;
+        return { ok: false, error: { code: 'git_failed', message: '失敗' } };
+      };
+      const createsBefore = env.launcher.calls.filter((c) => c.op === 'createClone').length;
+      await submitBuild2(env, workNo, false);
+      await waitUntil(() => env.launcher.calls.some((c) => c.op === 'rebuildClone'));
+      assert.ok(env.hub.requestDrain().snapshot !== null);
+      release();
+      await env.hub.jobs.drainJobs();
+      assert.equal(cloneRows(env).find((c) => c.id === acceptRowId)?.status, 'superseded', '結果は記録される');
+      assert.equal(opLogs(env, 'clone_rebuild').filter((l) => l.result === 'rejected').length, 1);
+      assert.equal(
+        env.launcher.calls.filter((c) => c.op === 'createClone').length,
+        createsBefore,
+        '待機中は代わりの作成を始めない',
+      );
+      const waiting = env.hub.db
+        .prepare("SELECT COUNT(*) AS n FROM launch_reservations WHERE status = 'waiting'")
+        .get() as { n: number };
+      assert.ok(waiting.n >= 1);
+    } finally {
+      release();
       await closeEnv(env);
     }
   });
@@ -1980,6 +2015,101 @@ describe('Issue 51 C-13：起動の前の失敗の扱い（#36）', () => {
       assert.equal(noticeSummaries(env, workNo, '起点コミットを決められなかった').length, 1);
       assert.equal(transitionCount(env, workNo, 20), 0);
     } finally {
+      await closeEnv(env);
+    }
+  });
+
+  it('指摘13: 起点の決定が例外になっても、起点なしと同じ経路で一時停止・通知・予約の閉鎖に進む', async () => {
+    const env = await makeEnv();
+    try {
+      const workNo = await openTicket(env);
+      env.git.branchHead = async () => {
+        throw new Error('シンボリック参照');
+      };
+      await proposeRoster(env, workNo);
+      const t = ticketOf(env, workNo);
+      assert.equal(t.state, 'paused');
+      assert.equal(t.pause_reasons_json, '["cli_failure"]');
+      assert.equal(noticeCount(env, workNo, '起点コミットを決められなかった'), 1);
+      assert.equal(opLogs(env, 'resolve_start_commit')[0]?.detail.condition, 'start_commit_missing');
+      const reservations = env.hub.db.prepare('SELECT status FROM launch_reservations').all() as Array<{
+        status: string;
+      }>;
+      assert.ok(reservations.length > 0 && reservations.every((r) => r.status !== 'waiting'));
+    } finally {
+      await closeEnv(env);
+    }
+  });
+});
+
+describe('Issue 51 指摘10・11：回答だけの起動と、計画停止の待機中の作成', () => {
+  it('指摘10: 検収の枠の回答だけの起動は、前のクローンを作り直さず（変更を捨てず）、新しいクローンを作る', async () => {
+    const env = await makeEnv();
+    try {
+      const { workNo } = await toAccepting(env);
+      await failVerdict(env, workNo);
+      const acceptSlot = slotIdOf(env, workNo, 'accept');
+      const before = cloneRows(env).find((c) => c.slot_id === acceptSlot && c.status === 'active');
+      assert.ok(before !== undefined);
+      const st = env.launcher.clones.get(before.path);
+      assert.ok(st !== undefined);
+      st.dirty = true;
+      const rebuildsBefore = env.launcher.calls.filter((c) => c.op === 'rebuildClone').length;
+      const q = await callMcpTool(env.orch.client, 'post_message', {
+        idempotency_key: key(env, 'q-accept'),
+        work_no: workNo,
+        kind: 'question',
+        to: ['accept'],
+        summary: '指摘の理由は',
+      });
+      assert.equal(q.outcome, 'accepted');
+      await env.hub.jobs.drainJobs();
+      const answers = launchesOfPhase(env, workNo, 'accept');
+      assert.equal(answers.length, 2);
+      assert.equal(
+        env.launcher.calls.filter((c) => c.op === 'rebuildClone').length,
+        rebuildsBefore,
+        '回答だけの起動では作り直さない',
+      );
+      const rows = cloneRows(env).filter((c) => c.slot_id === acceptSlot);
+      assert.equal(rows.find((c) => c.id === before.id)?.status, 'superseded');
+      assert.equal(rows.find((c) => c.id === before.id)?.rebuild_count, 0);
+      assert.equal(rows.filter((c) => c.status === 'active').length, 1);
+      assert.equal(env.launcher.clones.get(before.path)?.dirty, true, '前のクローンの変更は残る');
+    } finally {
+      await closeEnv(env);
+    }
+  });
+
+  it('指摘11: 写しへの送付の応答の前に計画停止の待機に入ると、送付が成功しても新しいクローンを作らず、予約を持ち越す', async () => {
+    const env = await makeEnv();
+    let release: () => void = () => undefined;
+    try {
+      const workNo = await openTicket(env);
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const orig = env.git.sendToMirror.bind(env.git);
+      let entered = false;
+      env.git.sendToMirror = async (req) => {
+        entered = true;
+        await gate;
+        return orig(req);
+      };
+      await proposeRosterOnly(env, workNo);
+      await waitUntil(() => entered);
+      const drain = env.hub.requestDrain();
+      assert.ok(drain.snapshot !== null);
+      release();
+      await env.hub.jobs.drainJobs();
+      assert.equal(env.launcher.calls.filter((c) => c.op === 'createClone').length, 0);
+      assert.equal(cloneRows(env).length, 0);
+      const waiting = env.hub.db
+        .prepare("SELECT COUNT(*) AS n FROM launch_reservations WHERE status = 'waiting'")
+        .get() as { n: number };
+      assert.ok(waiting.n >= 1, '予約は次の運転へ持ち越す');
+    } finally {
+      release();
       await closeEnv(env);
     }
   });
