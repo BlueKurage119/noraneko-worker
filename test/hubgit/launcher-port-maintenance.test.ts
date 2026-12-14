@@ -44,6 +44,33 @@ describe('Issue 51 起動係の口：新しい4操作と応答の時間の上限
     if (!bad.ok) assert.equal(bad.error.code, 'invalid_input');
   });
 
+  it('C-05: 古い起動係の応答（clone-status に untracked がない、新しい操作名は invalid_input）が、実際の口を通ってそのままの形でハブへ届く', async () => {
+    process.env.FAKE_LAUNCHER_OLD = '1';
+    try {
+      const port = createLauncherPort({ executable: FAKE, fixedArgs: [] });
+      const status = await port.cloneStatus({ clone_path: '/x/clones/a/b' });
+      assert.ok(status.ok);
+      if (status.ok) {
+        assert.equal(status.result.untracked, undefined);
+        assert.equal(status.result.dirty_tracked, false);
+      }
+      const destroy = await port.destroyClone({ clone_path: '/x/clones/a/b', allow_uncommitted: false });
+      assert.ok(!destroy.ok);
+      if (!destroy.ok) assert.equal(destroy.error.code, 'invalid_input');
+      const rebuild = await port.rebuildClone({
+        clone_path: '/x/clones/a/b',
+        mirror_path: '/x/mirrors/m.git',
+        target_commit: 'b'.repeat(40) as never,
+        work_branch: 'noraneko/NRK-0000014',
+        author: { name: 'W', email: 'w@example.com' },
+      });
+      assert.ok(!rebuild.ok);
+      if (!rebuild.ok) assert.equal(rebuild.error.code, 'invalid_input');
+    } finally {
+      delete process.env.FAKE_LAUNCHER_OLD;
+    }
+  });
+
   it('C-03（a）: 時間の上限を過ぎたら子を終わらせ、時間切れの結果を返す。上限を省くと待つ', async () => {
     const pidFile = path.join(tmp, 'pid.txt');
     process.env.FAKE_LAUNCHER_HANG = '1';

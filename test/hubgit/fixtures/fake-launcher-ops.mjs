@@ -20,6 +20,19 @@ process.stdin.on('end', () => {
     'destroy-clone': { outcome: 'removed', reason: null, dirty_tracked: false, untracked: false },
     'cli-status': { exit_code: 0, signal: null, timed_out: false, output_b64: '', output_truncated: false },
   };
+  // 古い起動係の代役：clone-status の応答に untracked がなく、新しい操作名を知らない
+  if (process.env.FAKE_LAUNCHER_OLD === '1') {
+    if (op === 'clone-status') {
+      process.stdout.write(
+        `${JSON.stringify({ ok: true, result: { head: 'a'.repeat(40), branch: 'noraneko/NRK-0000014', dirty_tracked: false } })}\n`,
+      );
+      return;
+    }
+    process.stdout.write(
+      `${JSON.stringify({ ok: false, error: { code: 'invalid_input', message: '未知の操作名' } })}\n`,
+    );
+    process.exit(2);
+  }
   const result = results[op];
   if (result === undefined) {
     process.stdout.write(
