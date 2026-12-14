@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -733,6 +733,43 @@ describe('Issue 51 起動係の作り直し・破棄・一覧・CLI の状態・
       }
       // 引数0個は許す
       assert.doesNotThrow(() => statusDeps({ claude: { version: [] } }));
+    });
+  });
+
+  describe('入口（main.ts）から新しい操作が通る', () => {
+    it('list・destroy-clone・cli-status が入口から呼べ、終了コードと応答の形が契約どおり（C-01・C-03・C-04）', () => {
+      const configPath = path.join(tmpRoot, 'entry-config.json');
+      writeFileSync(
+        configPath,
+        JSON.stringify(
+          baseConfig(workRoot, mirrorPath, repoPath, { cli_status: { claude: { version: ['--version'] } } }),
+        ),
+        'utf8',
+      );
+      const run = (op: string, input: unknown) => {
+        const r = spawnSync(process.execPath, [path.resolve('src/launcher/main.ts'), '--config', configPath, op], {
+          input: JSON.stringify(input),
+          encoding: 'utf8',
+        });
+        return { code: r.status, body: JSON.parse(r.stdout) as Record<string, unknown> };
+      };
+      const list = run('list', { kind: 'clones' });
+      assert.equal(list.code, 0);
+      assert.equal(list.body.ok, true);
+      const outside = run('destroy-clone', { clone_path: tmpRoot, allow_uncommitted: true });
+      assert.equal(outside.code, 1);
+      assert.equal((outside.body.error as { code: string }).code, 'path_not_allowed');
+      const badKind = run('list', { kind: 'launches' });
+      assert.equal(badKind.code, 2);
+      const status = run('cli-status', { cli: 'claude', query: 'version' });
+      assert.equal(status.code, 0);
+      assert.equal((status.body.result as { exit_code: number }).exit_code, 0);
+      const notConfigured = run('cli-status', { cli: 'codex', query: 'version' });
+      assert.equal(notConfigured.code, 1);
+      assert.equal((notConfigured.body.error as { code: string }).code, 'precondition');
+      const unknown = run('discard-clone', {});
+      assert.equal(unknown.code, 2);
+      assert.equal((unknown.body.error as { code: string }).code, 'invalid_input');
     });
   });
 
