@@ -310,6 +310,33 @@ cd "$NRK_BRANCH_CHECKOUT"
 
 実機確認の後に起動係のコード（`src/launcher/`、`src/contracts/`）や依存が直ったときは、設置先のコードを入れ替える。sudoers と `launcher-config.json` は、設定仕様が変わらなければ触らない。
 
+### 6.0 ハブと起動係を切り替える順序
+
+ハブが動いているときに起動係を置き直す場合は、次の順序を守る。古いハブと新しい起動係を組み合わせない（古いハブは新しい起動係の `clone-status` の応答を拒否し、納品が止まる）。
+
+1. 今のハブを止める。
+
+   ```bash
+   node src/hub/main.ts stop
+   ```
+
+2. ハブが止まったことを確かめる（運転状態が停止になり、稼働中の担当がないこと）。
+
+   ```bash
+   node src/hub/main.ts status
+   ```
+
+3. 下の手順で起動係を置き直す。
+4. 新しい版のハブを起動する（台帳が版4に移る）。
+
+   ```bash
+   node src/hub/main.ts
+   ```
+
+順序を誤って、新しいハブを古い起動係で動かした場合は、作業クローンの破棄は保留にならずに止まり、監督宛てに1回だけ知らせが出る。置き直してハブを起動し直せば、止めていた分は通常の検査から処理される。
+
+### 6.1 置き直しの手順
+
 ```bash
 sudo rm -rf "$NRK_INSTALL_DIR/src" "$NRK_INSTALL_DIR/node_modules"
 sudo mkdir -p "$NRK_INSTALL_DIR/src"
@@ -322,6 +349,12 @@ printf '{}' | sudo -n -u "$NRK_WORKER" "$NRK_LAUNCHER" unknown-op; printf 'exit=
 ```
 
 最後のコマンドで `exit=2` が表示されることを確かめる。
+
+新しい操作が入ったことの確かめ（作業クローンの一覧の問合せ。`"ok":true` が返ること）：
+
+```bash
+printf '{"kind":"clones"}' | sudo -n -u "$NRK_WORKER" "$NRK_LAUNCHER" list
+```
 
 ---
 
