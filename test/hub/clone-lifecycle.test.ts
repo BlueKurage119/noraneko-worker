@@ -1826,9 +1826,7 @@ describe('Issue 51 C-12・C-18：破棄保留と保留の解除、operation_in_p
       accepted(await cancel(env, c.workNo));
       const pathsOf = (workNo: WorkNo): string[] =>
         cloneRows(env)
-          .filter(
-            (r) => r.slot_id === slotIdOf(env, workNo, 'design') || r.slot_id === slotIdOf(env, workNo, 'build'),
-          )
+          .filter((r) => r.slot_id === slotIdOf(env, workNo, 'design') || r.slot_id === slotIdOf(env, workNo, 'build'))
           .map((r) => r.path);
       const bPaths = pathsOf(b.workNo);
       const cPaths = pathsOf(c.workNo);
