@@ -350,7 +350,7 @@ printf '{}' | sudo -n -u "$NRK_WORKER" "$NRK_LAUNCHER" unknown-op; printf 'exit=
 
 最後のコマンドで `exit=2` が表示されることを確かめる。
 
-新しい操作が入ったことの確かめ（作業クローンの一覧の問合せ。`"ok":true` が返ること）：
+新しい操作が入ったことの確かめ（作業クローンの一覧の問合せ。`"ok":true` が返ること）。この問合せは起動係の設定を読むので、`launcher-config.json` が今の形（`mirrors` を持つ）でないと `{"code":"internal","message":"設定ファイルの形式が不正です"}` になる。そのときは置き直しの失敗ではない。設定を今の形にしてから確かめる（実機確認のスクリプトでは、設定を試験用の形に書き換えた後の段で確かめる）：
 
 ```bash
 printf '{"kind":"clones"}' | sudo -n -u "$NRK_WORKER" "$NRK_LAUNCHER" list
