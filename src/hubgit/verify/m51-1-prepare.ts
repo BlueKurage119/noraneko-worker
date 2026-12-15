@@ -75,7 +75,7 @@ import {
   workAreaMoveBlocker,
 } from './m51-common.ts';
 
-// 1本目：準備（設計書 4.2 の段1-1〜1-4）。sudo は実行しない（段1-2 の確認は、ハブと同じ口の sudo -n の呼出しで、
+// 1本目：準備（設計書 4.2 の段1-1〜1-4）。sudo は実行しない（段1-3 の確認は、ハブと同じ口の sudo -n の呼出しで、
 // 監督が流す確認の中身）。sudo の行は、表示だけして、監督が別の端末で流す。流し直しても、以前の回の結果・台帳・領域を消さない
 
 const README_FIRST_LINE = '# m51 の試験用のリポジトリ';
@@ -234,43 +234,12 @@ async function stage11(ctx: Ctx): Promise<void> {
   }
   const indep = rosterIndependenceProblems(M51_ROSTER);
   if (indep.length > 0) throw new StopError('1-1', `編成の独立性（${indep.join('。')}）`, 'm51 の編成を直す');
-  // 基の領域があれば、ここで共有の作業領域の残りを確かめる。無い初めての回は、段1-3 で基の領域を作った後に確かめる
+  // 基の領域があれば、ここで共有の作業領域の残りを確かめる。無い初めての回は、段1-2 で基の領域を作った後に確かめる
   if (existsSync(M12.hubHome)) await inspectWorkAreaOnce(ctx, '1-1');
 }
 
-// 段1-2 設置済みの起動係が新しいか（list が通るか）。sudo -n を通す、ハブと同じ口の呼出し
+// 段1-2 試験用の写し・モデル・cli_status の確認（足りなければ、m50 と同じ形で設定の案内を示す）
 async function stage12(ctx: Ctx): Promise<void> {
-  const { io, layout, env } = ctx;
-  const port = (env.launcherFor ?? defaultLauncherFor)(layout);
-  let res: Awaited<ReturnType<LauncherPort['list']>>;
-  try {
-    res = await port.list({ kind: 'clones' }, { timeoutMs: 30_000 });
-  } catch {
-    res = { ok: false, error: { code: 'internal', message: '呼出しが例外で終わりました' } };
-  }
-  if (res.ok) {
-    io.out(
-      `起動係は新しい操作（list）を知っています（clones ${res.result.kind === 'clones' ? res.result.entries.length : 0}件）`,
-    );
-    return;
-  }
-  if (res.error.code === 'invalid_input') {
-    for (const l of launcherReplaceGuide()) io.out(l);
-    throw new StopError(
-      '1-2',
-      '設置済みの起動係が古い（list が invalid_input）',
-      '上の順序で起動係を置き直してから、1本目を流し直す',
-    );
-  }
-  throw new StopError(
-    '1-2',
-    `起動係の list を確かめられません（${res.error.code}）`,
-    'sudo -n で起動係を呼べるか（docs/setup/launcher-setup.md の 3節の sudoers）を確かめてから、1本目を流し直す',
-  );
-}
-
-// 段1-3 試験用の写し・モデル・cli_status の確認（足りなければ、m50 と同じ形で設定の案内を示す）
-async function stage13(ctx: Ctx): Promise<void> {
   const { io, layout, env } = ctx;
   const { M12, FILES } = layout;
   const uid = process.getuid?.();
@@ -281,9 +250,9 @@ async function stage13(ctx: Ctx): Promise<void> {
   if (plan.action === 'old-backup') {
     io.out('前の確認スクリプトが取った控え（旧控え）が残っています。次の1行で設定へ戻してください。');
     showSudoBlock(io, [oldBackupRestoreLine(layout)]);
-    throw new StopError('1-3', '旧控えが残っています', '上の1行を流してから、1本目を流し直す');
+    throw new StopError('1-2', '旧控えが残っています', '上の1行を流してから、1本目を流し直す');
   }
-  if (plan.action === 'stop') throw new StopError('1-3', plan.reason, backupHelp);
+  if (plan.action === 'stop') throw new StopError('1-2', plan.reason, backupHelp);
   if (plan.action === 'take') {
     ctx.state.config_before_sha256 = plan.before;
     ctx.state.config_after_sha256 = null;
@@ -301,7 +270,7 @@ async function stage13(ctx: Ctx): Promise<void> {
     });
     if (blocked !== null) {
       throw new StopError(
-        '1-3',
+        '1-2',
         `設定を書き換える前の点検に通りません（${blocked}）`,
         '理由を解いてから、1本目を流し直す',
       );
@@ -310,7 +279,7 @@ async function stage13(ctx: Ctx): Promise<void> {
   const own = [cliStatusConfigLine(layout)];
   const lines = [...sudoLines(layout, plan.action === 'take', M51_ROSTER, true), ...own];
   const bad = own.flatMap((l) => shellLineProblems(l).map((p) => `${p}：${l}`));
-  if (bad.length > 0) throw new StopError('1-3', `生成した行に問題があります（${bad.join('。')}）`, 'スクリプトを直す');
+  if (bad.length > 0) throw new StopError('1-2', `生成した行に問題があります（${bad.join('。')}）`, 'スクリプトを直す');
   io.out(
     '次の行を、別の端末で1行ずつ流してください（sudo の行は、このスクリプトは実行しません）。zsh と bash の両方で通ります。起動係の設定へ、試験用の写し・設計担当のモデル・claude の version の問合せ（cli_status。確認の後も残します）を足します。',
   );
@@ -318,19 +287,19 @@ async function stage13(ctx: Ctx): Promise<void> {
   await io.askEnter('別の端末で、上の行を上から順に1行ずつ実行する');
 
   const confirmed = confirmBackupAfterSudo(layout, ctx.state);
-  if (!confirmed.ok) throw new StopError('1-3', confirmed.reason, backupHelp);
+  if (!confirmed.ok) throw new StopError('1-2', confirmed.reason, backupHelp);
   const permNext = (head: string): string =>
     `${head}。控えを設定へ戻す行（${backupRestoreLine(layout)}）も流してから、1本目を流し直す`;
   for (const d of [M12.testRepo, M12.hubHome, M12.mirrorsDir]) {
-    if (!existsSync(d)) throw new StopError('1-3', `${d} がありません`, permNext('上の sudo の行を流す'));
+    if (!existsSync(d)) throw new StopError('1-2', `${d} がありません`, permNext('上の sudo の行を流す'));
     if (uid !== undefined && statSync(d).uid !== uid) {
-      throw new StopError('1-3', `${d} の持ち主が監督のユーザーではありません`, permNext('上の chown の行を流す'));
+      throw new StopError('1-2', `${d} の持ち主が監督のユーザーではありません`, permNext('上の chown の行を流す'));
     }
   }
   const hubMode = statSync(M12.hubHome).mode & 0o777;
   if (hubMode !== 0o700) {
     throw new StopError(
-      '1-3',
+      '1-2',
       `${M12.hubHome} の権限が 0700 ではありません（${hubMode.toString(8)}）`,
       permNext(`次の行を流す：${hubHomeChmodLine(layout)}`),
     );
@@ -343,7 +312,7 @@ async function stage13(ctx: Ctx): Promise<void> {
   }
   ctx.persist = true;
   writeState50(FILES.state, ctx.state);
-  await inspectWorkAreaOnce(ctx, '1-3');
+  await inspectWorkAreaOnce(ctx, '1-2');
 
   let cfg: {
     write_file?: { launch_dir?: string[] };
@@ -353,7 +322,7 @@ async function stage13(ctx: Ctx): Promise<void> {
   try {
     cfg = JSON.parse(readFileSync(M12.launcherConfig, 'utf8')) as typeof cfg;
   } catch {
-    throw new StopError('1-3', '起動係の設定を読めません', '上の sudo の行を流し直す');
+    throw new StopError('1-2', '起動係の設定を読めません', '上の sudo の行を流し直す');
   }
   const mirrorOk =
     cfg.mirrors?.some((m) => m.mirror_path === M12.testMirror && m.source_repo_path === M12.testRepo) === true;
@@ -362,7 +331,7 @@ async function stage13(ctx: Ctx): Promise<void> {
   const statusOk = hasCliStatusVersion(cfg);
   if (!mirrorOk || !briefOk || !modelOk || !statusOk) {
     throw new StopError(
-      '1-3',
+      '1-2',
       `起動係の設定が足りません（写し=${String(mirrorOk)}、brief.json=${String(briefOk)}、モデル=${String(modelOk)}、cli_status.claude.version=${String(statusOk)}）`,
       '上の起動係の設定を直す行を流し直す',
     );
@@ -370,7 +339,7 @@ async function stage13(ctx: Ctx): Promise<void> {
   // J-04 は、cli_status に書いていない codex の問合せが precondition になることを確かめる。codex.version があると、確認が成り立たない
   if (hasCodexStatusVersion(cfg)) {
     throw new StopError(
-      '1-3',
+      '1-2',
       '起動係の設定に cli_status.codex.version があります（J-04 の「書いていない CLI は precondition」を確かめられません）',
       '監督が cli_status.codex.version を設定から外し（確認の後に足し直す）、1本目を流し直す',
     );
@@ -382,17 +351,17 @@ async function stage13(ctx: Ctx): Promise<void> {
     launcherTools.every((t, i) => typeof t === 'string' && t === CLAUDE_ALLOWED_TOOLS[i]);
   if (!toolsMatch) {
     throw new StopError(
-      '1-3',
+      '1-2',
       `許す一覧が合いません（起動係の設定=${Array.isArray(launcherTools) ? launcherTools.join(',') : '（なし）'}、ハブの側=${CLAUDE_ALLOWED_TOOLS.join(',')}）`,
       '上の起動係の設定を直す行を流し直す',
     );
   }
   if (!existsSync(FILES.workerHome))
-    throw new StopError('1-3', '受注者のホームの控えがありません', '上の最後の行（受注者のホームを控える行）を流す');
+    throw new StopError('1-2', '受注者のホームの控えがありません', '上の最後の行（受注者のホームを控える行）を流す');
   const workerHome = readFileSync(FILES.workerHome, 'utf8').trim();
   if (!path.isAbsolute(workerHome) || workerHome === os.homedir()) {
     throw new StopError(
-      '1-3',
+      '1-2',
       '受注者のホームの控えが不正です（監督のホームと同じ、又は絶対パスでない）',
       '上の最後の行を流し直す',
     );
@@ -400,13 +369,51 @@ async function stage13(ctx: Ctx): Promise<void> {
   const workerUid = lookup(M12.workerUser);
   if (workerUid === null || uid === undefined || workerUid === uid) {
     throw new StopError(
-      '1-3',
+      '1-2',
       '受注者の UID を取得できない、又は監督の UID と同じです',
       '受注者のユーザーの設置を確かめる',
     );
   }
   ctx.state.evidence.workerUid = workerUid;
   ctx.state.evidence.supervisorUid = uid;
+}
+
+// 段1-3 設置済みの起動係が新しいか（list が通るか。設定を試験用の形にした後に呼ぶ。古い形の設定では list が internal になる）。sudo -n を通す、ハブと同じ口の呼出し
+async function stage13(ctx: Ctx): Promise<void> {
+  const { io, layout, env } = ctx;
+  const port = (env.launcherFor ?? defaultLauncherFor)(layout);
+  let res: Awaited<ReturnType<LauncherPort['list']>>;
+  try {
+    res = await port.list({ kind: 'clones' }, { timeoutMs: 30_000 });
+  } catch {
+    res = { ok: false, error: { code: 'internal', message: '呼出しが例外で終わりました' } };
+  }
+  if (res.ok) {
+    io.out(
+      `起動係は新しい操作（list）を知っています（clones ${res.result.kind === 'clones' ? res.result.entries.length : 0}件）`,
+    );
+    return;
+  }
+  if (res.error.code === 'invalid_input') {
+    for (const l of launcherReplaceGuide()) io.out(l);
+    throw new StopError(
+      '1-3',
+      '設置済みの起動係が古い（list が invalid_input）',
+      '上の順序で起動係を置き直してから、1本目を流し直す',
+    );
+  }
+  if (res.error.code === 'internal' && res.error.message.includes('設定ファイルの形式が不正')) {
+    throw new StopError(
+      '1-3',
+      `起動係の list が設定の形式の不正で失敗しました（${res.error.message}）`,
+      '段1-2 で示した起動係の設定の書換えが済んだかを確かめ（設定が試験用の形か）、1本目を流し直す',
+    );
+  }
+  throw new StopError(
+    '1-3',
+    `起動係の list を確かめられません（${res.error.code}：${res.error.message}）`,
+    'sudo -n で起動係を呼べるか、sudoers（docs/setup/launcher-setup.md の 3節）を確かめてから、1本目を流し直す',
+  );
 }
 
 // 段1-4 m51 専用のハブの領域と試験用の編成の用意
@@ -558,8 +565,8 @@ type StageFn = (ctx: Ctx) => Promise<void>;
 
 const STAGE_SUMMARY: Record<string, string> = {
   '1-1': '前提・ポート・既設の起動係を点検し、共有の作業領域の残りを確かめた',
-  '1-2': '設置済みの起動係が新しい操作（list）を知っていることを確かめた',
-  '1-3': '起動係の設定（試験用の写し・モデル・cli_status）と受注者の UID を確かめた',
+  '1-2': '起動係の設定（試験用の写し・モデル・cli_status）と受注者の UID を確かめた',
+  '1-3': '設置済みの起動係が新しい操作（list）を知っていることを確かめた',
   '1-4': 'm51 専用の領域・試験用リポジトリ・ハブの設定を用意した',
 };
 

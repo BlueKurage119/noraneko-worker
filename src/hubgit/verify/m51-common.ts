@@ -104,8 +104,8 @@ export const STAGE_ORDER_51: readonly string[] = ['1-1', '1-2', '1-3', '1-4', '2
 
 export const STAGE_NAMES_51: Record<string, string> = {
   '1-1': '共有の作業領域の残りの点検',
-  '1-2': '設置済みの起動係が新しいかの確認',
-  '1-3': '試験用の写し・モデル・cli_status の確認',
+  '1-2': '試験用の写し・モデル・cli_status の確認',
+  '1-3': '設置済みの起動係が新しいかの確認',
   '1-4': 'm51 専用のハブの領域と試験用の編成の用意',
   '2-1': '起動係の新しい操作の直接の呼出し（J-01〜J-04 の観測）',
   '2-2': '専用ハブでの取消しと、担当の終了の後の片付けの観測（J-05 の観測）',
@@ -264,6 +264,8 @@ export type M51State = M12State & {
   stageResults: Record<string, StageResult50>;
   evidence: M51Evidence;
   repoInitPath?: string | null;
+  // 段の並びの版。2 = 1-2 が設定、1-3 が起動係の判定。無ければ旧（1-2 が起動係の判定、1-3 が設定）
+  stageOrder?: 2;
 };
 
 export function emptyEvidence51(): M51Evidence {
@@ -276,7 +278,7 @@ export function newState51(
   carry?: { roster?: VerifyRoster | null } | null,
 ): M51State {
   const base = newState(now, carry ? { config_before_sha256: null, config_after_sha256: null, ...carry } : null);
-  return { ...base, round, stageResults: {}, evidence: emptyEvidence51() };
+  return { ...base, round, stageResults: {}, evidence: emptyEvidence51(), stageOrder: 2 };
 }
 
 export function readState51(statePath: string): M51State | null {
@@ -284,10 +286,27 @@ export function readState51(statePath: string): M51State | null {
   if (raw === null) return null;
   const extra = raw as Partial<M51State>;
   const ev = extra.evidence ?? emptyEvidence51();
+  const stages = { ...raw.stages };
+  const stageResults = { ...(extra.stageResults ?? {}) };
+  if (extra.stageOrder !== 2) {
+    // 旧の並び（1-2 が起動係の判定、1-3 が設定）：旧 1-3（設定）を新 1-2 へ移し、旧 1-2 の記録は捨てる（新 1-3 の判定を必ずやり直す）
+    delete stages['1-2'];
+    delete stageResults['1-2'];
+    if (stages['1-3'] !== undefined) {
+      stages['1-2'] = stages['1-3'];
+      delete stages['1-3'];
+    }
+    if (stageResults['1-3'] !== undefined) {
+      stageResults['1-2'] = stageResults['1-3'];
+      delete stageResults['1-3'];
+    }
+  }
   return {
     ...raw,
+    stages,
+    stageOrder: 2,
     round: extra.round ?? 1,
-    stageResults: extra.stageResults ?? {},
+    stageResults,
     evidence: {
       ...emptyEvidence51(),
       ...ev,
@@ -571,7 +590,7 @@ function normalPorts(hubDir: string): { ports: number[]; problem: string | null 
   return { ports: [...out], problem: null };
 }
 
-// ---- 起動係が古いとき（段1-2）----
+// ---- 起動係が古いとき（段1-3）----
 
 export function launcherReplaceGuide(): string[] {
   return [

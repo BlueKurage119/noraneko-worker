@@ -30,6 +30,7 @@ import {
   m51Layout,
   m51Paths,
   m51Targets,
+  newState51,
   outsideMarker,
   readState51,
   setupSudoLines,
@@ -254,14 +255,17 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
     const code = await runPrepare({ ...baseOptions(area, { launcherFor: old }), io: fake.io });
     assert.equal(code, 1);
     const text = fake.out.join('\n');
-    assert.match(text, /1-2\t不合格/);
+    assert.match(text, /1-2\t合格/);
+    assert.match(text, /1-3\t不合格/);
     assert.match(text, /docs\/setup\/launcher-setup\.md/);
     assert.match(text, /6\.0/);
     assert.match(text, /6\.1/);
+    // 設定の書換えの行は 1-2 で示し済み。1-3 の後ろ（古い案内）では示さない
+    const idxOld = fake.out.findIndex((l) => l.includes('docs/setup/launcher-setup.md'));
     assert.equal(
-      fake.out.some((l) => l.startsWith('sudo ')),
+      fake.out.slice(idxOld).some((l) => l.startsWith('sudo ')),
       false,
-      '古いときは sudo の行を示さない',
+      '古いときは、案内の後に sudo の行を示さない',
     );
     // sudo -n で呼べない（その他の失敗）も止まる
     const broken = (): LauncherPort =>
@@ -270,7 +274,67 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       }) as unknown as LauncherPort;
     const fake2 = makeIo(supervisorForPrepare(area));
     assert.equal(await runPrepare({ ...baseOptions(area, { launcherFor: broken }), io: fake2.io }), 1);
-    assert.match(fake2.out.join('\n'), /1-2\t不合格/);
+    const t2 = [...fake2.out, ...fake2.err].join('\n');
+    assert.match(t2, /1-3\t不合格/);
+    assert.match(t2, /sudo: a password is required/);
+    assert.match(t2, /sudo -n/);
+    assert.match(t2, /sudoers/);
+    // 設定の形式の不正は、設定の書換えが済んだかを確かめる案内になる（sudoers の案内ではない）
+    const badCfg = (): LauncherPort =>
+      ({
+        list: async () => ({ ok: false, error: { code: 'internal', message: '設定ファイルの形式が不正です' } }),
+      }) as unknown as LauncherPort;
+    const fake3 = makeIo(supervisorForPrepare(area));
+    assert.equal(await runPrepare({ ...baseOptions(area, { launcherFor: badCfg }), io: fake3.io }), 1);
+    const t3 = [...fake3.out, ...fake3.err].join('\n');
+    assert.match(t3, /設定ファイルの形式が不正です/);
+    assert.match(t3, /起動係の設定の書換えが済んだか/);
+    assert.doesNotMatch(t3, /sudoers/);
+  });
+
+  it('C-16: 起動係の判定（list）は、設定を試験用の形に書き換える行を確かめた後に呼ぶ', async () => {
+    const area = makeArea();
+    const events: string[] = [];
+    const base = supervisorForPrepare(area);
+    const fake = makeIo((prompt, since) => {
+      events.push('askEnter');
+      base(prompt, since);
+    });
+    const spy = (): LauncherPort =>
+      ({
+        list: async () => {
+          events.push('list');
+          return { ok: true, result: { kind: 'clones', entries: [], truncated: false } };
+        },
+      }) as unknown as LauncherPort;
+    const code = await runPrepare({ ...baseOptions(area, { launcherFor: spy }), io: fake.io });
+    assert.equal(code, 0, fake.out.join('\n'));
+    assert.ok(events.includes('askEnter'));
+    assert.ok(events.indexOf('list') > events.lastIndexOf('askEnter'), events.join(','));
+    const text = fake.out.join('\n');
+    assert.ok(text.indexOf('段1-2') < text.indexOf('段1-3'));
+  });
+
+  it('C-16: 旧の段の並びの結果ファイルは、旧 1-2（起動係の判定）の完了を捨て、旧 1-3（設定）を 1-2 として読む', () => {
+    const area = makeArea();
+    const st = newState51(1, new Date(), {});
+    delete (st as { stageOrder?: number }).stageOrder;
+    const done = { status: '完了' as const, at: 'x', note: 'n' };
+    st.stages = { '1-1': done, '1-2': done, '1-3': { ...done, status: '止まった' as const } };
+    st.stageResults = {
+      '1-1': { startedAt: 'a', endedAt: 'b', status: '合格', summary: null },
+      '1-2': { startedAt: 'a', endedAt: 'b', status: '合格', summary: 'old list' },
+      '1-3': { startedAt: 'a', endedAt: 'b', status: '不合格', summary: 'old config' },
+    };
+    mkdirSync(path.dirname(area.layout.FILES.state), { recursive: true });
+    writeFileSync(area.layout.FILES.state, JSON.stringify(st));
+    const r = readState51(area.layout.FILES.state);
+    assert.ok(r !== null);
+    assert.equal(r.stageOrder, 2);
+    assert.equal(r.stages['1-2']?.status, '止まった', '旧 1-3 の記録が 1-2 へ移る（旧 1-2 の完了は捨てる）');
+    assert.equal(r.stageResults['1-2']?.summary, 'old config');
+    assert.equal(r.stages['1-3'], undefined);
+    assert.equal(r.stageResults['1-3'], undefined);
   });
 
   // 共有の作業領域に残りがある回
