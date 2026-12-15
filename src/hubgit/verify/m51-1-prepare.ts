@@ -164,6 +164,10 @@ function workerUidOf(ctx: Ctx): number | null {
   return (ctx.env.lookupUid ?? defaultLookupUid)(ctx.layout.M12.workerUser);
 }
 
+function launchedRootsOf(ctx: Ctx): string[] {
+  return [ctx.layout.M12.workRoot, ctx.layout.M12.installDir];
+}
+
 // 共有の作業領域の残りを確かめる（1回の流しで1回だけ）。移す行は、普段のハブと受注者のプロセスがないと確かめられたときだけ示す
 async function inspectWorkAreaOnce(ctx: Ctx, stage: string): Promise<void> {
   if (ctx.workAreaChecked) return;
@@ -178,6 +182,7 @@ async function inspectWorkAreaOnce(ctx: Ctx, stage: string): Promise<void> {
         os: ctx.env.os ?? defaultOsView(),
         probe: ctx.env.probe ?? probePort,
         workerUid: workerUidOf(ctx),
+        launchedRoots: launchedRootsOf(ctx),
         ...(ctx.env.normalHubDir !== undefined ? { normalHubDir: ctx.env.normalHubDir } : {}),
       }),
   );
@@ -266,6 +271,7 @@ async function stage12(ctx: Ctx): Promise<void> {
       os: env.os ?? defaultOsView(),
       probe: env.probe ?? probePort,
       workerUid: workerUidOf(ctx),
+      launchedRoots: launchedRootsOf(ctx),
       ...(env.normalHubDir !== undefined ? { normalHubDir: env.normalHubDir } : {}),
     });
     if (blocked !== null) {

@@ -250,6 +250,7 @@ export async function runCheck(env: Check51Env): Promise<number> {
         os,
         probe,
         workerUid: ev.workerUid,
+        launchedRoots: [layout.M12.workRoot, layout.M12.installDir],
         ...(env.normalHubDir !== undefined ? { normalHubDir: env.normalHubDir } : {}),
       })
     : '終わっていない物があります';

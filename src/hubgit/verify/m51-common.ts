@@ -518,6 +518,8 @@ export interface WorkAreaGuardDeps {
   probe: (port: number) => Promise<PortProbe>;
   // 受注者の UID（引けなければ null）
   workerUid: number | null;
+  // 受注者のプロセスのうち「ハブ・起動係が起こした物」を見分ける目印のパス（作業の根・起動係の設置先）
+  launchedRoots: readonly string[];
   // 普段のハブの領域（既定は resolveHubHomeDir）
   normalHubDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -563,9 +565,34 @@ export async function workAreaMoveBlocker(deps: WorkAreaGuardDeps): Promise<stri
   }
   // 受注者のプロセス
   if (deps.workerUid === null) return '受注者の UID を引けず、受注者のプロセスがないことを確かめられません';
-  const mine = procs.filter((p: ProcessInfo) => p.uid === deps.workerUid);
-  if (mine.length > 0) return `受注者のプロセスが ${mine.length} 件動いています。終わるのを待ってから流し直す`;
+  const cmds = deps.os.listCommands();
+  if (cmds === null) return 'ps を読めず、受注者のプロセスがないことを確かめられません';
+  const { launched } = classifyWorkerProcesses(procs, cmds, deps.workerUid, deps.launchedRoots);
+  if (launched.length > 0) return `受注者のプロセスが ${launched.length} 件動いています。終わるのを待ってから流し直す`;
   return null;
+}
+
+// 受注者の UID のプロセスを、ハブ・起動係が起こした物（launched）と、そうでない物（other。画面のログインのセッション、
+// OS・アプリの常駐、codex app-server の常駐など。止められないので数えない）に分ける。
+// command に目印のパスを含む物を見つけ、そのプロセスグループの全メンバーを「起こした物」とする
+// （起動係は CLI を新しいグループで起こすので、CLI 本体の command にパスが無くても同じグループで拾える）
+export function classifyWorkerProcesses(
+  procs: readonly ProcessInfo[],
+  commands: ReadonlyArray<{ pid: number; command: string }>,
+  workerUid: number,
+  roots: readonly string[],
+): { launched: ProcessInfo[]; other: ProcessInfo[] } {
+  const cmdOf = new Map(commands.map((c) => [c.pid, c.command]));
+  const mine = procs.filter((p) => p.uid === workerUid);
+  const launchedGroups = new Set<number>();
+  for (const p of mine) {
+    const c = cmdOf.get(p.pid);
+    if (c !== undefined && roots.some((r) => r.length > 0 && c.includes(r))) launchedGroups.add(p.pgid);
+  }
+  const launched: ProcessInfo[] = [];
+  const other: ProcessInfo[] = [];
+  for (const p of mine) (launchedGroups.has(p.pgid) ? launched : other).push(p);
+  return { launched, other };
 }
 
 function normalPorts(hubDir: string): { ports: number[]; problem: string | null } {

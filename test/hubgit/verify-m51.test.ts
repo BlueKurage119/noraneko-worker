@@ -13,6 +13,7 @@ import { runRun } from '../../src/hubgit/verify/m51-2-run.ts';
 import { runCheck } from '../../src/hubgit/verify/m51-3-check.ts';
 import {
   type CancelEvidence,
+  classifyWorkerProcesses,
   cliStatusConfigLine,
   type DirectEvidence,
   digestSudoLines,
@@ -433,14 +434,35 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
       reason: /普段のポート 47101 を確かめられません/,
     },
     {
-      name: '受注者のプロセスがある',
-      extra: () => ({
+      name: '受注者のプロセスがある（command に作業の根を含む物と、同じグループの別プロセス）',
+      extra: (area: Area) => ({
         os: {
-          listProcesses: () => [{ pid: 900, pgid: 900, uid: WORKER_UID, lstart: 'x' }],
-          listCommands: () => [],
+          listProcesses: () => [
+            { pid: 900, pgid: 900, uid: WORKER_UID, lstart: 'x' },
+            { pid: 901, pgid: 900, uid: WORKER_UID, lstart: 'x' },
+          ],
+          listCommands: () => [
+            { pid: 900, command: `/usr/bin/node ${area.layout.M12.workRoot}/launches/1/run.js` },
+            { pid: 901, command: 'claude --print' },
+          ],
+        },
+      }),
+      reason: /受注者のプロセスが 2 件動いています/,
+    },
+    {
+      name: '受注者のプロセスのうち起動係の設置先を含む物がある',
+      extra: (area: Area) => ({
+        os: {
+          listProcesses: () => [{ pid: 910, pgid: 910, uid: WORKER_UID, lstart: 'x' }],
+          listCommands: () => [{ pid: 910, command: `${area.layout.M12.installDir}/launcher-wrapper` }],
         },
       }),
       reason: /受注者のプロセスが 1 件動いています/,
+    },
+    {
+      name: 'ps の command を読めない',
+      extra: () => ({ os: { listProcesses: () => [], listCommands: () => null } }),
+      reason: /ps を読めず/,
     },
     {
       name: 'ps を読めない',
@@ -475,6 +497,52 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
     });
   }
 
+  it('C-16: 受注者のプロセスの判定は、ハブ・起動係が起こした物に絞る（画面のセッションと codex app-server は数えない）', async () => {
+    const area = makeArea();
+    const roots = [area.layout.M12.workRoot, area.layout.M12.installDir];
+    const procs: ProcessInfo[] = [];
+    const cmds: Array<{ pid: number; command: string }> = [];
+    for (let i = 0; i < 330; i++) {
+      procs.push({ pid: 2000 + i, pgid: 100 + (i % 7), uid: WORKER_UID, lstart: 'x' });
+      cmds.push({ pid: 2000 + i, command: `/System/Library/CoreServices/app${i}` });
+    }
+    procs.push({ pid: 3000, pgid: 3000, uid: WORKER_UID, lstart: 'x' });
+    cmds.push({ pid: 3000, command: '/home/w/.codex/x/codex app-server daemon pid-update-loop' });
+    // 他人のプロセスに作業の根があっても数えない
+    procs.push({ pid: 3100, pgid: 3100, uid: SUP_UID, lstart: 'x' });
+    cmds.push({ pid: 3100, command: `node ${roots[0]}/x` });
+    const guard = (os: {
+      listProcesses: () => ProcessInfo[] | null;
+      listCommands: () => Array<{ pid: number; command: string }> | null;
+    }) =>
+      workAreaMoveBlocker({
+        os,
+        probe: async () => 'refused',
+        workerUid: WORKER_UID,
+        launchedRoots: roots,
+        normalHubDir: area.normalHubDir,
+      });
+    assert.equal(await guard({ listProcesses: () => procs, listCommands: () => cmds }), null);
+    const c = classifyWorkerProcesses(procs, cmds, WORKER_UID, roots);
+    assert.equal(c.launched.length, 0);
+    assert.equal(c.other.length, 331);
+    // 作業の根を含む物と、同じグループの別プロセス（command に目印なし）は数える。別グループは数えない
+    const procs2 = [
+      ...procs,
+      { pid: 4000, pgid: 4000, uid: WORKER_UID, lstart: 'x' },
+      { pid: 4001, pgid: 4000, uid: WORKER_UID, lstart: 'x' },
+      { pid: 4100, pgid: 4100, uid: WORKER_UID, lstart: 'x' },
+    ];
+    const cmds2 = [
+      ...cmds,
+      { pid: 4000, command: `${roots[1]}/launcher-wrapper` },
+      { pid: 4001, command: 'claude' },
+      { pid: 4100, command: `node ${roots[0]}/clones/x` },
+    ];
+    const r = await guard({ listProcesses: () => procs2, listCommands: () => cmds2 });
+    assert.match(r ?? '', /受注者のプロセスが 3 件動いています/);
+  });
+
   it('C-16: 純粋な部品：移す行の判定、sudo の行の形、通知の文からの取出し', async () => {
     const area = makeArea();
     const t = m51Targets(area.layout, 1);
@@ -494,6 +562,7 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
         os: idleOs,
         probe: async () => 'refused',
         workerUid: WORKER_UID,
+        launchedRoots: [area.layout.M12.workRoot, area.layout.M12.installDir],
         normalHubDir: area.normalHubDir,
       }),
       null,
@@ -1005,7 +1074,7 @@ describe('Issue 51 C-16：実機スクリプト m51-1・m51-2・m51-3', () => {
         if (!state.cancelled) out.push({ pid: 4242, pgid: 4242, uid: WORKER_UID, lstart: 'x' });
         return out;
       },
-      listCommands: () => [],
+      listCommands: () => (state.cancelled ? [] : [{ pid: 4242, command: `${layout.M12.workRoot}/launches/1/cli` }]),
     };
     const fake = makeIo(() => undefined);
     fake.onLine = (line) => {
