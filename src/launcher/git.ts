@@ -380,7 +380,23 @@ export async function hasUntrackedFiles(
     }
     return true;
   }
-  return false;
+  // 担当が足した未追跡の .gitignore が、自分自身（と作業ファイル）を除外してしまう場合に備え、
+  // 除外規則を当てずに未追跡の .gitignore の有無だけを別に確かめる（PR #57 のレビュー）。
+  // 無視されたディレクトリの下のものも拾う（--directory を付けない）
+  const ig = await runGit(
+    runner,
+    config,
+    userInfo,
+    ['ls-files', '--others', ...excludes, '-z', '--', ':(glob)**/.gitignore'],
+    { repoDir: cloneReal, maxOutputBytes: UNTRACKED_OUTPUT_LIMIT },
+  );
+  if (ig.truncated === true && ig.stdout.length > 0) {
+    return true;
+  }
+  if (ig.code !== 0) {
+    throw new LauncherOpError('git_failed', '未追跡ファイルの確認に失敗しました');
+  }
+  return ig.stdout.length > 0;
 }
 
 export interface IndexInspection {

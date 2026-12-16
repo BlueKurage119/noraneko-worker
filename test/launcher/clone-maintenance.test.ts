@@ -258,6 +258,33 @@ describe('Issue 51 起動係の作り直し・破棄・一覧・CLI の状態・
       assert.equal((await destroy(b.dir)).outcome, 'removed');
     });
 
+    it('C-01 ④b: 未追跡の .gitignore が `*` で自分自身と作業ファイルを除外しても未追跡ありとなり、破棄は保留される。追跡済みの .gitignore による除外だけなら false のまま', async () => {
+      // 元のコミットに無い場所（sub/）に、`*` を書いた未追跡の .gitignore と作業ファイルを足す
+      const a = await makeClone();
+      mkdirSync(path.join(a.dir, 'sub'));
+      writeFileSync(path.join(a.dir, 'sub', '.gitignore'), '*\n', 'utf8');
+      writeFileSync(path.join(a.dir, 'sub', 'work.txt'), 'x', 'utf8');
+      assert.equal((await opCloneStatus(deps, { clone_path: a.dir })).untracked, true);
+      const before = treeDigest(a.dir);
+      assert.deepEqual(await destroy(a.dir), {
+        outcome: 'kept',
+        reason: 'uncommitted',
+        dirty_tracked: false,
+        untracked: true,
+      });
+      assert.equal(treeDigest(a.dir), before);
+      // 無視されたディレクトリの下の未追跡の .gitignore も拾う
+      const b = await makeClone();
+      mkdirSync(path.join(b.dir, 'ignored-out'));
+      writeFileSync(path.join(b.dir, 'ignored-out', '.gitignore'), '*\n', 'utf8');
+      assert.equal((await opCloneStatus(deps, { clone_path: b.dir })).untracked, true);
+      // 追跡済みの .gitignore で除外されたファイルだけなら false
+      const c = await makeClone();
+      writeFileSync(path.join(c.dir, 'build.log'), 'x', 'utf8');
+      assert.equal((await opCloneStatus(deps, { clone_path: c.dir })).untracked, false);
+      assert.equal((await destroy(c.dir)).outcome, 'removed');
+    });
+
     it('C-01 ⑤: Git の設定に禁止の項目、壊れた .git は kept・status_unknown', async () => {
       const a = await makeClone();
       git(a.dir, 'config', 'core.sshCommand', 'x');
