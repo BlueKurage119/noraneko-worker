@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import path from 'node:path';
-import type { KillProcessGroupResult } from '../contracts/launcher.ts';
+import type { KillProcessGroupResult, ProcessGroupListEntry } from '../contracts/launcher.ts';
 import { LauncherOpError } from './config.ts';
 
 export interface ProcessInfo {
@@ -265,6 +265,71 @@ export async function terminateDirectProcessGroup(
   };
 }
 
+// 自分が起こして作ったグループを、リーダーが先に消えていても、残りのメンバーごと止める（cli-status 用。指摘15）。
+// 照合：残りのメンバーがすべて自分の UID であること。さらに、リーダーが居るときは、起動直後に観測した
+// 開始時刻と一致すること（番号を使い回した同じ UID の別グループに送らないため）。リーダーが居ずメンバーだけ
+// 残っているなら、その番号は使い回されていない（番号はグループが空になるまで再利用されない）ので UID の照合だけで送る。
+// leaderStartedAt が null（起動直後に終わって観測できなかった）のとき、リーダーが居れば送らない
+export async function terminateOwnedProcessGroup(
+  ctrl: ProcessControl,
+  pgid: number,
+  leaderStartedAt: string | null,
+): Promise<{ readonly verifiedGone: boolean; readonly remaining: number }> {
+  const expectedUid = ctrl.selfUid();
+  const check = async (): Promise<readonly ProcessInfo[] | 'foreign'> => {
+    const members = (await ctrl.listProcesses()).filter((p) => p.pgid === pgid);
+    if (members.some((p) => p.uid !== expectedUid)) {
+      return 'foreign';
+    }
+    const leader = members.find((p) => p.pid === pgid);
+    if (leader !== undefined && (leaderStartedAt === null || leader.lstart !== leaderStartedAt)) {
+      return 'foreign';
+    }
+    return members;
+  };
+  const first = await check();
+  if (first === 'foreign') {
+    return { verifiedGone: false, remaining: -1 };
+  }
+  if (first.length === 0) {
+    return { verifiedGone: true, remaining: 0 };
+  }
+  ctrl.killProcess(-pgid, 'SIGTERM');
+  let remaining = await waitForEmptyGroup(ctrl, pgid, TERM_WAIT_MS);
+  if (remaining.length === 0) {
+    return { verifiedGone: true, remaining: 0 };
+  }
+  const second = await check();
+  if (second === 'foreign') {
+    return { verifiedGone: false, remaining: -1 };
+  }
+  if (second.length === 0) {
+    return { verifiedGone: true, remaining: 0 };
+  }
+  ctrl.killProcess(-pgid, 'SIGKILL');
+  remaining = await waitForEmptyGroup(ctrl, pgid, KILL_WAIT_MS);
+  return { verifiedGone: remaining.length === 0, remaining: remaining.length };
+}
+
 export function resolveGroupChildPath(): string {
   return path.join(import.meta.dirname, 'group-child.ts');
+}
+
+// 同じ UID のプロセスをプロセスグループごとにまとめる（Issue 51 の 2.1.4）。コマンド行・引数は読まない
+export function summarizeProcessGroups(procs: readonly ProcessInfo[], uid: number): ProcessGroupListEntry[] {
+  const groups = new Map<number, { count: number; leaderStartedAt: string | null }>();
+  for (const p of procs) {
+    if (p.uid !== uid) {
+      continue;
+    }
+    const g = groups.get(p.pgid) ?? { count: 0, leaderStartedAt: null };
+    g.count += 1;
+    if (p.pid === p.pgid) {
+      g.leaderStartedAt = p.lstart;
+    }
+    groups.set(p.pgid, g);
+  }
+  return [...groups.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([pgid, g]) => ({ pgid, leader_started_at: g.leaderStartedAt, process_count: g.count }));
 }

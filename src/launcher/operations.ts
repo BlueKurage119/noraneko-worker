@@ -13,31 +13,44 @@ import {
   rmSync,
   statSync,
   unlinkSync,
+  writeSync,
 } from 'node:fs';
 import path from 'node:path';
 import { type Commit, type GitAuthor, WorkNo } from '../contracts/common.ts';
 import type { CliKind } from '../contracts/domain.ts';
-import type {
-  AccessProbe,
-  CheckCommandResult,
-  CloneStatusRequest,
-  CloneStatusResult,
-  CreateCloneRequest,
-  CreateCloneResult,
-  KillProcessGroupRequest,
-  KillProcessGroupResult,
-  LaunchCliRequest,
-  LaunchFrame,
-  MakeDeliveryCommitRequest,
-  MakeDeliveryCommitResult,
-  RunChecksRequest,
-  RunChecksResult,
-  VerifyAccessRequest,
-  VerifyAccessResult,
-  VerifyInstructionsRequest,
-  VerifyInstructionsResult,
-  WriteFileRequest,
-  WriteFileResult,
+import {
+  type AccessProbe,
+  type CheckCommandResult,
+  type CliStatusRequest,
+  type CliStatusResult,
+  type CloneListEntry,
+  type CloneStatusRequest,
+  type CloneStatusResult,
+  CREATE_CLEANUP_UNCONFIRMED_MESSAGE,
+  type CreateCloneRequest,
+  type CreateCloneResult,
+  type DestroyCloneRequest,
+  type DestroyCloneResult,
+  type KillProcessGroupRequest,
+  type KillProcessGroupResult,
+  type LaunchCliRequest,
+  type LaunchFrame,
+  LIST_MAX_ENTRIES,
+  type ListRequest,
+  type ListResult,
+  type MakeDeliveryCommitRequest,
+  type MakeDeliveryCommitResult,
+  OPERATION_IN_PROGRESS,
+  type RebuildCloneRequest,
+  type RebuildCloneResult,
+  type RunChecksRequest,
+  type RunChecksResult,
+  type VerifyAccessRequest,
+  type VerifyAccessResult,
+  type VerifyInstructionsRequest,
+  type VerifyInstructionsResult,
+  type WriteFileRequest,
+  type WriteFileResult,
 } from '../contracts/launcher.ts';
 import {
   buildBaseEnv,
@@ -52,6 +65,8 @@ import {
 import {
   type GitRunner,
   hasTrackedDiff,
+  hasUntrackedFiles,
+  inspectIndex,
   revParseCommit,
   runGit,
   runGitChecked,
@@ -62,12 +77,16 @@ import {
 import type { GroupChildEvent, GroupChildLaunchMessage } from './group-child.ts';
 import {
   atomicReplaceFileNoFollow,
+  CLONE_SEGMENT_PATTERN,
   ensureDirUnderBase,
   isStrictlyInside,
+  type MaintainableClonePath,
+  prepareNewClonePath,
   readFileNoFollow,
   resolveExistingClonePath,
-  resolveNewClonePath,
+  resolveMaintainableClonePath,
   resolveRegisteredMirrorPath,
+  verifyCloneGitStructure,
   verifyNoSymlinkFromBase,
   writeFileExclusiveNoFollow,
 } from './paths.ts';
@@ -76,7 +95,9 @@ import {
   observeGroupLeader,
   type ProcessControl,
   resolveGroupChildPath,
+  summarizeProcessGroups,
   terminateDirectProcessGroup,
+  terminateOwnedProcessGroup,
 } from './process-group.ts';
 
 const MAX_CHECK_OUTPUT_BYTES = 1024 * 1024;
@@ -88,16 +109,236 @@ export interface LauncherDeps {
   readonly gitRunner: GitRunner;
   readonly processControl: ProcessControl;
   readonly nodeExecutable: string;
+  // cli-status の時間の上限（ミリ秒）。省略時は 10 秒（Issue 51 の 2.1.5。試験で短くするための口）
+  readonly cliStatusTimeoutMs?: number;
+}
+
+// ── 場所ごとの作業中の印（Issue 51 の 2.1.9）──────────────────────────────
+
+const OP_MARKER_PREFIX = '.op-';
+// 中身が読めない・空の印を、生きているとみなす時間
+const EMPTY_MARKER_GRACE_MS = 60_000;
+
+export interface OpMarker {
+  // 印を消す。何度呼んでもよい
+  release(): void;
+}
+
+function operationInProgressError(): LauncherOpError {
+  return new LauncherOpError('precondition', `${OPERATION_IN_PROGRESS}: 同じ場所で前の操作が続いています`);
+}
+
+// 既にある印が、生きている操作のものか
+async function isOpMarkerLive(deps: LauncherDeps, markerPath: string): Promise<boolean> {
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(markerPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return false;
+    }
+    throw new LauncherOpError('internal', '作業中の印を確認できません');
+  }
+  let parsed: { pid: number; started_at: string | null } | null = null;
+  if (st.isFile()) {
+    try {
+      const raw = JSON.parse(readFileNoFollow(markerPath).toString('utf8')) as unknown;
+      if (
+        typeof raw === 'object' &&
+        raw !== null &&
+        Number.isSafeInteger((raw as { pid?: unknown }).pid) &&
+        ((raw as { pid: number }).pid as number) > 0 &&
+        (typeof (raw as { started_at?: unknown }).started_at === 'string' ||
+          (raw as { started_at?: unknown }).started_at === null)
+      ) {
+        parsed = raw as { pid: number; started_at: string | null };
+      }
+    } catch {
+      parsed = null;
+    }
+  }
+  if (parsed === null) {
+    // 中身が読めない・空の印：作られて60秒未満なら生きているとみなし、60秒以上なら残りとみなす
+    return Date.now() - st.mtimeMs < EMPTY_MARKER_GRACE_MS;
+  }
+  const procs = await deps.processControl.listProcesses();
+  return procs.some((p) => p.pid === parsed.pid && (parsed.started_at === null || p.lstart === parsed.started_at));
+}
+
+// dir の中に、名前 name の場所の作業中の印を排他作成する。生きている印があれば operation_in_progress
+export async function acquireOpMarker(deps: LauncherDeps, dir: string, name: string): Promise<OpMarker> {
+  const markerPath = path.join(dir, `${OP_MARKER_PREFIX}${name}`);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    let fd: number;
+    try {
+      fd = openSync(
+        markerPath,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,
+        0o600,
+      );
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        if (await isOpMarkerLive(deps, markerPath)) {
+          throw operationInProgressError();
+        }
+        // 起動係ごと落ちた残り：消して取り直す。古い印の回収は、回収用の排他（.reclaim）の下で、生死を確かめ直してから行う
+        // （2プロセスが同じ古い印を読んでも、片方が取り直した新しい印をもう片方が消さないため。指摘04）
+        const lockPath = `${markerPath}.reclaim`;
+        let lockFd: number;
+        try {
+          lockFd = openSync(
+            lockPath,
+            fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,
+            0o600,
+          );
+        } catch (lockErr) {
+          if ((lockErr as NodeJS.ErrnoException).code === 'EEXIST') {
+            // 別の回収が進行中（古い回収用の印が残っていても、60秒を過ぎれば残りとして消す）
+            try {
+              if (Date.now() - lstatSync(lockPath).mtimeMs >= EMPTY_MARKER_GRACE_MS) {
+                unlinkSync(lockPath);
+              }
+            } catch {
+              // 無視
+            }
+            throw operationInProgressError();
+          }
+          throw new LauncherOpError('internal', '作業中の印を回収できません');
+        }
+        try {
+          closeSync(lockFd);
+          if (await isOpMarkerLive(deps, markerPath)) {
+            throw operationInProgressError();
+          }
+          try {
+            unlinkSync(markerPath);
+          } catch {
+            // 既に消えていれば取り直しで進む
+          }
+        } finally {
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            // 無視
+          }
+        }
+        continue;
+      }
+      throw new LauncherOpError('internal', '作業中の印を作れません');
+    }
+    let ownData: Buffer = Buffer.alloc(0);
+    try {
+      const pid = deps.processControl.selfPid();
+      let startedAt: string | null = null;
+      try {
+        startedAt = (await deps.processControl.listProcesses()).find((p) => p.pid === pid)?.lstart ?? null;
+      } catch {
+        startedAt = null;
+      }
+      const data = Buffer.from(JSON.stringify({ pid, started_at: startedAt }), 'utf8');
+      let offset = 0;
+      while (offset < data.length) {
+        offset += writeSync(fd, data, offset, data.length - offset);
+      }
+      ownData = data;
+    } catch {
+      try {
+        closeSync(fd);
+      } catch {
+        // 無視
+      }
+      try {
+        unlinkSync(markerPath);
+      } catch {
+        // 無視
+      }
+      throw new LauncherOpError('internal', '作業中の印を書けません');
+    }
+    closeSync(fd);
+    let released = false;
+    return {
+      release() {
+        if (released) {
+          return;
+        }
+        released = true;
+        try {
+          // 自分が置いた印だけを消す（別の操作が取り直した印は消さない。指摘04）
+          if (readFileNoFollow(markerPath).equals(ownData)) {
+            unlinkSync(markerPath);
+          }
+        } catch {
+          // 既に無ければよい
+        }
+      },
+    };
+  }
+  throw new LauncherOpError('internal', '作業中の印を取り直せません');
+}
+
+function pathExistsNoFollow(target: string): boolean {
+  try {
+    lstatSync(target);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return false;
+    }
+    throw new LauncherOpError('internal', 'クローン先の確認に失敗しました');
+  }
+}
+
+// 作り直し・破棄の場所の解決。対象がまだ無くても、同じ場所に生きている作成の印があれば、not_found ではなく
+// operation_in_progress にする（作成が印を置いた後、Git が対象を作る前の隙。指摘04）
+async function resolveMaintainableOrInProgress(deps: LauncherDeps, clonePath: string): Promise<MaintainableClonePath> {
+  try {
+    return resolveMaintainableClonePath(deps.config, clonePath);
+  } catch (err) {
+    if (err instanceof LauncherOpError && err.code === 'not_found') {
+      const [tier1Name, tier2Name] = path.relative(deps.config.clonesRoot, clonePath).split(path.sep);
+      if (tier1Name !== undefined && tier2Name !== undefined) {
+        const marker = path.join(deps.config.clonesRoot, tier1Name, `${OP_MARKER_PREFIX}${tier2Name}`);
+        if (await isOpMarkerLive(deps, marker)) {
+          throw operationInProgressError();
+        }
+      }
+    }
+    throw err;
+  }
 }
 
 // 1. create-clone
 export async function opCreateClone(deps: LauncherDeps, req: CreateCloneRequest): Promise<CreateCloneResult> {
   validateAuthor(req.author);
   const mirrorReal = resolveRegisteredMirrorPath(deps.config, req.mirror_path);
-  const cloneTarget = resolveNewClonePath(deps.config, req.clone_path);
+  const plan = prepareNewClonePath(deps.config, req.clone_path);
+  const cloneTarget = plan.target;
+  if (plan.exists) {
+    // 前の操作が続いているならそれを知らせる。そうでなければ既存の拒否
+    if (
+      await isOpMarkerLive(
+        deps,
+        path.join(path.dirname(cloneTarget), `${OP_MARKER_PREFIX}${path.basename(cloneTarget)}`),
+      )
+    ) {
+      throw operationInProgressError();
+    }
+    throw new LauncherOpError('precondition', '指定されたクローン先は既に存在します');
+  }
   const workRef = await validateWorkBranch(deps.gitRunner, deps.config, deps.userInfo, req.work_branch);
   const safeDirs = [mirrorReal];
 
+  const marker = await acquireOpMarker(deps, path.dirname(cloneTarget), path.basename(cloneTarget));
+  // 印を取る間に別の操作が作り終えていないか確かめ直す。ここは try の外：この確かめでの拒否や例外は、
+  // 他の操作が作った既存のクローンに対するものなので、下の片付け（rmSync）に渡さない。印だけ放す
+  try {
+    if (pathExistsNoFollow(cloneTarget)) {
+      throw new LauncherOpError('precondition', '指定されたクローン先は既に存在します');
+    }
+  } catch (err) {
+    marker.release();
+    throw err;
+  }
   let cloneCreated = false;
   try {
     await runGitChecked(
@@ -190,14 +431,31 @@ export async function opCreateClone(deps: LauncherDeps, req: CreateCloneRequest)
 
     return { head };
   } catch (err) {
-    if (cloneCreated) {
+    // 印を取った後は、クローン先が無いことを確かめてある。何か残っていれば、この操作が作りかけたもの
+    let leftover = cloneCreated;
+    if (!leftover) {
+      try {
+        leftover = pathExistsNoFollow(cloneTarget);
+      } catch {
+        leftover = true;
+      }
+    }
+    if (leftover) {
+      let confirmed = false;
       try {
         rmSync(cloneTarget, { recursive: true, force: true });
+        confirmed = !pathExistsNoFollow(cloneTarget);
       } catch {
-        // 片付け失敗は元のエラーを優先する
+        confirmed = false;
+      }
+      if (!confirmed) {
+        // 消せたと確かめられないときは、元の拒否を返さない（ハブは実体が残りうるものとして保留にする。指摘12）
+        throw new LauncherOpError('internal', CREATE_CLEANUP_UNCONFIRMED_MESSAGE);
       }
     }
     throw err;
+  } finally {
+    marker.release();
   }
 }
 
@@ -869,11 +1127,13 @@ export async function opCloneStatus(deps: LauncherDeps, req: CloneStatusRequest)
   }
 
   const dirtyTracked = await hasTrackedDiff(deps.gitRunner, deps.config, deps.userInfo, cloneReal);
+  const untracked = await hasUntrackedFiles(deps.gitRunner, deps.config, deps.userInfo, cloneReal);
 
   return {
     head,
     branch,
     dirty_tracked: dirtyTracked,
+    untracked,
   };
 }
 
@@ -1589,5 +1849,459 @@ export async function opVerifyAccess(deps: LauncherDeps, req: VerifyAccessReques
     mirror_writable: mirrorWritable,
     source_readable: sourceReadable,
     probes,
+  };
+}
+
+// ── Issue 51 の新しい4操作 ──────────────────────────────────────────────
+
+// 作り直し・破棄の対象の、状態の検査。形と Git の設定が正しく、Git を安全に呼べるかを確かめる
+async function verifyCloneState(deps: LauncherDeps, cloneReal: string): Promise<void> {
+  verifyCloneGitStructure(cloneReal);
+  await verifyCloneGitConfig(deps.gitRunner, deps.config, deps.userInfo, cloneReal);
+}
+
+// 10. rebuild-clone（Issue 51 の 2.1.2）
+export async function opRebuildClone(deps: LauncherDeps, req: RebuildCloneRequest): Promise<RebuildCloneResult> {
+  validateAuthor(req.author);
+  const mirrorReal = resolveRegisteredMirrorPath(deps.config, req.mirror_path);
+  const workRef = await validateWorkBranch(deps.gitRunner, deps.config, deps.userInfo, req.work_branch);
+  const place = await resolveMaintainableOrInProgress(deps, req.clone_path);
+  const safeDirs = [mirrorReal];
+
+  const marker = await acquireOpMarker(deps, place.tier1Dir, place.tier2Name);
+  try {
+    // クローンの形と Git の設定は状態の条件。満たさなければ precondition にする
+    try {
+      await verifyCloneState(deps, place.cloneReal);
+    } catch (err) {
+      if (err instanceof LauncherOpError && err.code === 'path_not_allowed') {
+        throw new LauncherOpError('precondition', `クローンの形又は Git の設定が正しくありません: ${err.message}`);
+      }
+      throw err;
+    }
+
+    const cloneReal = place.cloneReal;
+    // ①残っていた変更の有無を控える（中身は読まない）
+    const hadDirtyTracked = await hasTrackedDiff(deps.gitRunner, deps.config, deps.userInfo, cloneReal);
+    const hadUntracked = await hasUntrackedFiles(deps.gitRunner, deps.config, deps.userInfo, cloneReal);
+    const hadNote = `（had_dirty_tracked=${hadDirtyTracked}, had_untracked=${hadUntracked}）`;
+
+    try {
+      // ②コミットがクローンになければ、create-clone と同じ呼び方で写しから取る
+      let fetched = false;
+      const catCheck = await runGit(deps.gitRunner, deps.config, deps.userInfo, ['cat-file', '-t', req.target_commit], {
+        repoDir: cloneReal,
+      });
+      if (catCheck.code !== 0) {
+        await runGitChecked(
+          deps.gitRunner,
+          deps.config,
+          deps.userInfo,
+          [
+            'fetch',
+            '--no-tags',
+            '--no-write-fetch-head',
+            '--no-auto-maintenance',
+            '--refmap=',
+            '--',
+            mirrorReal,
+            req.target_commit,
+          ],
+          '対象コミットの取得に失敗しました',
+          { repoDir: cloneReal, transferSafeDirs: safeDirs },
+        );
+        fetched = true;
+      }
+      // ③コミットの型
+      await verifyCommitObject(deps.gitRunner, deps.config, deps.userInfo, cloneReal, req.target_commit);
+      // ④作業ブランチを対象のコミットへ向け直し、作業ツリーを合わせる
+      await runGitChecked(
+        deps.gitRunner,
+        deps.config,
+        deps.userInfo,
+        ['checkout', '--no-recurse-submodules', '-f', '-B', req.work_branch, req.target_commit, '--'],
+        '作業ブランチの作り直しに失敗しました',
+        { repoDir: cloneReal },
+      );
+      // ⑤未追跡と、除外したものも消す
+      await runGitChecked(
+        deps.gitRunner,
+        deps.config,
+        deps.userInfo,
+        ['clean', '-ffdx'],
+        '未追跡ファイルの消去に失敗しました',
+        { repoDir: cloneReal },
+      );
+      // ⑥作成者を設定し直す
+      await runGitChecked(
+        deps.gitRunner,
+        deps.config,
+        deps.userInfo,
+        ['config', 'user.name', req.author.name],
+        '作成者名の設定に失敗しました',
+        { repoDir: cloneReal },
+      );
+      await runGitChecked(
+        deps.gitRunner,
+        deps.config,
+        deps.userInfo,
+        ['config', 'user.email', req.author.email],
+        '作成者メールの設定に失敗しました',
+        { repoDir: cloneReal },
+      );
+      // ⑦結果を確かめる
+      const head = await revParseCommit(deps.gitRunner, deps.config, deps.userInfo, cloneReal, 'HEAD');
+      const symOut = await runGitChecked(
+        deps.gitRunner,
+        deps.config,
+        deps.userInfo,
+        ['symbolic-ref', '--quiet', 'HEAD'],
+        '先頭参照の確認に失敗しました',
+        { repoDir: cloneReal },
+      );
+      if (head !== req.target_commit || symOut.toString('utf8').trim() !== workRef) {
+        throw new LauncherOpError('git_failed', '作り直したクローンの先頭またはブランチが一致しません');
+      }
+      if (
+        (await hasTrackedDiff(deps.gitRunner, deps.config, deps.userInfo, cloneReal)) ||
+        (await hasUntrackedFiles(deps.gitRunner, deps.config, deps.userInfo, cloneReal))
+      ) {
+        throw new LauncherOpError('git_failed', '作り直したクローンに差分又は未追跡のファイルが残っています');
+      }
+      return { head, had_dirty_tracked: hadDirtyTracked, had_untracked: hadUntracked, fetched };
+    } catch (err) {
+      // ④以降の失敗にも ①の結果（有無だけ）を添える
+      if (err instanceof LauncherOpError) {
+        throw new LauncherOpError(err.code, `${err.message}${hadNote}`);
+      }
+      throw new LauncherOpError('internal', `起動係の内部処理で予期しないエラーが発生しました${hadNote}`);
+    }
+  } finally {
+    marker.release();
+  }
+}
+
+interface DestroyInspection {
+  readonly verdict: 'clean' | 'uncommitted' | 'unknown';
+  readonly dirtyTracked: boolean | null;
+  readonly untracked: boolean | null;
+}
+
+// 破棄の前の検査（Issue 51 の 2.1.3・2.1.6）。例外は投げず、確かめられなければ unknown
+async function inspectCloneForDestroy(deps: LauncherDeps, cloneReal: string): Promise<DestroyInspection> {
+  const unknown: DestroyInspection = { verdict: 'unknown', dirtyTracked: null, untracked: null };
+  try {
+    await verifyCloneState(deps, cloneReal);
+  } catch {
+    return unknown;
+  }
+  try {
+    const index = await inspectIndex(deps.gitRunner, deps.config, deps.userInfo, cloneReal);
+    if (index.hasSubmodule || index.hasHiddenChangeMark) {
+      return unknown;
+    }
+    if (index.hasUnmerged) {
+      let untracked: boolean | null = null;
+      try {
+        untracked = await hasUntrackedFiles(deps.gitRunner, deps.config, deps.userInfo, cloneReal, {
+          strictUnreadable: true,
+        });
+      } catch {
+        untracked = null;
+      }
+      return { verdict: 'uncommitted', dirtyTracked: true, untracked };
+    }
+    const dirtyTracked = await hasTrackedDiff(deps.gitRunner, deps.config, deps.userInfo, cloneReal);
+    const untracked = await hasUntrackedFiles(deps.gitRunner, deps.config, deps.userInfo, cloneReal, {
+      strictUnreadable: true,
+    });
+    return { verdict: dirtyTracked || untracked ? 'uncommitted' : 'clean', dirtyTracked, untracked };
+  } catch {
+    return unknown;
+  }
+}
+
+// リンクをたどらず、深い方から消す。持ち主が ownerUid でない要素があれば、そこで止める
+function removeTreeNoFollow(target: string, ownerUid: number): void {
+  const st = lstatSync(target);
+  if (st.uid !== ownerUid) {
+    throw new Error('foreign owner');
+  }
+  if (st.isDirectory()) {
+    if ((st.mode & 0o700) !== 0o700) {
+      // 担当が権限を外したディレクトリは、持ち主の権限を足してから中を消す
+      chmodSync(target, (st.mode & 0o7777) | 0o700);
+    }
+    for (const name of readdirSync(target)) {
+      removeTreeNoFollow(path.join(target, name), ownerUid);
+    }
+    rmdirSync(target);
+    return;
+  }
+  if (st.isFile() && (st.mode & 0o200) === 0) {
+    chmodSync(target, (st.mode & 0o7777) | 0o200);
+  }
+  unlinkSync(target);
+}
+
+// 11. destroy-clone（Issue 51 の 2.1.3）
+export async function opDestroyClone(deps: LauncherDeps, req: DestroyCloneRequest): Promise<DestroyCloneResult> {
+  const place = await resolveMaintainableOrInProgress(deps, req.clone_path);
+  const marker = await acquireOpMarker(deps, place.tier1Dir, place.tier2Name);
+  let removed = false;
+  let result: DestroyCloneResult;
+  try {
+    const inspection = await inspectCloneForDestroy(deps, place.cloneReal);
+    if (!req.allow_uncommitted && inspection.verdict !== 'clean') {
+      result = {
+        outcome: 'kept',
+        reason: inspection.verdict === 'uncommitted' ? 'uncommitted' : 'status_unknown',
+        dirty_tracked: inspection.dirtyTracked,
+        untracked: inspection.untracked,
+      };
+    } else {
+      try {
+        removeTreeNoFollow(place.cloneReal, deps.processControl.selfUid());
+        if (pathExistsNoFollow(place.cloneReal)) {
+          throw new Error('still exists');
+        }
+        removed = true;
+        result = {
+          outcome: 'removed',
+          reason: null,
+          dirty_tracked: inspection.dirtyTracked,
+          untracked: inspection.untracked,
+        };
+      } catch {
+        result = {
+          outcome: 'remove_failed',
+          reason: 'remove_failed',
+          dirty_tracked: inspection.dirtyTracked,
+          untracked: inspection.untracked,
+        };
+      }
+    }
+  } finally {
+    marker.release();
+  }
+  if (removed) {
+    // 段1 のフォルダーが空になれば消す（自分の印を消した後。空でなければ残し、失敗は無視する）
+    try {
+      if (readdirSync(place.tier1Dir).length === 0) {
+        rmdirSync(place.tier1Dir);
+      }
+    } catch {
+      // 無視
+    }
+  }
+  return result;
+}
+
+function listClones(deps: LauncherDeps): ListResult {
+  const entries: CloneListEntry[] = [];
+  let truncated = false;
+  const push = (entry: CloneListEntry): boolean => {
+    if (entries.length >= LIST_MAX_ENTRIES) {
+      truncated = true;
+      return false;
+    }
+    entries.push(entry);
+    return true;
+  };
+  const isCloneShaped = (dir: string): boolean => {
+    try {
+      verifyCloneGitStructure(dir);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  let rootSt: ReturnType<typeof lstatSync>;
+  try {
+    rootSt = lstatSync(deps.config.clonesRoot);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { kind: 'clones', entries, truncated };
+    }
+    throw new LauncherOpError('internal', 'クローン領域を読めません');
+  }
+  if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+    throw new LauncherOpError('path_not_allowed', 'クローン領域が不正です');
+  }
+  // 除外するのは作業中の印だけ。段の名前の規則に合わない名前も、手で確かめる対象として出す（指摘17）
+  const notMarker = (n: string): boolean => !n.startsWith(OP_MARKER_PREFIX);
+  const tier1Names = readdirSync(deps.config.clonesRoot).filter(notMarker).sort();
+  for (const n1 of tier1Names) {
+    const dir1 = path.join(deps.config.clonesRoot, n1);
+    let st1: ReturnType<typeof lstatSync>;
+    try {
+      st1 = lstatSync(dir1);
+    } catch {
+      continue;
+    }
+    if (st1.isSymbolicLink() || !st1.isDirectory() || !CLONE_SEGMENT_PATTERN.test(n1)) {
+      if (!push({ name: n1, kind: 'other' })) {
+        break;
+      }
+      continue;
+    }
+    let hasDotGit = false;
+    try {
+      lstatSync(path.join(dir1, '.git'));
+      hasDotGit = true;
+    } catch {
+      hasDotGit = false;
+    }
+    if (hasDotGit) {
+      // 1段目がクローンの形か、構造の検査で判定する（.git があるだけでは depth1 にしない）
+      if (!push({ name: n1, kind: isCloneShaped(dir1) ? 'depth1' : 'other' })) {
+        break;
+      }
+      continue;
+    }
+    let names2: string[];
+    try {
+      names2 = readdirSync(dir1).filter(notMarker).sort();
+    } catch {
+      continue;
+    }
+    let stop = false;
+    for (const n2 of names2) {
+      const dir2 = path.join(dir1, n2);
+      let kind: CloneListEntry['kind'];
+      try {
+        const st2 = lstatSync(dir2);
+        if (st2.isSymbolicLink() || !st2.isDirectory() || !CLONE_SEGMENT_PATTERN.test(n2)) {
+          kind = 'other';
+        } else {
+          kind = isCloneShaped(dir2) ? 'clone' : 'not_clone';
+        }
+      } catch {
+        continue;
+      }
+      if (!push({ name: `${n1}/${n2}`, kind })) {
+        stop = true;
+        break;
+      }
+    }
+    if (stop) {
+      break;
+    }
+  }
+  return { kind: 'clones', entries, truncated };
+}
+
+// 12. list（Issue 51 の 2.1.4）
+export async function opList(deps: LauncherDeps, req: ListRequest): Promise<ListResult> {
+  if (req.kind === 'clones') {
+    return listClones(deps);
+  }
+  const procs = await deps.processControl.listProcesses();
+  const all = summarizeProcessGroups(procs, deps.processControl.selfUid());
+  const truncated = all.length > LIST_MAX_ENTRIES;
+  return { kind: 'process_groups', groups: all.slice(0, LIST_MAX_ENTRIES), truncated };
+}
+
+const CLI_STATUS_TIMEOUT_MS = 10_000;
+const CLI_STATUS_MAX_OUTPUT_BYTES = 8 * 1024;
+
+// 13. cli-status（Issue 51 の 2.1.5）
+export async function opCliStatus(deps: LauncherDeps, req: CliStatusRequest): Promise<CliStatusResult> {
+  const args = deps.config.raw.cli_status?.[req.cli]?.[req.query];
+  if (args === undefined) {
+    throw new LauncherOpError('precondition', '設定で許されていない問合せです');
+  }
+  const executable = deps.config.raw.clis[req.cli].executable;
+  const timeoutMs = deps.cliStatusTimeoutMs ?? CLI_STATUS_TIMEOUT_MS;
+
+  const child = spawn(executable, [...args], {
+    cwd: deps.userInfo.homedir,
+    env: buildBaseEnv(deps.config, deps.userInfo),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: true,
+    shell: false,
+    windowsHide: true,
+  });
+
+  let exitCode: number | null = null;
+  let exitSignal: NodeJS.Signals | null = null;
+  const closePromise = new Promise<void>((resolve) => {
+    child.once('close', (code, signal) => {
+      exitCode = code;
+      exitSignal = signal;
+      resolve();
+    });
+  });
+  const chunks: Buffer[] = [];
+  let keptBytes = 0;
+  let totalBytes = 0;
+  const pushChunk = (chunk: Buffer) => {
+    totalBytes += chunk.length;
+    if (keptBytes < CLI_STATUS_MAX_OUTPUT_BYTES) {
+      const take = Math.min(chunk.length, CLI_STATUS_MAX_OUTPUT_BYTES - keptBytes);
+      chunks.push(chunk.subarray(0, take));
+      keptBytes += take;
+    }
+  };
+  child.stdout?.on('data', pushChunk);
+  child.stderr?.on('data', pushChunk);
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      child.once('spawn', () => resolve());
+      child.once('error', (err) => reject(err));
+    });
+  } catch {
+    throw new LauncherOpError('internal', 'CLI を起動できませんでした');
+  }
+  const pgid = child.pid;
+  if (pgid === undefined) {
+    throw new LauncherOpError('internal', 'CLI を起動できませんでした');
+  }
+  // 停止の照合に使うリーダーの開始時刻を、起動直後に観測する（観測できなければ null）
+  let leaderStartedAt: string | null = null;
+  try {
+    leaderStartedAt = await observeGroupLeader(deps.processControl, pgid, deps.processControl.selfUid());
+  } catch {
+    leaderStartedAt = null;
+  }
+  // 待ち時間は起動から数える（プロセスの照会の時間を含める）
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      resolve();
+    }, timeoutMs);
+  });
+  await Promise.race([closePromise, timeoutPromise]);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+  }
+
+  if (timedOut) {
+    // 時間切れ：リーダーが先に終わっていても、残ったグループごと止める
+    let verifiedGone = false;
+    try {
+      verifiedGone = (await terminateOwnedProcessGroup(deps.processControl, pgid, leaderStartedAt)).verifiedGone;
+    } catch {
+      verifiedGone = false;
+    }
+    await Promise.race([closePromise, deps.processControl.sleep(500)]);
+    if (!verifiedGone) {
+      throw new LauncherOpError('internal', 'CLI の状態の問合せの終了を確認できませんでした');
+    }
+  } else {
+    // 子が終わっても、孫がグループに残っていれば止める
+    await terminateOwnedProcessGroup(deps.processControl, pgid, leaderStartedAt).catch(() => undefined);
+  }
+
+  return {
+    exit_code: exitCode,
+    signal: exitSignal,
+    timed_out: timedOut,
+    output_b64: Buffer.concat(chunks).toString('base64'),
+    output_truncated: totalBytes > CLI_STATUS_MAX_OUTPUT_BYTES,
   };
 }

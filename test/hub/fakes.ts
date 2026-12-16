@@ -5,17 +5,25 @@ import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { Commit, HubConfig, IsoTime, WorkNo } from '../../src/contracts/common.ts';
 import type { Envelope } from '../../src/contracts/envelope.ts';
 import type {
+  CliStatusRequest,
+  CliStatusResult,
   CloneStatusRequest,
   CloneStatusResult,
   CreateCloneRequest,
   CreateCloneResult,
+  DestroyCloneRequest,
+  DestroyCloneResult,
   ExitFrame,
   KillProcessGroupRequest,
   KillProcessGroupResult,
   LaunchCliRequest,
   LaunchFrame,
+  ListRequest,
+  ListResult,
   MakeDeliveryCommitRequest,
   MakeDeliveryCommitResult,
+  RebuildCloneRequest,
+  RebuildCloneResult,
   RunChecksRequest,
   RunChecksResult,
   VerifyAccessRequest,
@@ -32,6 +40,7 @@ import type {
   FetchDeliveryResult,
   HubGitPort,
   LaunchCliPortResult,
+  LauncherCallOptions,
   LauncherPort,
   LauncherResult,
   MergeEvidence,
@@ -338,7 +347,7 @@ export class FakeLauncherPort implements LauncherPort {
   readonly launched: LaunchedWorkerRecord[] = [];
   // 書き出したファイルの内容（brief.json の確かめ用。Issue 16）
   readonly writtenFiles: Array<{ target: WriteFileRequestInput['target']; content: string }> = [];
-  readonly clones = new Map<string, { head: Commit; branch: string; dirty: boolean }>();
+  readonly clones = new Map<string, { head: Commit; branch: string; dirty: boolean; untracked?: boolean }>();
   readonly deliveryCommits = new Map<string, { deliveryCommit: Commit; parents: Commit[]; trailer: string }>();
   readonly git: FakeHubGitPort;
   nextDeliveryMap = new Map<string, Commit>();
@@ -358,9 +367,24 @@ export class FakeLauncherPort implements LauncherPort {
   killRemaining = 0;
   // 設定すると、cloneStatus の結果をこの関数で決める（null を返せば既定の動き）。Issue 28 の試験用
   cloneStatusOverride: ((req: CloneStatusRequest) => Promise<LauncherResult<CloneStatusResult> | null>) | null = null;
+  // Issue 51 の新しい4操作の代用。設定すると結果をこの関数で決める（null を返せば既定の動き）
+  rebuildCloneOverride:
+    | ((req: RebuildCloneRequest, options?: LauncherCallOptions) => Promise<LauncherResult<RebuildCloneResult> | null>)
+    | null = null;
+  destroyCloneOverride:
+    | ((req: DestroyCloneRequest, options?: LauncherCallOptions) => Promise<LauncherResult<DestroyCloneResult> | null>)
+    | null = null;
+  listOverride:
+    | ((req: ListRequest, options?: LauncherCallOptions) => Promise<LauncherResult<ListResult> | null>)
+    | null = null;
+  cliStatusOverride:
+    | ((req: CliStatusRequest, options?: LauncherCallOptions) => Promise<LauncherResult<CliStatusResult> | null>)
+    | null = null;
   // true のとき、createClone は既にある場所（作成済み、又は occupiedClonePaths）への作成を拒否する（起動係と同じ。Issue 28）
   strictClonePaths = false;
   readonly occupiedClonePaths = new Set<string>();
+  // true のとき、createClone は場所にかかわらず「既に存在」の拒否を返す（起動係の拒否の代用。Issue 51）
+  refuseCreateClone = false;
   // 設定すると、createClone が返す先頭をこの値にする（clone_head_mismatch の試験用）
   createCloneHeadOverride: Commit | null = null;
   private pgidSeq = 1000;
@@ -392,6 +416,9 @@ export class FakeLauncherPort implements LauncherPort {
       commit: req.base_commit,
       detail: { mirror_path: req.mirror_path, clone_path: req.clone_path, author: req.author },
     });
+    if (this.refuseCreateClone) {
+      return { ok: false, error: { code: 'precondition', message: '指定されたクローン先は既に存在します（試験用）' } };
+    }
     if (this.strictClonePaths && (this.clones.has(req.clone_path) || this.occupiedClonePaths.has(req.clone_path))) {
       return { ok: false, error: { code: 'precondition', message: '作成先が既にあります（試験用）' } };
     }
@@ -460,7 +487,112 @@ export class FakeLauncherPort implements LauncherPort {
       return { ok: false, error: { code: 'not_found', message: 'クローンがありません' } };
     }
     this.calls.push({ port: 'launcher', op: 'cloneStatus', commit: st.head, detail: { clone_path: req.clone_path } });
-    return { ok: true, result: { head: st.head, branch: st.branch, dirty_tracked: st.dirty } };
+    return {
+      ok: true,
+      result: {
+        head: st.head,
+        branch: st.branch,
+        dirty_tracked: st.dirty,
+        // 新しい起動係は常に untracked を返す。古い起動係の応答は cloneStatusOverride で試す
+        untracked: st.untracked ?? false,
+      },
+    };
+  }
+
+  async rebuildClone(
+    req: RebuildCloneRequest,
+    options?: LauncherCallOptions,
+  ): Promise<LauncherResult<RebuildCloneResult>> {
+    this.calls.push({
+      port: 'launcher',
+      op: 'rebuildClone',
+      commit: req.target_commit,
+      detail: { clone_path: req.clone_path, work_branch: req.work_branch },
+    });
+    if (this.rebuildCloneOverride !== null) {
+      const custom = await this.rebuildCloneOverride(req, options);
+      if (custom !== null) return custom;
+    }
+    const st = this.clones.get(req.clone_path);
+    if (st === undefined) {
+      return { ok: false, error: { code: 'not_found', message: 'クローンがありません' } };
+    }
+    const result: RebuildCloneResult = {
+      head: req.target_commit,
+      had_dirty_tracked: st.dirty,
+      had_untracked: st.untracked ?? false,
+      fetched: false,
+    };
+    st.head = req.target_commit;
+    st.branch = req.work_branch;
+    st.dirty = false;
+    st.untracked = false;
+    return { ok: true, result };
+  }
+
+  async destroyClone(
+    req: DestroyCloneRequest,
+    options?: LauncherCallOptions,
+  ): Promise<LauncherResult<DestroyCloneResult>> {
+    this.calls.push({
+      port: 'launcher',
+      op: 'destroyClone',
+      detail: { clone_path: req.clone_path, allow_uncommitted: req.allow_uncommitted },
+    });
+    if (this.destroyCloneOverride !== null) {
+      const custom = await this.destroyCloneOverride(req, options);
+      if (custom !== null) return custom;
+    }
+    const st = this.clones.get(req.clone_path);
+    if (st === undefined) {
+      return { ok: false, error: { code: 'not_found', message: 'クローンがありません' } };
+    }
+    const untracked = st.untracked ?? false;
+    if (!req.allow_uncommitted && (st.dirty || untracked)) {
+      return {
+        ok: true,
+        result: { outcome: 'kept', reason: 'uncommitted', dirty_tracked: st.dirty, untracked },
+      };
+    }
+    this.clones.delete(req.clone_path);
+    return {
+      ok: true,
+      result: { outcome: 'removed', reason: null, dirty_tracked: st.dirty, untracked },
+    };
+  }
+
+  async list(req: ListRequest, options?: LauncherCallOptions): Promise<LauncherResult<ListResult>> {
+    this.calls.push({ port: 'launcher', op: 'list', detail: { kind: req.kind } });
+    if (this.listOverride !== null) {
+      const custom = await this.listOverride(req, options);
+      if (custom !== null) return custom;
+    }
+    if (req.kind === 'clones') {
+      const entries = [...this.clones.keys()].map((p) => ({
+        name: p.split('/').slice(-2).join('/'),
+        kind: 'clone' as const,
+      }));
+      return { ok: true, result: { kind: 'clones', entries, truncated: false } };
+    }
+    return { ok: true, result: { kind: 'process_groups', groups: [], truncated: false } };
+  }
+
+  async cliStatus(req: CliStatusRequest, options?: LauncherCallOptions): Promise<LauncherResult<CliStatusResult>> {
+    this.calls.push({ port: 'launcher', op: 'cliStatus', detail: { cli: req.cli, query: req.query } });
+    if (this.cliStatusOverride !== null) {
+      const custom = await this.cliStatusOverride(req, options);
+      if (custom !== null) return custom;
+    }
+    return {
+      ok: true,
+      result: {
+        exit_code: 0,
+        signal: null,
+        timed_out: false,
+        output_b64: Buffer.from('fake 1.0\n', 'utf8').toString('base64'),
+        output_truncated: false,
+      },
+    };
   }
 
   async makeDeliveryCommit(req: MakeDeliveryCommitRequest): Promise<LauncherResult<MakeDeliveryCommitResult>> {

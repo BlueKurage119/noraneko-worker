@@ -264,7 +264,7 @@ export class FakeStampService implements StampService {
         paused_from_state: null,
         pause_reasons: [],
         frozen: false,
-        clones: [{ phase: 'build', dirty: false }],
+        clones: [{ phase: 'build', dirty: false, untracked: false }],
         resume_blockers: [],
       },
       external: [],

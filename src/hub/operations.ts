@@ -976,9 +976,10 @@ export function handleClaimContract(
         return makeRejectedEnvelope('precondition', 'roster_not_approved', '編成が監督により承認されていません');
       }
 
+      // 呼んだ起動のために用意した作業クローンの行を引く（Issue 51 の 2.3 の 4。枠に行が複数あっても決まる）
       const rawClone = ctx.db
-        .prepare('SELECT * FROM clones WHERE slot_id = ? AND discarded_at IS NULL')
-        .get(caller.slot.id);
+        .prepare('SELECT * FROM clones WHERE id = ? AND discarded_at IS NULL')
+        .get(caller.launch.clone_id);
       if (rawClone === undefined) {
         return makeRejectedEnvelope('precondition', 'clone_not_ready', '作業クローンが準備されていません');
       }

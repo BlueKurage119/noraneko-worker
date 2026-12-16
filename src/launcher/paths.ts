@@ -161,21 +161,108 @@ export function resolveRegisteredMirrorPath(config: ValidatedLauncherConfig, mir
   return real;
 }
 
-export function resolveNewClonePath(config: ValidatedLauncherConfig, clonePath: string): string {
+export interface NewClonePathPlan {
+  // 正規化した作成先
+  readonly target: string;
+  // 既に何かある（呼出し元が precondition にするか、作業中の印を見て operation_in_progress にする）
+  readonly exists: boolean;
+}
+
+// 作成先を検査し、親のフォルダーまで作る。既にあるかどうかは返すだけで、拒否は呼出し元が決める（Issue 51 の 2.1.9）
+export function prepareNewClonePath(config: ValidatedLauncherConfig, clonePath: string): NewClonePathPlan {
   assertAbsoluteNoNul(clonePath, 'clone_path');
   // clonesRoot 自体が未作成の場合は workRootReal の下に作成する
   const clonesReal = ensureDirUnderBase(config.workRootReal, config.clonesRoot, 0o755);
   const normalizedTarget = path.resolve(clonePath);
   const check = verifyNoSymlinkFromBase(clonesReal, normalizedTarget);
   if (check.allExist) {
-    throw new LauncherOpError('precondition', '指定されたクローン先は既に存在します');
+    return { target: normalizedTarget, exists: true };
   }
   // クローン直下の作成先は clones/<name> 等。親まで一段ずつ作る
   const parentDir = path.dirname(normalizedTarget);
   if (parentDir !== clonesReal) {
     ensureDirUnderBase(clonesReal, parentDir, 0o755);
   }
-  return normalizedTarget;
+  return { target: normalizedTarget, exists: false };
+}
+
+export function resolveNewClonePath(config: ValidatedLauncherConfig, clonePath: string): string {
+  const plan = prepareNewClonePath(config, clonePath);
+  if (plan.exists) {
+    throw new LauncherOpError('precondition', '指定されたクローン先は既に存在します');
+  }
+  return plan.target;
+}
+
+// 段の名前の規則（Issue 51 の 2.1.1 の2）。. や .. や空、区切りを含めず、先頭は英数字
+export const CLONE_SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+export interface MaintainableClonePath {
+  readonly cloneReal: string;
+  // 段1 のフォルダー（clones/<段1>）
+  readonly tier1Dir: string;
+  readonly tier1Name: string;
+  readonly tier2Name: string;
+}
+
+// 作り直し・破棄を許す場所を検査する（Issue 51 の 2.1.1）。
+// clones/<段1>/<段2> のちょうど2段で、段の名前が規則に合い、clones/ から対象までが実ディレクトリ（リンクでない）であること。
+// 満たさなければ path_not_allowed、無ければ not_found。クローンの形や Git の設定は状態の条件として呼出し元が扱う
+export function resolveMaintainableClonePath(
+  config: ValidatedLauncherConfig,
+  clonePath: string,
+): MaintainableClonePath {
+  assertAbsoluteNoNul(clonePath, 'clone_path');
+  // 正規化した形のままの指定だけを受ける（.. を字句で畳むと、リンクを含む経路で OS の解決と食い違うため）
+  if (path.normalize(clonePath) !== clonePath || clonePath.endsWith('/')) {
+    throw new LauncherOpError('path_not_allowed', 'clone_path は正規化した形で指定してください');
+  }
+  const rel = path.relative(config.clonesRoot, clonePath);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new LauncherOpError('path_not_allowed', 'clone_path は clones/ の内側である必要があります');
+  }
+  const segments = rel.split(path.sep);
+  if (segments.length !== 2) {
+    throw new LauncherOpError('path_not_allowed', 'clone_path は clones/<段1>/<段2> の2段である必要があります');
+  }
+  const [tier1Name, tier2Name] = segments as [string, string];
+  if (!CLONE_SEGMENT_PATTERN.test(tier1Name) || !CLONE_SEGMENT_PATTERN.test(tier2Name)) {
+    throw new LauncherOpError('path_not_allowed', 'clone_path の段の名前が規則に合いません');
+  }
+
+  const lstatEach = (target: string, label: string): ReturnType<typeof lstatSync> => {
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(target);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new LauncherOpError('not_found', `${label}が存在しません`);
+      }
+      throw new LauncherOpError('path_not_allowed', `${label}の確認に失敗しました`);
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new LauncherOpError('path_not_allowed', `${label}が実ディレクトリではありません`);
+    }
+    return st;
+  };
+
+  lstatEach(config.clonesRoot, 'クローン領域');
+  const tier1Dir = path.join(config.clonesRoot, tier1Name);
+  lstatEach(tier1Dir, 'クローンの段1');
+  lstatEach(clonePath, 'クローン');
+
+  let clonesReal: string;
+  let cloneReal: string;
+  try {
+    clonesReal = realpathSync(config.clonesRoot);
+    cloneReal = realpathSync(clonePath);
+  } catch {
+    throw new LauncherOpError('path_not_allowed', 'クローンの実パスを解決できません');
+  }
+  if (cloneReal !== path.join(clonesReal, tier1Name, tier2Name)) {
+    throw new LauncherOpError('path_not_allowed', 'クローンの実パスが clones/ の2段と一致しません');
+  }
+  return { cloneReal, tier1Dir, tier1Name, tier2Name };
 }
 
 // クローンの .git が実ディレクトリであり、外部共有の仕組みがないことを確認する

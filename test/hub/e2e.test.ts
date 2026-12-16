@@ -90,6 +90,10 @@ function wrapLauncher(base: LauncherPort, overrides: Partial<LauncherPort>): Lau
     killProcessGroup: overrides.killProcessGroup ?? ((req) => base.killProcessGroup(req)),
     verifyInstructions: overrides.verifyInstructions ?? ((req) => base.verifyInstructions(req)),
     verifyAccess: overrides.verifyAccess ?? ((req) => base.verifyAccess(req)),
+    rebuildClone: overrides.rebuildClone ?? ((req, options) => base.rebuildClone(req, options)),
+    destroyClone: overrides.destroyClone ?? ((req, options) => base.destroyClone(req, options)),
+    list: overrides.list ?? ((req, options) => base.list(req, options)),
+    cliStatus: overrides.cliStatus ?? ((req, options) => base.cliStatus(req, options)),
   };
 }
 

@@ -9,7 +9,14 @@ import type { HubConfig, IsoTime, WorkNo } from '../contracts/common.ts';
 import { type CliKind, type Phase, phaseLabel } from '../contracts/domain.ts';
 import { HubRunRow } from '../contracts/ledger-schema.ts';
 import { type ConfirmEndedTarget, confirmProcessEnded } from './confirm-ended.ts';
-import { openExistingLedgerV3, openLedgerReadOnly } from './ledger.ts';
+import {
+  type CloneHoldRef,
+  formatDiscardCloneCommand,
+  holdReasonText,
+  listHeldClones,
+  releaseCloneHolds,
+} from './discard-clone.ts';
+import { openExistingLedger, openLedgerReadOnly } from './ledger.ts';
 import {
   assertNotSymlinkIfExists,
   assertOwnedAndMode,
@@ -45,7 +52,9 @@ export type MainCliCommand =
   | { kind: 'serve'; hubDir: string | null }
   | { kind: 'stop'; hubDir: string | null }
   | { kind: 'status'; hubDir: string | null }
-  | { kind: 'confirm-ended'; hubDir: string | null; target: ConfirmEndedTarget };
+  | { kind: 'confirm-ended'; hubDir: string | null; target: ConfirmEndedTarget }
+  // 作業クローンの破棄保留を解く（Issue 51 の 2.8）。--hub-dir は必須
+  | { kind: 'discard-clone'; hubDir: string; holds: CloneHoldRef[] };
 
 // node src/hub/main.ts の引数を解析する（2.6）。構文誤りは CliSyntaxError（終了コード 2）
 export function parseMainCliArgs(argv: readonly string[]): MainCliCommand {
@@ -53,7 +62,13 @@ export function parseMainCliArgs(argv: readonly string[]): MainCliCommand {
   let kind: MainCliCommand['kind'] = 'serve';
   const first = argv[0];
   if (first !== undefined && !first.startsWith('-')) {
-    if (first === 'serve' || first === 'stop' || first === 'status' || first === 'confirm-ended') {
+    if (
+      first === 'serve' ||
+      first === 'stop' ||
+      first === 'status' ||
+      first === 'confirm-ended' ||
+      first === 'discard-clone'
+    ) {
       kind = first;
       idx = 1;
     } else {
@@ -65,6 +80,7 @@ export function parseMainCliArgs(argv: readonly string[]): MainCliCommand {
   let launchId: number | null = null;
   let checkRunId: number | null = null;
   let confirmed = false;
+  const holds: CloneHoldRef[] = [];
 
   const takeValue = (flag: string, arg: string): string => {
     if (arg === flag) {
@@ -122,7 +138,40 @@ export function parseMainCliArgs(argv: readonly string[]): MainCliCommand {
         continue;
       }
     }
+    if (kind === 'discard-clone') {
+      if (arg === '--hold' || arg.startsWith('--hold=')) {
+        const raw = takeValue('--hold', arg);
+        const m = /^([1-9]\d*):([1-9]\d*)$/.exec(raw);
+        if (m === null || m[1] === undefined || m[2] === undefined) {
+          throw new CliSyntaxError(`--hold には <作業クローンの番号>:<保留の回> の形で指定してください: ${raw}`);
+        }
+        const id = Number(m[1]);
+        const seq = Number(m[2]);
+        if (!Number.isSafeInteger(id) || !Number.isSafeInteger(seq)) {
+          throw new CliSyntaxError(`--hold の値が範囲外です: ${raw}`);
+        }
+        holds.push({ id, seq });
+        continue;
+      }
+      if (arg === '--confirmed') {
+        confirmed = true;
+        continue;
+      }
+    }
     throw new CliSyntaxError(`不正な引数です: ${arg}`);
+  }
+
+  if (kind === 'discard-clone') {
+    if (hubDir === null) {
+      throw new CliSyntaxError('discard-clone には --hub-dir が必須です');
+    }
+    if (holds.length === 0) {
+      throw new CliSyntaxError('discard-clone には --hold が1個以上必須です');
+    }
+    if (!confirmed) {
+      throw new CliSyntaxError('discard-clone には --confirmed が必須です');
+    }
+    return { kind, hubDir, holds };
   }
 
   if (kind === 'confirm-ended') {
@@ -813,6 +862,8 @@ export async function runStatusCommand(hubDirInput: string | null, deps?: Comman
       )
       .all() as unknown as DrainUnconfirmedCheckItem[];
 
+    const heldClones = listHeldClones(db);
+
     db.exec('ROLLBACK;');
 
     const lines: string[] = [];
@@ -888,6 +939,38 @@ export async function runStatusCommand(hubDirInput: string | null, deps?: Comman
       }
     }
 
+    // 破棄保留の作業クローン（Issue 51 の 2.8）。作業番号ごとに、保留をまとめて解く1行（今の組を埋めたもの）を添える
+    if (heldClones === null) {
+      lines.push('破棄保留の作業クローン: （台帳が版3のため、保留の欄はまだありません。版4への移行の後に出ます）');
+    } else if (heldClones.length === 0) {
+      lines.push('破棄保留の作業クローン: なし');
+    } else {
+      lines.push(`破棄保留の作業クローン（${heldClones.length}件）:`);
+      const byTicket = new Map<WorkNo, typeof heldClones>();
+      for (const h of heldClones) {
+        const list = byTicket.get(h.workNo) ?? [];
+        list.push(h);
+        byTicket.set(h.workNo, list);
+      }
+      for (const [workNo, list] of byTicket) {
+        for (const h of list) {
+          const segs = h.path.split('/');
+          const location = `clones/${segs.slice(-2).join('/')}`;
+          lines.push(
+            `  ${workNo} 番号#${h.id} 場所=${location} 理由=${holdReasonText(h.reason)} 保留=${h.holdAt}${
+              h.released ? '（解除済み。ハブの走査で消します）' : ''
+            }`,
+          );
+        }
+        const open = list.filter((h) => !h.released).map((h) => ({ id: h.id, seq: h.holdSeq }));
+        if (open.length > 0) {
+          lines.push(
+            `    保留を解くコマンド（${workNo} の分をまとめて）: ${formatDiscardCloneCommand(env.hubDir, open)}`,
+          );
+        }
+      }
+    }
+
     out(lines.join('\n'));
     return 0;
   } catch (err) {
@@ -923,7 +1006,7 @@ export async function runConfirmEndedCommand(
   const prevUmask = process.umask(0o077);
   let db: DatabaseSync | null = null;
   try {
-    db = openExistingLedgerV3(env.dbPath);
+    db = openExistingLedger(env.dbPath);
     const res = confirmProcessEnded(db, {
       target,
       confirmedByUid: env.currentUid,
@@ -956,6 +1039,59 @@ export async function runConfirmEndedCommand(
     return 0;
   } catch (err) {
     errOut(`終了確認の実行に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  } finally {
+    db?.close();
+    process.umask(prevUmask);
+  }
+}
+
+export async function runDiscardCloneCommand(
+  hubDirInput: string,
+  holds: readonly CloneHoldRef[],
+  deps?: CommandDeps,
+): Promise<0 | 1> {
+  const out = deps?.out ?? ((line: string) => process.stdout.write(`${line}\n`));
+  const errOut = deps?.err ?? ((line: string) => process.stderr.write(`${line}\n`));
+  const now = deps?.now ?? (() => new Date().toISOString() as IsoTime);
+
+  let env: PreparedCommandEnv;
+  try {
+    env = prepareCommandEnv(hubDirInput, deps);
+  } catch (err) {
+    errOut(`保留の解除の事前検査に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+
+  const prevUmask = process.umask(0o077);
+  let db: DatabaseSync | null = null;
+  try {
+    db = openExistingLedger(env.dbPath);
+    const res = releaseCloneHolds(db, { holds, releasedByUid: env.currentUid, now: now() });
+    // 付随ファイルの権限も 0600 に保つ
+    for (const f of [env.dbPath, `${env.dbPath}-wal`, `${env.dbPath}-shm`]) {
+      const st = lstatIfExists(f);
+      if (st !== null && !st.isSymbolicLink() && st.isFile() && st.uid === env.currentUid) {
+        if ((st.mode & 0o777) !== 0o600) {
+          chmodSync(f, 0o600);
+        }
+      }
+    }
+    if (!res.ok) {
+      errOut(`保留の解除に失敗しました（${res.condition}）: ${res.message}`);
+      return 1;
+    }
+    const labels = res.released.map((h) => `番号#${h.id}（${h.workNo}、保留の回 ${h.seq}）`).join('、');
+    if (res.alreadyReleased) {
+      out(`すでに解除済みです：${labels}`);
+    } else {
+      out(
+        `保留を解きました：${labels}。ハブが動いていれば次の走査で消します（ハブが止まっていれば、起動した後に消します）`,
+      );
+    }
+    return 0;
+  } catch (err) {
+    errOut(`保留の解除の実行に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
   } finally {
     db?.close();

@@ -31,6 +31,7 @@ import {
   type LaunchedWorkerRecord,
   makeTestConfig,
 } from './fakes.ts';
+import { ledgerDdlV2 } from './legacy-ledger.ts';
 
 // Issue 50 4.1：C-01〜C-06、C-09、C-11 の受け入れ試験
 
@@ -304,6 +305,23 @@ describe('Issue 50 C-01〜C-02：起動時の照合と再開・凍結撤去', ()
       assert.equal(cancelE.outcome, 'accepted', JSON.stringify(cancelE));
       await env1.hub.jobs.drainJobs();
       env1.hub.db.prepare('UPDATE launches SET ended_at = NULL, end_reason = NULL WHERE id = ?').run(lE.launchId);
+      // 担当が終了を確かめられていない状態で、クローンが残っているものとして再起動する（指摘16）。
+      // 取消しの片付けが再起動の前に走っていても、台帳の行を未破棄へ戻し、再起動の後に消されないことを確かめる
+      env1.hub.db
+        .prepare(
+          `UPDATE clones SET status = 'active', discarded_at = NULL
+           WHERE slot_id IN (SELECT rs.id FROM roster_slots rs JOIN rosters r ON r.id = rs.roster_id
+                             JOIN tickets t ON t.id = r.ticket_id WHERE t.work_no = ?)`,
+        )
+        .run(wE);
+      const cloneRowsE = env1.hub.db
+        .prepare(
+          `SELECT c.id, c.path, c.status FROM clones c
+           JOIN roster_slots rs ON rs.id = c.slot_id JOIN rosters r ON r.id = rs.roster_id
+           JOIN tickets t ON t.id = r.ticket_id WHERE t.work_no = ? ORDER BY c.id`,
+        )
+        .all(wE) as Array<{ id: number; path: string; status: string }>;
+      assert.ok(cloneRowsE.length > 0 && cloneRowsE.every((c) => c.status === 'active'));
 
       // wB へ待ちの wake 予約（走査で起動させず pending のまま再起動へ残す）
       env1.hub.jobs.setScannerPausedForTest(true);
@@ -375,11 +393,22 @@ describe('Issue 50 C-01〜C-02：起動時の照合と再開・凍結撤去', ()
           (r1.hub.db.prepare('SELECT COUNT(*) AS c FROM launch_end_unconfirmed').get() as { c: number }).c,
           5,
         );
+        // クローンの保持：終了未確認の起動があるチケット（E を含む）のクローンは、終了確認まで破棄しない（Issue 51 の 2.6）。
+        // 再起動の後も、どの行も破棄済みにならず、destroy-clone は1回も呼ばれず、E の行の ID・場所・状態が保たれる
         assert.equal(
           (r1.hub.db.prepare('SELECT COUNT(*) AS c FROM clones WHERE discarded_at IS NOT NULL').get() as { c: number })
             .c,
           0,
         );
+        assert.equal(r1.launcher.calls.filter((c) => c.op === 'destroyClone').length, 0);
+        const afterE = r1.hub.db
+          .prepare(
+            `SELECT c.id, c.path, c.status FROM clones c
+             JOIN roster_slots rs ON rs.id = c.slot_id JOIN rosters r ON r.id = rs.roster_id
+             JOIN tickets t ON t.id = r.ticket_id WHERE t.work_no = ? ORDER BY c.id`,
+          )
+          .all(wE) as Array<{ id: number; path: string; status: string }>;
+        assert.deepEqual(afterE, cloneRowsE);
         const wBWake = r1.hub.db
           .prepare(
             'SELECT status, close_reason FROM wake_requests WHERE ticket_id = (SELECT id FROM tickets WHERE work_no = ?)',
@@ -1340,7 +1369,7 @@ describe('Issue 50 C-03：確定の境界（準備完了後・起動行確定前
     }
   });
 
-  it('C-03: 準備完了後・起動行確定前の中断で、同じ場所に準備物が残っていれば、起動せず一時停止（cli_failure）し、起動行を作らない', async () => {
+  it('C-03: 準備完了後・起動行確定前の中断では、新しい名前で作り直して起動まで進み、前の準備物の行は superseded で残る', async () => {
     const env = await createRestartableEnv();
     let release: () => void = () => undefined;
     try {
@@ -1353,14 +1382,17 @@ describe('Issue 50 C-03：確定の境界（準備完了後・起動行確定前
       const r = reopenHubRaw(env, { launcher: next });
       try {
         await r.hub.jobs.drainJobs();
-        assert.equal(next.launched.length, 0);
-        assert.equal((r.hub.db.prepare('SELECT COUNT(*) AS n FROM launches').get() as { n: number }).n, 0);
+        // Issue 51 の 2.3 の 1・2.4：名前は試みのたびに変わるので、前の準備物と重ならず拒否されない
+        assert.equal(next.launched.length, 1);
         const t = r.hub.db.prepare('SELECT state, pause_reasons_json FROM tickets WHERE work_no = ?').get(workNo) as {
           state: string;
           pause_reasons_json: string;
         };
-        assert.equal(t.state, 'paused');
-        assert.deepEqual(JSON.parse(t.pause_reasons_json), ['cli_failure']);
+        assert.notEqual(t.state, 'paused');
+        const statuses = (
+          r.hub.db.prepare('SELECT status FROM clones ORDER BY id ASC').all() as Array<{ status: string }>
+        ).map((x) => x.status);
+        assert.deepEqual(statuses, ['superseded', 'active']);
       } finally {
         await r.hub.close();
       }
@@ -1639,7 +1671,7 @@ describe('Issue 50 C-09・C-11：終了確認の解決・周期走査と、台�
   it('C-11: 空の版0・旧版1/2・版3の初期化と移行、証拠①②の1起動1行、Git/起動係非呼出し、ロールバック、異常/未知版拒否', async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-c11-'));
     try {
-      // 1) 空の版0 → 版3 (21表)
+      // 1) 空の版0 → 今の版 (21表)
       const emptyV0 = path.join(tmpDir, 'empty-v0.db');
       const d0 = openLedger(emptyV0);
       assert.equal((d0.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, USER_VERSION);
@@ -1652,21 +1684,19 @@ describe('Issue 50 C-09・C-11：終了確認の解決・周期走査と、台�
       rawBad0.close();
       assert.throws(() => openLedger(badV0), /既存のオブジェクトが残っているため/);
 
-      // 3) 未知の版4 → 拒否
-      const v4 = path.join(tmpDir, 'unknown-v4.db');
-      const d4 = new DatabaseSync(v4);
-      for (const ddl of LEDGER_DDL) d4.exec(ddl);
-      d4.exec('PRAGMA user_version = 4;');
-      d4.close();
-      assert.throws(() => openLedger(v4), /台帳の版が一致しません/);
+      // 3) 未知の版5 → 拒否
+      const v5 = path.join(tmpDir, 'unknown-v5.db');
+      const d5 = new DatabaseSync(v5);
+      for (const ddl of LEDGER_DDL) d5.exec(ddl);
+      d5.exec('PRAGMA user_version = 5;');
+      d5.close();
+      assert.throws(() => openLedger(v5), /台帳の版が一致しません/);
 
       // 4) 旧版2 → 版3 移行：証拠①② 1起動1行、両方該当でも1行、旧停止拒否のみでは移さない、closed wake と reserved 引継ぎ
       const v2Path = path.join(tmpDir, 'v2.db');
       const raw2 = new DatabaseSync(v2Path);
       raw2.exec('PRAGMA foreign_keys = OFF;');
-      const v2Ddl = LEDGER_DDL.filter(
-        (d) => !d.includes('launch_reservations') && !d.includes('launch_end_unconfirmed') && !d.includes('hub_runs'),
-      ).map((d) => d.replace(/,\n {2}delivery_id[\s\S]*?STRICT;/, '\n) STRICT;'));
+      const v2Ddl = ledgerDdlV2();
       for (const ddl of v2Ddl) raw2.exec(ddl);
       const now = '2026-12-09T00:00:00.000Z';
       raw2.exec(`
@@ -1720,7 +1750,7 @@ describe('Issue 50 C-09・C-11：終了確認の解決・周期走査と、台�
 
       // openLedger で移行（Git・LauncherPort は渡さないため呼ばれることは構造上不可能）
       const migDb = openLedger(v2Path, () => '2026-12-12T01:00:00.000Z');
-      assert.equal((migDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 3);
+      assert.equal((migDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, USER_VERSION);
       const leuRows = migDb
         .prepare('SELECT launch_id, reason FROM launch_end_unconfirmed ORDER BY launch_id ASC')
         .all() as Array<{ launch_id: number; reason: string }>;

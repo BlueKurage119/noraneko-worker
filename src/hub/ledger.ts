@@ -4,6 +4,9 @@ import {
   LEDGER_DDL,
   MIGRATION_V1_TO_V2_DDL,
   MIGRATION_V2_TO_V3_DDL,
+  MIGRATION_V3_TO_V4_COPY_SQL,
+  MIGRATION_V3_TO_V4_CREATE_DDL,
+  MIGRATION_V3_TO_V4_FINISH_DDL,
   ProjectRow,
   USER_VERSION,
 } from '../contracts/ledger-schema.ts';
@@ -52,52 +55,35 @@ export function verifyWorkNo(workNo: string): workNo is WorkNo {
   return Number(m[2]) === expected;
 }
 
-// SQLite 台帳を開き、初期化または版照合・移行を行う
-export function openLedger(
-  dbPath: string,
-  now: () => IsoTime = () => new Date().toISOString() as IsoTime,
-): DatabaseSync {
-  const db = new DatabaseSync(dbPath);
+// 版4への移行の途中で呼ぶ口（試験で途中の失敗を起こすためのもの。本番では渡さない）
+export interface LedgerMigrationHooks {
+  // clones の行を新しい表へ写した直後（古い表を消す前）と、確定の前の検査が通った直後に呼ぶ。例外を投げると移行全体が戻る
+  afterStep?: (step: 'v3_to_v4_copied' | 'checks_passed') => void;
+}
+
+function readUserVersion(db: DatabaseSync): number {
+  const row = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+  return row?.user_version ?? 0;
+}
+
+// 旧版（1・2・3）の台帳を、1件の BEGIN IMMEDIATE で版4まで進める（Issue 51 の 2.2）。
+// 版1は 1→2、版1・2は 2→3（Issue 50 の 2.1）、版1・2・3は 3→4 の処理を流す。
+// 表の作り直しのため PRAGMA foreign_keys を BEGIN の前に OFF にし、確定又は戻しの後に ON に戻す。
+// openLedger が呼ぶ（失敗の後の状態を確かめる試験のために公開している）
+export function migrateLedgerToCurrent(
+  db: DatabaseSync,
+  currentVersion: 1 | 2 | 3,
+  now: () => IsoTime,
+  hooks: LedgerMigrationHooks | undefined,
+): void {
+  const migratedAt = now();
+  db.exec('PRAGMA foreign_keys = OFF;');
+  let migrationError: { readonly error: unknown } | null = null;
   try {
-    db.exec('PRAGMA foreign_keys = ON;');
-    db.exec('PRAGMA busy_timeout = 5000;');
-    if (dbPath !== ':memory:') {
-      db.exec('PRAGMA journal_mode = WAL;');
-    }
-
-    const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
-    const currentVersion = versionRow?.user_version ?? 0;
-
-    if (currentVersion === 0) {
-      // 版0で表などが残っている場合は初期化済みでも破損とみなし起動を止める
-      const existingObjects = db.prepare("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1").all();
-      if (existingObjects.length > 0) {
-        throw new Error('user_version が 0 ですが、既存のオブジェクトが残っているため起動を停止します');
-      }
-      db.exec('BEGIN IMMEDIATE;');
-      try {
-        for (const ddl of LEDGER_DDL) {
-          db.exec(ddl);
-        }
-        const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
-        if (fkViolations.length > 0) {
-          throw new Error('初期化後の外部キー検査に失敗しました');
-        }
-        db.exec(`PRAGMA user_version = ${USER_VERSION};`);
-        db.exec('COMMIT;');
-      } catch (err) {
-        db.exec('ROLLBACK;');
-        throw err;
-      }
-      const reopened = (db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version;
-      if (reopened !== USER_VERSION) {
-        throw new Error(`台帳の初期化後の版が一致しません（期待=${USER_VERSION}, 実際=${reopened}）`);
-      }
-    } else if (currentVersion === 1 || currentVersion === 2) {
-      // 版1・2から版3への移し替え（Issue 50 の 2.1）。1件の BEGIN IMMEDIATE で完結させる
-      const migratedAt = now();
-      db.exec('BEGIN IMMEDIATE;');
-      try {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      if (currentVersion <= 2) {
+        // 版1・2から版3への移し替え（Issue 50 の 2.1）
         if (currentVersion === 1) {
           for (const ddl of MIGRATION_V1_TO_V2_DDL) {
             db.exec(ddl);
@@ -153,22 +139,141 @@ export function openLedger(
             legacy_boot_close_count: Number(migRes.changes),
           },
         });
+      }
 
+      // 版3から版4への移し替え（Issue 51 の 2.2）：clones を1行1場所の表に作り直す。Git も起動係も呼ばない
+      for (const ddl of MIGRATION_V3_TO_V4_CREATE_DDL) {
+        db.exec(ddl);
+      }
+      db.prepare(MIGRATION_V3_TO_V4_COPY_SQL).run(migratedAt);
+      // 元の行を1行も落とさないこと（指摘01）。件数と ID の集合が一致しなければ全体を戻す
+      const copyDiff = db
+        .prepare(
+          `SELECT
+             (SELECT COUNT(*) FROM clones) AS old_count,
+             (SELECT COUNT(*) FROM clones_v4) AS new_count,
+             (SELECT COUNT(*) FROM clones c WHERE NOT EXISTS (SELECT 1 FROM clones_v4 n WHERE n.id = c.id)) AS missing`,
+        )
+        .get() as { old_count: number; new_count: number; missing: number };
+      if (copyDiff.old_count !== copyDiff.new_count || copyDiff.missing !== 0) {
+        throw new Error('移行で clones の行が一致しません（行が落ちました）');
+      }
+      hooks?.afterStep?.('v3_to_v4_copied');
+      for (const ddl of MIGRATION_V3_TO_V4_FINISH_DDL) {
+        db.exec(ddl);
+      }
+      const counts = db
+        .prepare(
+          `SELECT
+             COALESCE(SUM(status = 'active'), 0) AS active_count,
+             COALESCE(SUM(status = 'discard_hold' AND hold_reason = 'legacy_terminal'), 0) AS legacy_terminal_count,
+             COALESCE(SUM(status = 'discarded'), 0) AS discarded_count
+           FROM clones`,
+        )
+        .get() as { active_count: number; legacy_terminal_count: number; discarded_count: number };
+      recordOperationLog(db, {
+        at: migratedAt,
+        callerKind: 'hub',
+        callerRef: 'hub',
+        operation: 'ledger_v4_migration',
+        target: null,
+        result: 'accepted',
+        rejectCategory: null,
+        detail: {
+          from_version: currentVersion,
+          active: Number(counts.active_count),
+          legacy_terminal: Number(counts.legacy_terminal_count),
+          discarded: Number(counts.discarded_count),
+        },
+      });
+
+      // 確定の前の検査。通らなければ全体を戻す（外部キーの切替えが OFF の間も PRAGMA foreign_key_check は使える）
+      const finalChain = verifyApprovalChain(db);
+      if (!finalChain.ok) {
+        throw new Error(`移行中の承認連鎖検証に失敗しました（seq=${finalChain.seq}, ${finalChain.condition}）`);
+      }
+      const finalFk = db.prepare('PRAGMA foreign_key_check').all();
+      if (finalFk.length > 0) {
+        throw new Error('移行後の外部キー検査に失敗しました');
+      }
+      hooks?.afterStep?.('checks_passed');
+
+      db.exec(`PRAGMA user_version = ${USER_VERSION};`);
+      db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {
+        // 既にロールバック済みの場合などは無視する
+      }
+      throw err;
+    }
+  } catch (err) {
+    migrationError = { error: err };
+  }
+  // 確定又は戻しの後に外部キーを ON に戻す。戻せなければ呼出し元が台帳を閉じて起動を止める
+  db.exec('PRAGMA foreign_keys = ON;');
+  const fkRow = db.prepare('PRAGMA foreign_keys').get() as { foreign_keys?: number } | undefined;
+  if (fkRow?.foreign_keys !== 1) {
+    throw new Error('外部キー制約を ON に戻せませんでした');
+  }
+  if (migrationError !== null) {
+    throw migrationError.error;
+  }
+
+  const reopened = readUserVersion(db);
+  if (reopened !== USER_VERSION) {
+    throw new Error(`台帳の移行後の版が一致しません（期待=${USER_VERSION}, 実際=${reopened}）`);
+  }
+  const postChain = verifyApprovalChain(db);
+  if (!postChain.ok) {
+    throw new Error(`移行後の承認連鎖検証に失敗しました（seq=${postChain.seq}, ${postChain.condition}）`);
+  }
+}
+
+// SQLite 台帳を開き、初期化または版照合・移行を行う
+export function openLedger(
+  dbPath: string,
+  now: () => IsoTime = () => new Date().toISOString() as IsoTime,
+  hooks?: LedgerMigrationHooks,
+): DatabaseSync {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA foreign_keys = ON;');
+    db.exec('PRAGMA busy_timeout = 5000;');
+    if (dbPath !== ':memory:') {
+      db.exec('PRAGMA journal_mode = WAL;');
+    }
+
+    const currentVersion = readUserVersion(db);
+
+    if (currentVersion === 0) {
+      // 版0で表などが残っている場合は初期化済みでも破損とみなし起動を止める
+      const existingObjects = db.prepare("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1").all();
+      if (existingObjects.length > 0) {
+        throw new Error('user_version が 0 ですが、既存のオブジェクトが残っているため起動を停止します');
+      }
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        for (const ddl of LEDGER_DDL) {
+          db.exec(ddl);
+        }
+        const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+        if (fkViolations.length > 0) {
+          throw new Error('初期化後の外部キー検査に失敗しました');
+        }
         db.exec(`PRAGMA user_version = ${USER_VERSION};`);
         db.exec('COMMIT;');
       } catch (err) {
         db.exec('ROLLBACK;');
         throw err;
       }
-
-      const reopened = (db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version;
+      const reopened = readUserVersion(db);
       if (reopened !== USER_VERSION) {
-        throw new Error(`台帳の移行後の版が一致しません（期待=${USER_VERSION}, 実際=${reopened}）`);
+        throw new Error(`台帳の初期化後の版が一致しません（期待=${USER_VERSION}, 実際=${reopened}）`);
       }
-      const postChain = verifyApprovalChain(db);
-      if (!postChain.ok) {
-        throw new Error(`移行後の承認連鎖検証に失敗しました（seq=${postChain.seq}, ${postChain.condition}）`);
-      }
+    } else if (currentVersion === 1 || currentVersion === 2 || currentVersion === 3) {
+      migrateLedgerToCurrent(db, currentVersion, now, hooks);
     } else if (currentVersion !== USER_VERSION) {
       throw new Error(`台帳の版が一致しません（期待=${USER_VERSION}, 実際=${currentVersion}）`);
     }
@@ -180,15 +285,15 @@ export function openLedger(
   }
 }
 
-// 既存の版3台帳だけを書込み用に開く（confirm-ended コマンド用。初期化や移行は行わない。2.6）
-export function openExistingLedgerV3(dbPath: string): DatabaseSync {
+// 今の版（USER_VERSION）の台帳だけを書込み用に開く（confirm-ended・discard-clone コマンド用。初期化や移行は行わない。
+// Issue 50 の 2.6、Issue 51 の 2.8）
+export function openExistingLedger(dbPath: string): DatabaseSync {
   const db = new DatabaseSync(dbPath);
   try {
     db.exec('PRAGMA foreign_keys = ON;');
     db.exec('PRAGMA busy_timeout = 5000;');
     db.exec('PRAGMA journal_mode = WAL;');
-    const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
-    const currentVersion = versionRow?.user_version ?? 0;
+    const currentVersion = readUserVersion(db);
     if (currentVersion !== USER_VERSION) {
       throw new Error(
         `台帳の版が版${USER_VERSION}ではありません（実際=${currentVersion}）。先にハブを起動して初期化・移行してください`,

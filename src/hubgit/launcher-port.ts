@@ -11,10 +11,18 @@ import {
   type LaunchFrame,
   LaunchFrame as LaunchFrameSchemaRef,
 } from '../contracts/launcher.ts';
-import type { LaunchCliPortResult, LauncherPort, LauncherResult, LaunchStopOutcome } from '../contracts/ports.ts';
+import {
+  LAUNCHER_TIMEOUT_MESSAGE,
+  type LaunchCliPortResult,
+  type LauncherPort,
+  type LauncherResult,
+  type LaunchStopOutcome,
+  markLauncherCommunicationFailure,
+} from '../contracts/ports.ts';
 
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_LINE_BYTES = 2 * 1024 * 1024;
+const TIMEOUT_KILL_GRACE_MS = 2000;
 
 function isExpectedExitCode(errorCode: LauncherError['code'], exitCode: number | null): boolean {
   if (errorCode === 'invalid_input') {
@@ -29,7 +37,7 @@ function isExpectedExitCode(errorCode: LauncherError['code'], exitCode: number |
 function internalError<R>(message: string): LauncherResult<R> {
   return {
     ok: false,
-    error: { code: 'internal', message },
+    error: markLauncherCommunicationFailure({ code: 'internal', message }),
   };
 }
 
@@ -93,6 +101,7 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
     req: unknown,
     maxResponseBytes: number,
     trackForRelease = false,
+    timeoutMs?: number,
   ): Promise<LauncherResult<R>> {
     const parsedReq = LauncherRequest[op].safeParse(req);
     if (!parsedReq.success) {
@@ -124,17 +133,51 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
       let overflow = false;
       let settled = false;
 
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
       const finish = (res: LauncherResult<R>) => {
         if (settled) {
           return;
         }
         settled = true;
+        if (timeoutTimer !== undefined) {
+          clearTimeout(timeoutTimer);
+        }
         resolve(res);
       };
+      child.on('close', () => {
+        if (killTimer !== undefined) {
+          clearTimeout(killTimer);
+        }
+      });
 
       child.on('error', () => {
         finish(internalError('起動係の実行に失敗しました'));
       });
+
+      // 応答の時間の上限（省略時は今までどおり上限なし）。過ぎたら子を終わらせ、時間切れとする
+      if (timeoutMs !== undefined) {
+        timeoutTimer = setTimeout(() => {
+          if (settled) {
+            return;
+          }
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // 無視
+          }
+          killTimer = setTimeout(() => {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // 無視
+            }
+          }, TIMEOUT_KILL_GRACE_MS);
+          killTimer.unref();
+          child.stdout?.destroy();
+          finish(internalError(LAUNCHER_TIMEOUT_MESSAGE));
+        }, timeoutMs);
+      }
 
       child.stdout?.on('data', (chunk: Buffer) => {
         if (overflow) {
@@ -224,6 +267,13 @@ export function createLauncherPort(options: { executable: string; fixedArgs: rea
     killProcessGroup: (req) => invokeStandard('kill-process-group', req, DEFAULT_MAX_RESPONSE_BYTES),
     verifyInstructions: (req) => invokeStandard('verify-instructions', req, DEFAULT_MAX_RESPONSE_BYTES),
     verifyAccess: (req) => invokeStandard('verify-access', req, DEFAULT_MAX_RESPONSE_BYTES),
+    rebuildClone: (req, options) =>
+      invokeStandard('rebuild-clone', req, DEFAULT_MAX_RESPONSE_BYTES, false, options?.timeoutMs),
+    destroyClone: (req, options) =>
+      invokeStandard('destroy-clone', req, DEFAULT_MAX_RESPONSE_BYTES, false, options?.timeoutMs),
+    list: (req, options) => invokeStandard('list', req, DEFAULT_MAX_RESPONSE_BYTES, false, options?.timeoutMs),
+    cliStatus: (req, options) =>
+      invokeStandard('cli-status', req, DEFAULT_MAX_RESPONSE_BYTES, false, options?.timeoutMs),
 
     releaseOutstanding() {
       released = true;

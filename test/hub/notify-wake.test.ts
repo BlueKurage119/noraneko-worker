@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { ListToolsResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { HubConfig, WorkNo } from '../../src/contracts/common.ts';
-import { LEDGER_DDL } from '../../src/contracts/ledger-schema.ts';
+import { LEDGER_DDL, USER_VERSION } from '../../src/contracts/ledger-schema.ts';
 import type { WaitForEventHubOutput } from '../../src/contracts/mcp-tools.ts';
 import type { BoardOutput } from '../../src/contracts/ui-api.ts';
 import { createHub, hashToken, insertPost, openLedger } from '../../src/hub/index.ts';
@@ -26,6 +26,7 @@ import {
   type LaunchedWorkerRecord,
   makeTestConfig,
 } from './fakes.ts';
+import { ledgerDdlV1 } from './legacy-ledger.ts';
 
 // Issue 16（統括への通知と、質問での担当の起動）の受け入れ試験 A-01〜A-22
 
@@ -1427,22 +1428,13 @@ describe('Issue 16 A-16〜A-20: 起こせない相手と回数の歯止め', () 
 });
 
 describe('Issue 16 A-21: 台帳の版の移し替え', () => {
-  it('A-21: 版1の台帳は版3へ移り、既存の起動記録の purpose は work、既存の投稿の reply_to_post_id は NULL。版4は起動を止める', () => {
+  it('A-21: 版1の台帳は今の版へ移り、既存の起動記録の purpose は work、既存の投稿の reply_to_post_id は NULL。未知の版5は起動を止める', () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'noraneko-i16-mig-'));
     try {
       const v1Path = path.join(dir, 'v1.db');
       const raw = new DatabaseSync(v1Path);
       raw.exec('PRAGMA foreign_keys = OFF;');
-      const v1Ddl = LEDGER_DDL.filter(
-        (d) =>
-          !d.includes('wake_requests') &&
-          !d.includes('launch_reservations') &&
-          !d.includes('launch_end_unconfirmed') &&
-          !d.includes('hub_runs'),
-      )
-        .map((d) => d.replace(/\n {2}purpose .*?,\n/, '\n'))
-        .map((d) => d.replace('\n  reply_to_post_id INTEGER,', ''))
-        .map((d) => d.replace(/,\n {2}delivery_id[\s\S]*?STRICT;/, '\n) STRICT;'));
+      const v1Ddl = ledgerDdlV1();
       for (const ddl of v1Ddl) raw.exec(ddl);
       const now = '2026-12-09T00:00:00.000Z';
       raw.exec(
@@ -1460,7 +1452,7 @@ describe('Issue 16 A-21: 台帳の版の移し替え', () => {
 
       const db = openLedger(v1Path);
       try {
-        assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 3);
+        assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, USER_VERSION);
         assert.equal(
           (db.prepare('SELECT purpose FROM launches WHERE id = 1').get() as { purpose: string }).purpose,
           'work',
@@ -1475,12 +1467,12 @@ describe('Issue 16 A-21: 台帳の版の移し替え', () => {
         db.close();
       }
 
-      const v4Path = path.join(dir, 'v4.db');
-      const raw4 = new DatabaseSync(v4Path);
-      for (const ddl of LEDGER_DDL) raw4.exec(ddl);
-      raw4.exec('PRAGMA user_version = 4;');
-      raw4.close();
-      assert.throws(() => openLedger(v4Path), /台帳の版が一致しません/);
+      const v5Path = path.join(dir, 'v5.db');
+      const raw5 = new DatabaseSync(v5Path);
+      for (const ddl of LEDGER_DDL) raw5.exec(ddl);
+      raw5.exec('PRAGMA user_version = 5;');
+      raw5.close();
+      assert.throws(() => openLedger(v5Path), /台帳の版が一致しません/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

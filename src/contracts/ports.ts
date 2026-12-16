@@ -1,18 +1,26 @@
 import type { Commit, WorkNo } from './common.ts';
 import type { Envelope } from './envelope.ts';
 import type {
+  CliStatusRequest,
+  CliStatusResult,
   CloneStatusRequest,
   CloneStatusResult,
   CreateCloneRequest,
   CreateCloneResult,
+  DestroyCloneRequest,
+  DestroyCloneResult,
   ExitFrame,
   KillProcessGroupRequest,
   KillProcessGroupResult,
   LaunchCliRequest,
   LauncherError,
   LaunchFrame,
+  ListRequest,
+  ListResult,
   MakeDeliveryCommitRequest,
   MakeDeliveryCommitResult,
+  RebuildCloneRequest,
+  RebuildCloneResult,
   RunChecksRequest,
   RunChecksResult,
   VerifyAccessRequest,
@@ -43,6 +51,27 @@ import type {
 // 起動係の操作結果（6.5）
 export type LauncherResult<R> = { ok: true; result: R } | { ok: false; error: LauncherError };
 
+// 起動係の標準の操作に渡せる呼出しの設定（Issue 51 の 2.1.4）
+export interface LauncherCallOptions {
+  // 応答を待つ時間の上限（ミリ秒）。省略時は上限なし。過ぎたら子を終わらせ（SIGTERM、2秒後に SIGKILL）、時間切れの結果を返す
+  timeoutMs?: number;
+}
+
+// 時間切れの結果の文（区分は internal）。ハブは文の一致で時間切れを見分ける
+export const LAUNCHER_TIMEOUT_MESSAGE = '起動係の応答が時間切れです';
+
+// ポートが作った通信の失敗（実行できない・応答なし・時間切れ・不正な応答）の印。ポートが誤りの値に付ける（構造で区別する）。
+// 起動係自身の拒否（区分 internal を含む）には付かない（Issue 51 の 2.3 の 2。指摘12）
+const COMMUNICATION_FAILURE = Symbol.for('noraneko.launcher.communication_failure');
+
+export function markLauncherCommunicationFailure<E extends { code: string; message: string }>(error: E): E {
+  return { ...error, [COMMUNICATION_FAILURE]: true };
+}
+
+export function isLauncherCommunicationFailure(error: { code: string; message: string }): boolean {
+  return (error as Record<symbol, unknown>)[COMMUNICATION_FAILURE] === true;
+}
+
 // launch-cli の失敗時にハブへ返す終了確認結果（Issue 50 の 2.3）
 export type LaunchStopOutcome =
   | { status: 'stopped' }
@@ -65,6 +94,11 @@ export interface LauncherPort {
   killProcessGroup(req: KillProcessGroupRequest): Promise<LauncherResult<KillProcessGroupResult>>;
   verifyInstructions(req: VerifyInstructionsRequest): Promise<LauncherResult<VerifyInstructionsResult>>;
   verifyAccess(req: VerifyAccessRequest): Promise<LauncherResult<VerifyAccessResult>>;
+  // Issue 51 の新しい4操作。options で応答の時間の上限を渡せる
+  rebuildClone(req: RebuildCloneRequest, options?: LauncherCallOptions): Promise<LauncherResult<RebuildCloneResult>>;
+  destroyClone(req: DestroyCloneRequest, options?: LauncherCallOptions): Promise<LauncherResult<DestroyCloneResult>>;
+  list(req: ListRequest, options?: LauncherCallOptions): Promise<LauncherResult<ListResult>>;
+  cliStatus(req: CliStatusRequest, options?: LauncherCallOptions): Promise<LauncherResult<CliStatusResult>>;
   // 閉鎖のときに、まだ戻っていない launch-cli の呼出しをイベントループから切り離す（Issue 50 の 2.5 の 6）。
   // 子は止めない（終了未確認として台帳に記録済み）。呼出しの結果は以後使われない
   releaseOutstanding?(): void;

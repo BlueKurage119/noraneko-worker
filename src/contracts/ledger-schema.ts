@@ -16,8 +16,8 @@ import {
 import { RejectCategory } from './rejection.ts';
 import { TriggerOp } from './transitions.ts';
 
-// 台帳の版（3.1）
-export const USER_VERSION = 3;
+// 台帳の版（3.1）。版4：clones を1行1場所の表に作り直した（Issue 51 の 2.2）
+export const USER_VERSION = 4;
 
 const sqlList = (values: readonly string[]): string => values.map((v) => `'${v}'`).join(',');
 
@@ -184,6 +184,54 @@ const HUB_RUNS_DDL: readonly string[] = [
 ];
 
 // 台帳の CREATE 文（17表とインデックス。Issue 16 で DT-23 を足した）
+// DT-08 clones の表の定義（版4。Issue 51 の 2.2）。1行1場所。枠に複数の行（世代）を持てる
+export const CloneStatus = z.enum(['creating', 'active', 'superseded', 'create_failed', 'discard_hold', 'discarded']);
+export type CloneStatus = z.infer<typeof CloneStatus>;
+
+export const CloneHoldReason = z.enum([
+  'uncommitted',
+  'status_unknown',
+  'remove_failed',
+  'create_unknown',
+  'legacy_terminal',
+]);
+export type CloneHoldReason = z.infer<typeof CloneHoldReason>;
+
+const clonesTableDdl = (name: string): string => `CREATE TABLE ${name} (
+  id                 INTEGER PRIMARY KEY,
+  slot_id            INTEGER NOT NULL REFERENCES roster_slots(id),
+  generation         INTEGER CHECK (generation IS NULL OR generation >= 1),
+  path               TEXT NOT NULL UNIQUE,
+  owner_user         TEXT NOT NULL,
+  base_commit        TEXT NOT NULL,
+  status             TEXT NOT NULL CHECK (status IN (${sqlList(CloneStatus.options)})),
+  requested_at       TEXT NOT NULL,
+  created_at         TEXT,
+  superseded_at      TEXT,
+  rebuilt_at         TEXT,
+  rebuild_count      INTEGER NOT NULL DEFAULT 0 CHECK (rebuild_count >= 0),
+  hold_seq           INTEGER NOT NULL DEFAULT 0 CHECK (hold_seq >= 0),
+  hold_at            TEXT,
+  hold_reason        TEXT CHECK (hold_reason IS NULL OR hold_reason IN (${sqlList(CloneHoldReason.options)})),
+  hold_dirty_tracked INTEGER CHECK (hold_dirty_tracked IS NULL OR hold_dirty_tracked IN (0, 1)),
+  hold_untracked     INTEGER CHECK (hold_untracked IS NULL OR hold_untracked IN (0, 1)),
+  released_at        TEXT,
+  released_by_uid    INTEGER CHECK (released_by_uid IS NULL OR released_by_uid >= 0),
+  released_hold_seq  INTEGER CHECK (released_hold_seq IS NULL OR released_hold_seq >= 1),
+  discarded_at       TEXT,
+  CHECK (status NOT IN ('active', 'superseded') OR created_at IS NOT NULL),
+  CHECK (status <> 'discard_hold' OR (hold_at IS NOT NULL AND hold_reason IS NOT NULL)),
+  CHECK ((status = 'discarded') = (discarded_at IS NOT NULL)),
+  CHECK (
+    (released_at IS NULL AND released_by_uid IS NULL AND released_hold_seq IS NULL) OR
+    (released_at IS NOT NULL AND released_by_uid IS NOT NULL AND released_hold_seq IS NOT NULL)
+  )
+) STRICT;`;
+
+const CLONES_ONE_ACTIVE_DDL = `CREATE UNIQUE INDEX clones_one_active ON clones(slot_id) WHERE status = 'active';`;
+
+export const CLONES_DDL: readonly string[] = [clonesTableDdl('clones'), CLONES_ONE_ACTIVE_DDL];
+
 export const LEDGER_DDL: readonly string[] = [
   // DT-01 projects
   `CREATE TABLE projects (
@@ -294,16 +342,8 @@ export const LEDGER_DDL: readonly string[] = [
   UNIQUE (roster_id, phase)
 ) STRICT;`,
 
-  // DT-08 clones
-  `CREATE TABLE clones (
-  id           INTEGER PRIMARY KEY,
-  slot_id      INTEGER NOT NULL UNIQUE REFERENCES roster_slots(id),
-  path         TEXT NOT NULL UNIQUE,
-  owner_user   TEXT NOT NULL,
-  base_commit  TEXT NOT NULL,
-  created_at   TEXT NOT NULL,
-  discarded_at TEXT
-) STRICT;`,
+  // DT-08 clones（版4。Issue 51 の 2.2）
+  ...CLONES_DDL,
 
   // DT-06 assignees（launches と相互参照）
   `CREATE TABLE assignees (
@@ -502,6 +542,42 @@ export const MIGRATION_V2_TO_V3_DDL: readonly string[] = [
   `ALTER TABLE check_runs ADD COLUMN end_confirmed_by_uid INTEGER CHECK (end_confirmed_by_uid IS NULL OR end_confirmed_by_uid >= 0) CHECK ((end_confirmed_at IS NULL AND end_confirmed_by_uid IS NULL) OR (end_confirmed_at IS NOT NULL AND end_confirmed_by_uid IS NOT NULL));`,
 ];
 
+// 版3の台帳を版4へ移す文（Issue 51 の 2.2。ledger.ts が1トランザクションで流す）。
+// SQLite は制約を ALTER で外せないので、新しい表を作り、行を写し、古い表を消し、名前を変える。
+// 外部キー（PRAGMA foreign_keys）の切替えはトランザクションの外で ledger.ts が行う
+export const MIGRATION_V3_TO_V4_CREATE_DDL: readonly string[] = [clonesTableDdl('clones_v4')];
+
+// 行の写し方（2.2 の移行の4）。パラメーターは ? 1つ：移行のトランザクションを始めた時刻（全行で同じ。hold_at）
+export const MIGRATION_V3_TO_V4_COPY_SQL = `INSERT INTO clones_v4 (
+  id, slot_id, generation, path, owner_user, base_commit, status, requested_at, created_at,
+  rebuild_count, hold_seq, hold_at, hold_reason, hold_dirty_tracked, hold_untracked, discarded_at
+)
+SELECT
+  c.id, c.slot_id, NULL, c.path, c.owner_user, c.base_commit,
+  CASE
+    WHEN c.discarded_at IS NOT NULL THEN 'discarded'
+    WHEN t.state IN ('done', 'cancelled') THEN 'discard_hold'
+    ELSE 'active'
+  END,
+  c.created_at, c.created_at,
+  0,
+  CASE WHEN c.discarded_at IS NULL AND t.state IN ('done', 'cancelled') THEN 1 ELSE 0 END,
+  CASE WHEN c.discarded_at IS NULL AND t.state IN ('done', 'cancelled') THEN ? ELSE NULL END,
+  CASE WHEN c.discarded_at IS NULL AND t.state IN ('done', 'cancelled') THEN 'legacy_terminal' ELSE NULL END,
+  NULL, NULL,
+  c.discarded_at
+FROM clones c
+LEFT JOIN roster_slots rs ON rs.id = c.slot_id
+LEFT JOIN rosters r ON r.id = rs.roster_id
+LEFT JOIN tickets t ON t.id = r.ticket_id
+ORDER BY c.id;`;
+
+export const MIGRATION_V3_TO_V4_FINISH_DDL: readonly string[] = [
+  `DROP TABLE clones;`,
+  `ALTER TABLE clones_v4 RENAME TO clones;`,
+  CLONES_ONE_ACTIVE_DDL,
+];
+
 // 各表の行の型（zod スキーマから導く）
 export const ProjectRow = z
   .object({
@@ -656,13 +732,39 @@ export const CloneRow = z
   .object({
     id: z.number().int(),
     slot_id: z.number().int(),
+    generation: z.number().int().min(1).nullable(),
     path: z.string(),
     owner_user: z.string(),
     base_commit: Commit,
-    created_at: IsoTime,
+    status: CloneStatus,
+    requested_at: IsoTime,
+    created_at: IsoTime.nullable(),
+    superseded_at: IsoTime.nullable(),
+    rebuilt_at: IsoTime.nullable(),
+    rebuild_count: z.number().int().min(0),
+    hold_seq: z.number().int().min(0),
+    hold_at: IsoTime.nullable(),
+    hold_reason: CloneHoldReason.nullable(),
+    hold_dirty_tracked: SqliteBool.nullable(),
+    hold_untracked: SqliteBool.nullable(),
+    released_at: IsoTime.nullable(),
+    released_by_uid: z.number().int().min(0).nullable(),
+    released_hold_seq: z.number().int().min(1).nullable(),
     discarded_at: IsoTime.nullable(),
   })
-  .strict();
+  .strict()
+  .refine((r) => r.status !== 'discard_hold' || (r.hold_at !== null && r.hold_reason !== null), {
+    message: 'discard_hold には hold_at と hold_reason が必要です',
+  })
+  .refine((r) => (r.status === 'discarded') === (r.discarded_at !== null), {
+    message: 'discarded_at は status が discarded のときだけ入ります',
+  })
+  .refine(
+    (r) =>
+      (r.released_at === null && r.released_by_uid === null && r.released_hold_seq === null) ||
+      (r.released_at !== null && r.released_by_uid !== null && r.released_hold_seq !== null),
+    { message: 'released_* は3つとも NULL か3つともあります' },
+  );
 export type CloneRow = z.infer<typeof CloneRow>;
 
 export const PostRow = z

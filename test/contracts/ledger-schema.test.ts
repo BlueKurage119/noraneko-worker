@@ -5,6 +5,7 @@ import {
   AssigneeRow,
   CheckItemRow,
   CheckRunRow,
+  CloneRow,
   LaunchRow,
   LEDGER_DDL,
   OpenQuestionRow,
@@ -91,13 +92,74 @@ describe('台帳スキーマの検証（A-9・A-10・A-11）', () => {
     const db = createLedgerDb();
     try {
       const versionRow = db.prepare('PRAGMA user_version;').get() as { user_version: number };
-      assert.equal(versionRow.user_version, 3);
+      assert.equal(versionRow.user_version, USER_VERSION);
 
       const rows = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';")
         .all() as { name: string }[];
       const tableNames = rows.map((r) => r.name).sort();
       assert.deepEqual(tableNames, [...EXPECTED_TABLES].sort());
+    } finally {
+      db.close();
+    }
+  });
+
+  it('C-06: clones（DT-08 版4）に2.2 の全列があり、CloneRow が行を検証する', () => {
+    const db = createLedgerDb();
+    try {
+      const cols = (db.prepare('PRAGMA table_info(clones);').all() as { name: string }[]).map((r) => r.name);
+      assert.deepEqual(cols, [
+        'id',
+        'slot_id',
+        'generation',
+        'path',
+        'owner_user',
+        'base_commit',
+        'status',
+        'requested_at',
+        'created_at',
+        'superseded_at',
+        'rebuilt_at',
+        'rebuild_count',
+        'hold_seq',
+        'hold_at',
+        'hold_reason',
+        'hold_dirty_tracked',
+        'hold_untracked',
+        'released_at',
+        'released_by_uid',
+        'released_hold_seq',
+        'discarded_at',
+      ]);
+      const base = {
+        id: 1,
+        slot_id: 1,
+        generation: 1,
+        path: '/c/1',
+        owner_user: 'w',
+        base_commit: 'a'.repeat(40),
+        status: 'active',
+        requested_at: '2026-12-09T00:00:00.000Z',
+        created_at: '2026-12-09T00:00:00.000Z',
+        superseded_at: null,
+        rebuilt_at: null,
+        rebuild_count: 0,
+        hold_seq: 0,
+        hold_at: null,
+        hold_reason: null,
+        hold_dirty_tracked: null,
+        hold_untracked: null,
+        released_at: null,
+        released_by_uid: null,
+        released_hold_seq: null,
+        discarded_at: null,
+      };
+      CloneRow.parse(base);
+      assert.throws(() => CloneRow.parse({ ...base, status: 'discard_hold' }));
+      assert.throws(() => CloneRow.parse({ ...base, status: 'discarded' }));
+      assert.throws(() => CloneRow.parse({ ...base, released_at: '2026-12-09T00:00:00.000Z' }));
+      assert.throws(() => CloneRow.parse({ ...base, status: 'gone' }));
+      assert.throws(() => CloneRow.parse({ ...base, hold_reason: 'other' }));
     } finally {
       db.close();
     }
@@ -339,9 +401,9 @@ describe('台帳スキーマの検証（A-9・A-10・A-11）', () => {
         ).run(now);
       });
       db.prepare(
-        `INSERT INTO clones (id, slot_id, path, owner_user, base_commit, created_at)
-         VALUES (1, 1, 'work/clones/1', 'noraneko-worker', ?, ?);`,
-      ).run(commit, now);
+        `INSERT INTO clones (id, slot_id, path, owner_user, base_commit, status, requested_at, created_at)
+         VALUES (1, 1, 'work/clones/1', 'noraneko-worker', ?, 'active', ?, ?);`,
+      ).run(commit, now, now);
       assert.throws(() => {
         db.prepare(
           `INSERT INTO launches (assignee_id, ticket_id, slot_id, generation, token_hash, os_user, cli, args_json, home, path_env, clone_id, deadline_at, started_at)

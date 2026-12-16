@@ -195,10 +195,10 @@ describe('実 HTTP と常駐起動・再起動の保護（A-08）', () => {
           .run();
         handle.hub.db
           .prepare(
-            `INSERT INTO clones (slot_id, path, owner_user, base_commit, created_at)
-             VALUES (1, '/tmp/c1', 'noraneko-worker', '${'1'.repeat(40)}', ?)`,
+            `INSERT INTO clones (slot_id, path, owner_user, base_commit, status, requested_at, created_at)
+             VALUES (1, '/tmp/c1', 'noraneko-worker', '${'1'.repeat(40)}', 'active', ?, ?)`,
           )
-          .run(now);
+          .run(now, now);
         handle.hub.db
           .prepare(
             `INSERT INTO assignees (slot_id, vendor, model, git_author_name, git_author_email, assigned_at)

@@ -304,12 +304,12 @@ export function readState50(statePath: string): M50State | null {
   };
 }
 
-export function writeState50(statePath: string, state: M50State): void {
+export function writeState50(statePath: string, state: M12State): void {
   writeState(statePath, state);
 }
 
 // 以前の結果を上書きしない。結果ファイルを、回の番号を付けた名前へ付け替えて残す（同じ名前があれば番号を足す）
-export function archiveState50(statePath: string, state: M50State): string {
+export function archiveState50(statePath: string, state: { round: number }): string {
   let n = 0;
   let target = `${statePath.replace(/\.json$/, '')}.r${state.round}.json`;
   while (existsSync(target)) {
@@ -320,18 +320,21 @@ export function archiveState50(statePath: string, state: M50State): string {
   return target;
 }
 
-export function stageDone(state: M50State, id: string): boolean {
+// 段の結果を持つ状態（m50 と m51 が共有する）
+export type StagedState = M12State & { stageResults: Record<string, StageResult50> };
+
+export function stageDone(state: M12State, id: string): boolean {
   return state.stages[id]?.status === '完了';
 }
 
-export function beginStage(statePath: string | null, state: M50State, id: string, now: Date = new Date()): void {
+export function beginStage(statePath: string | null, state: StagedState, id: string, now: Date = new Date()): void {
   state.stageResults[id] = { startedAt: now.toISOString(), endedAt: null, status: null, summary: null };
   if (statePath !== null) writeState50(statePath, state);
 }
 
 export function endStage(
   statePath: string | null,
-  state: M50State,
+  state: StagedState,
   id: string,
   status: JudgeStatus,
   summary: string,
@@ -349,12 +352,21 @@ export function endStage(
 }
 
 export function describeProgress50(state: M50State): string[] {
+  return describeStageProgress(state, STAGE_ORDER_50, stageLabel50);
+}
+
+// 済んだ段の表示（段の並びと名前を渡す。m51 も使う）
+export function describeStageProgress(
+  state: StagedState,
+  order: readonly string[],
+  label: (id: string) => string,
+): string[] {
   const lines: string[] = [];
-  for (const id of STAGE_ORDER_50) {
+  for (const id of order) {
     const r = state.stageResults[id];
     if (r === undefined) continue;
     lines.push(
-      `${stageLabel50(id)}：${r.status ?? '実行中'}（開始 ${r.startedAt}${r.endedAt !== null ? `、終了 ${r.endedAt}` : ''}）${r.summary !== null ? ` ${r.summary}` : ''}`,
+      `${label(id)}：${r.status ?? '実行中'}（開始 ${r.startedAt}${r.endedAt !== null ? `、終了 ${r.endedAt}` : ''}）${r.summary !== null ? ` ${r.summary}` : ''}`,
     );
   }
   if (lines.length === 0) lines.push('済んだ段はありません');
@@ -1170,7 +1182,14 @@ export async function takeWorkListing(io: M12Io, layout: M12Layout): Promise<Wor
 }
 
 // 1本目の点検：残りが1つでもあれば、名前と、見る行・注意の1行・移す行を示して止まる。消す行は示さない
-export async function inspectWorkArea50(io: M12Io, layout: M12Layout, stage: string, dest: string): Promise<void> {
+// moveGuard を渡すと、移す行を示す前に呼ぶ。理由（文字列）が返れば、移す行を示さずに理由を出して止まる（m51。設計書 4.2 の 1-1）
+export async function inspectWorkArea50(
+  io: M12Io,
+  layout: M12Layout,
+  stage: string,
+  dest: string,
+  moveGuard?: () => Promise<string | null> | string | null,
+): Promise<void> {
   io.out(
     '共有の作業領域（clones・launches・checks）に、前の回や普段のハブの残りがないかを確かめます。ハブは置き場を台帳の通番で名付けるので、前の回の残りがあると、同じ名前にぶつかって起動が拒まれます。次の1行を、別の端末で流してください（sudo の行は、このスクリプトは実行しません）。',
   );
@@ -1190,6 +1209,11 @@ export async function inspectWorkArea50(io: M12Io, layout: M12Layout, stage: str
     `中身を見る行で確かめてから、残りを消さずに証拠の置き場（${dest}）へ移してください。普段のハブで動かしているチケットの物があれば、移さずに止めて、首席へ知らせてください。`,
   );
   showSudoBlock(io, [workAreaViewLine(layout)]);
+  const blocked = moveGuard === undefined ? null : await moveGuard();
+  if (blocked !== null) {
+    io.out(`移す行は示しません：${blocked}`);
+    throw new StopError(stage, `共有の作業領域に残りがあります（${blocked}）`, '理由を解いてから、1本目を流し直す');
+  }
   io.out('移す行（上の一覧の名前だけを、1つずつ移します。移し先に同じ名前があれば、移さずに失敗します）：');
   showWorkAreaMoveLines(io, layout, dest, listing.names);
   throw new StopError(stage, '共有の作業領域に残りがあります', '上の行で残りを移してから、1本目を流し直す');
